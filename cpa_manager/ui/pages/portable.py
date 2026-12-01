@@ -36,7 +36,7 @@ from cpa_manager.ui.widgets.log_panel import clear_log, ensure_shared_log, write
 from cpa_manager.ui.widgets.frozen_actions import FrozenActions
 from cpa_manager.core.models import ChoiceState, ensure_ids
 from cpa_manager.backends.release_cache import ReleaseCache
-from cpa_manager.core.backups import backup_directories, clear_backups, backup_button_text
+from cpa_manager.core.backups import BackupCleanupError, backup_directories, clear_backups, backup_button_text
 from cpa_manager.core.software_tasks import shared_tasks
 from cpa_manager.ui.widgets.help_hint import add_help
 from cpa_manager.ui.widgets.software_library import SoftwareLibrary
@@ -76,8 +76,15 @@ class PortablePage:
     def action_label(self, row, action, text):
         if action == "clear":
             profile = next((p for p in self.app.custom_profiles if p["id"] == row), None)
-            return backup_button_text(profile.get("directory") if profile else None, "portable",
-                                      profile.get("repository", "") if profile else "")
+            if profile and profile.get("directory"):
+                try:
+                    backups, legacy = self.row_backups(profile["directory"], profile.get("repository", ""))
+                    if backups:
+                        label = "清理旧版共用备份" if legacy else "清空安装备份"
+                        return f"{label} ({len(backups)})"
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            return "清空安装备份"
         job = self.tasks.jobs.get((self.key, row))
         if job and action == ("check" if job.kind == "check" else "install"):
             return "检查中" if job.kind == "check" else "下载中" if job.started else "排队中"
@@ -146,6 +153,11 @@ class PortablePage:
         remove_btn.pack(side="left", padx=(8, 0))
         self.widgets.append((remove_btn, "normal"))
         self.help_hints.append(add_help(remove_btn, "仅移除软件配置记录，保留已安装文件。"))
+        self.clear_all_button = ttk.Button(toolbar, text="清理所有备份", command=self.clear_all_backups,
+                                           style="Danger.TButton", state="disabled")
+        self.clear_all_button.pack(side="left", padx=(8, 0))
+        self.help_hints.append(add_help(self.clear_all_button, "清理免安装软件列表中所有安装目录的安装备份，包括旧版共用备份。"))
+        self.frame.bind("<Map>", lambda _: self.refresh_clear_all_button(), add="+")
         library_button = ttk.Button(toolbar, text="软件库", command=self.open_software_library)
         library_button.pack(side="right")
         self.widgets.append((library_button, "normal"))
@@ -170,7 +182,7 @@ class PortablePage:
             help_text={"check": "手动获取该软件的最新版本和附件。选中软件行不会自动检查。",
                        "install": "安装所选版本和附件到此行的软件目录。仅替换包内同名文件，包外文件不删除；额外保留的文件和目录不会被覆盖。任务按下载队列顺序执行。",
                        "open": "打开此行软件的安装目录。",
-                       "clear": "清空此软件目录中的安装备份，不删除已安装软件。同一目录中的软件共用备份，清空后无法恢复旧文件。"})
+                       "clear": "清理当前软件的安装备份。仅有旧版共用备份时，按钮会显示旧版备份数量。清理前会确认范围。"})
         self.update_badges = TableBadges(self.table, "local")
         self.row_actions.badges = self.update_badges
         vertical = ttk.Scrollbar(area, orient="vertical", command=self.row_actions.yview)
@@ -326,6 +338,7 @@ class PortablePage:
                 self.row_actions.update(iid)
             if hasattr(self, "table_order"):
                 self.table_order.apply()
+        self.refresh_clear_all_button()
 
     def package_size(self, profile):
         catalog = self.row_catalogs.get(profile["id"], [])
@@ -526,7 +539,9 @@ class PortablePage:
             menu.add_separator()
             menu.add_command(label="更改安装目录", command=self.choose_directory)
             menu.add_command(label="打开安装目录", command=self.open_folder)
-            menu.add_command(label=self.action_label(row, "clear", "清空安装备份"), command=self.clear_backups)
+            menu.add_command(label=backup_button_text(self.variables["directory"].get(), "portable",
+                                                     self.variables["repository"].get().strip()),
+                             command=lambda: self.clear_backups(legacy_only=False))
             menu.add_command(label="清理旧版共用备份…", command=self.clear_legacy_backups)
             menu.add_command(label="复制安装目录", command=lambda: self.copy_text(str(self.target())))
             menu.add_command(label="复制 GitHub 地址", command=lambda: self.copy_text(self.variables["repository"].get()))
@@ -778,32 +793,107 @@ class PortablePage:
         else:
             self.status.set("目录尚未创建，请先安装或选择已有目录。")
 
-    def clear_backups(self, *, legacy_only=False):
+    @staticmethod
+    def row_backups(directory, repository, legacy_only=None):
+        if legacy_only is not True:
+            backups = backup_directories(directory, "portable", repository)
+            if backups or legacy_only is False:
+                return backups, False
+        return backup_directories(directory, "portable", legacy_only=True), True
+
+    def clear_backups(self, *, legacy_only=None):
         if not self.profile or self.busy or self.app.manager_busy or getattr(self.app, "closing", False):
             return
         if self.pending_downloads:
             self.status.set("请等待下载队列完成或取消任务后，再清理安装备份。")
             return
-        target = self.target()
         repository = self.variables["repository"].get().strip()
         try:
-            count = len(backup_directories(target, "portable", repository, legacy_only=legacy_only))
-        except (OSError, ValueError) as error:
+            if not self.variables["directory"].get():
+                self.status.set("没有可清理的安装备份。")
+                return
+            target = self.target()
+            backups, legacy = self.row_backups(target, repository, legacy_only)
+        except (OSError, ValueError, RuntimeError) as error:
             self.status.set("读取安装备份失败：" + str(error))
             return
-        if not count:
+        if not backups:
             self.status.set("没有可清理的旧版共用备份。" if legacy_only else
-                            "该软件没有可清理的安装备份；旧版共用备份可通过右键菜单清理。")
+                            "该软件没有可清理的安装备份。")
             return
-        scope = ("旧版备份无法可靠区分所属软件，本次将清理此目录中所有旧版共用备份。" if legacy_only else
+        scope = ("旧版备份无法可靠区分所属软件，本次将清理此目录中所有旧版共用备份。" if legacy else
                  f"仅清理软件 {repository} 的安装备份。")
-        if messagebox.askyesno("清空安装备份", f"删除以下安装目录中的 {count} 个安装备份？\n{target}\n\n{scope}\n清空后无法使用它们恢复旧文件。", parent=self.window):
+        title = "清理旧版共用备份" if legacy else "清空安装备份"
+        if messagebox.askyesno(title, f"删除以下安装目录中的 {len(backups)} 个安装备份？\n{target}\n\n{scope}\n清空后无法使用它们恢复旧文件。",
+                               default=messagebox.NO, parent=self.window):
             self.start(lambda emit, control: clear_backups(target, "portable",
                        lambda progress, text: emit("progress", (progress, text)), control,
-                       repository, legacy_only=legacy_only))
+                       repository, legacy_only=legacy, confirmed=set(backups)))
 
     def clear_legacy_backups(self):
         self.clear_backups(legacy_only=True)
+
+    def iter_all_backups(self):
+        directories = dict.fromkeys(Path(profile["directory"]).expanduser().resolve()
+                                    for profile in self.app.custom_profiles if profile.get("directory"))
+        for directory in directories:
+            backups = backup_directories(directory, "portable")
+            if backups:
+                yield directory, set(backups)
+
+    def refresh_clear_all_button(self):
+        available = False
+        if not self.busy and not self.pending_downloads:
+            try:
+                available = next(self.iter_all_backups(), None) is not None
+            except (OSError, ValueError, RuntimeError):
+                pass
+        self.clear_all_button.configure(state="normal" if available else "disabled")
+
+    def clear_all_backups(self):
+        if self.busy or self.app.manager_busy or getattr(self.app, "closing", False):
+            return
+        if self.pending_downloads:
+            self.status.set("请等待下载队列完成或取消任务后，再清理安装备份。")
+            return
+        try:
+            planned = dict(self.iter_all_backups())
+        except (OSError, ValueError, RuntimeError) as error:
+            self.status.set("读取安装备份失败：" + str(error))
+            return
+        if not planned:
+            self.clear_all_button.configure(state="disabled")
+            self.status.set("没有可清理的安装备份。")
+            return
+
+        count = sum(map(len, planned.values()))
+        directories_text = [f"{directory}（{len(backups)} 个）" for directory, backups in planned.items()]
+        preview = "\n".join(directories_text[:8])
+        if len(planned) > 8:
+            preview += f"\n另有 {len(planned) - 8} 个目录。"
+        if not messagebox.askyesno("清理所有备份",
+                                   f"清理 {len(planned)} 个安装目录中的 {count} 个备份？\n\n{preview}\n\n"
+                                   "包含旧版共用备份。清理后无法使用这些备份恢复旧文件。",
+                                   default=messagebox.NO, parent=self.window):
+            return
+
+        def task(emit, control):
+            control.begin_commit()
+            deleted, errors = 0, []
+            for index, (directory, backups) in enumerate(planned.items()):
+                emit("progress", (100 * index / len(planned), f"正在清理安装备份：{directory}"))
+                try:
+                    deleted += clear_backups(directory, "portable", lambda *_: None, confirmed=backups)
+                except BackupCleanupError as error:
+                    deleted += error.deleted
+                    errors.append(f"{directory}：{error}")
+                except (OSError, RuntimeError) as error:
+                    errors.append(f"{directory}：{error}")
+            if errors:
+                raise BackupCleanupError(deleted, errors)
+            emit("progress", (100, f"已清理 {deleted} 个安装备份。"))
+
+        self.start(task)
 
     def invalidate(self):
         self.clear_download_state()
@@ -902,6 +992,7 @@ class PortablePage:
             allow_switch = downloading and widget in (self.selector, self.asset_selector, self.version_selector)
             locked = self.profile and self.row_pending(self.profile["id"]) and widget in (self.asset_selector, self.check_button)
             widget.configure(state=state if (not self.busy or allow_switch) and not locked else "disabled")
+        self.refresh_clear_all_button()
         self.update_entry_states()
 
     def start(self, task, downloading=False):

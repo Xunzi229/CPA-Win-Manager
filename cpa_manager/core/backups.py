@@ -9,6 +9,12 @@ from cpa_manager.core.locking import update_lock
 from cpa_manager.core.repositories import repository as normalize_repository
 
 
+class BackupCleanupError(RuntimeError):
+    def __init__(self, deleted, errors):
+        self.deleted = deleted
+        super().__init__(f"已清理 {deleted} 个备份，部分清理失败：\n" + "\n".join(errors))
+
+
 def portable_backup_prefix(repository):
     key = normalize_repository(repository).lower().encode("utf-8")
     return ".install-backup-" + hashlib.sha256(key).hexdigest() + "-"
@@ -48,7 +54,7 @@ def backup_button_text(directory, kind, repository=None):
     return f"{text} ({count})" if count else text
 
 
-def clear_backups(directory, kind, report, control=None, repository=None, *, legacy_only=False):
+def clear_backups(directory, kind, report, control=None, repository=None, *, legacy_only=False, confirmed=None):
     root = Path(directory).expanduser().resolve()
     if not root.is_dir():
         report(100, "没有可清理的安装备份。")
@@ -56,6 +62,8 @@ def clear_backups(directory, kind, report, control=None, repository=None, *, leg
     deleted, errors = 0, []
     with update_lock(root):
         backups = backup_directories(root, kind, repository, legacy_only=legacy_only)
+        if confirmed is not None:
+            backups = [backup for backup in backups if backup in confirmed]
         if isinstance(control, DownloadControl):
             control.begin_commit()
         parent = root if kind == "portable" else root / ".update-backups"
@@ -74,6 +82,6 @@ def clear_backups(directory, kind, report, control=None, repository=None, *, leg
                 errors.append(backup.name + "：" + str(error))
             report(100 * (index + 1) / len(backups), "正在清理安装备份…")
     if errors:
-        raise RuntimeError(f"已清理 {deleted} 个备份，部分清理失败：\n" + "\n".join(errors))
+        raise BackupCleanupError(deleted, errors)
     report(100, f"已清理 {deleted} 个安装备份。" if backups else "没有可清理的安装备份。")
     return deleted

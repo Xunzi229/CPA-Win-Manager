@@ -118,8 +118,8 @@ def setup_theme(root: tk.Tk):
     style.configure("Danger.TButton", font=("Microsoft YaHei UI", 9, "bold"), background=DANGER, foreground="#ffffff",
                     bordercolor=DANGER, lightcolor=DANGER, darkcolor=DANGER, relief="flat", padding=[14, 5])
     style.map("Danger.TButton",
-              background=[("pressed", "#b91c1c"), ("active", DANGER_HOVER), ("disabled", "#f1f5f9")],
-              bordercolor=[("pressed", "#b91c1c"), ("active", DANGER_HOVER), ("disabled", BORDER_LIGHT)],
+              background=[("disabled", "#f1f5f9"), ("pressed", "#b91c1c"), ("active", DANGER_HOVER)],
+              bordercolor=[("disabled", BORDER_LIGHT), ("pressed", "#b91c1c"), ("active", DANGER_HOVER)],
               foreground=[("disabled", "#94a3b8")])
 
     # Modern Seamless Tabs (No ugly nested gray boxes)

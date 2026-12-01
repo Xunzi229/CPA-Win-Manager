@@ -12,7 +12,9 @@ from unittest.mock import Mock, patch
 from cpa_manager.ui.pages.portable import PortablePage
 from cpa_manager.app import App
 from cpa_manager.core.runtime import default_download_directory
-from cpa_manager.core.backups import portable_backup_prefix
+from cpa_manager.core.backups import BackupCleanupError, portable_backup_prefix
+from cpa_manager.core.download import DownloadControl
+from cpa_manager.core.locking import update_lock
 
 
 class SoftwareSwitchTests(unittest.TestCase):
@@ -294,6 +296,61 @@ class SoftwareSwitchTests(unittest.TestCase):
             self.assertIs(self.page.profile, self.profiles[1])
             self.page.check.assert_not_called()
 
+    def test_clear_all_backups_confirms_each_directory_once_and_keeps_new_backups(self):
+        button = self.page.clear_all_button
+        self.assertTrue(button.instate(["disabled"]))
+        with patch("cpa_manager.ui.pages.portable.messagebox.askyesno") as confirm:
+            button.invoke()
+        confirm.assert_not_called()
+        shared, other, unlisted = (self.root / name for name in ("shared", "other", "unlisted"))
+        for profile, directory in zip(self.profiles, (shared, shared, other)):
+            profile["directory"] = str(directory)
+        backups = [shared / (portable_backup_prefix(profile["repository"]) + "a" * 32)
+                   for profile in self.profiles[:2]]
+        backups.append(other / (".install-backup-" + "b" * 32))
+        unlisted_backup = unlisted / (".install-backup-" + "c" * 32)
+        for backup in (*backups, unlisted_backup):
+            backup.mkdir(parents=True)
+        installed = shared / "tool.exe"
+        installed.write_bytes(b"live")
+        self.page.update_labels()
+        self.assertTrue(button.instate(["!disabled"]))
+        self.page.start = Mock()
+        with patch("cpa_manager.ui.pages.portable.messagebox.askyesno", return_value=False):
+            button.invoke()
+        self.page.start.assert_not_called()
+        self.assertTrue(all(backup.exists() for backup in backups))
+
+        with patch("cpa_manager.ui.pages.portable.messagebox.askyesno", return_value=True) as confirm:
+            button.invoke()
+        self.assertIn("2 个安装目录中的 3 个备份", confirm.call_args.args[1])
+        new_backup = shared / (".install-backup-" + "d" * 32)
+        new_backup.mkdir()
+        emit = Mock()
+        self.page.start.call_args.args[0](emit, DownloadControl())
+        self.assertTrue(all(not backup.exists() for backup in backups))
+        self.assertEqual(installed.read_bytes(), b"live")
+        self.assertTrue(unlisted_backup.exists())
+        self.assertTrue(new_backup.exists())
+        emit.assert_called_with("progress", (100, "已清理 3 个安装备份。"))
+        new_backup.rmdir()
+        self.page.events.put(("done", None, self.page.generation))
+        self.page.poll()
+        self.assertTrue(button.instate(["disabled"]))
+
+    def test_clear_all_backups_continues_after_locked_directory(self):
+        locked, available = (self.root / name for name in ("locked", "available"))
+        for profile, directory in zip(self.profiles, (locked, available)):
+            profile["directory"] = str(directory)
+            (directory / (".install-backup-" + "a" * 32)).mkdir(parents=True)
+        self.page.start = Mock()
+        with patch("cpa_manager.ui.pages.portable.messagebox.askyesno", return_value=True):
+            self.page.clear_all_backups()
+        with update_lock(locked), self.assertRaisesRegex(BackupCleanupError, "已清理 1 个备份"):
+            self.page.start.call_args.args[0](Mock(), DownloadControl())
+        self.assertEqual(len(list(locked.glob(".install-backup-*"))), 1)
+        self.assertEqual(list(available.glob(".install-backup-*")), [])
+
     def test_shared_directory_cleanup_preserves_other_rows_and_refreshes_labels(self):
         from cpa_manager.core.download import DownloadControl
         with tempfile.TemporaryDirectory() as directory:
@@ -310,14 +367,16 @@ class SoftwareSwitchTests(unittest.TestCase):
                 self.page.clear_backups()
             self.assertIn("仅清理软件", confirm.call_args.args[1])
             self.page.start.call_args.args[0](Mock(), DownloadControl())
-            self.assertEqual(self.page.action_label("0", "clear", ""), "清空安装备份")
+            self.assertEqual(self.page.action_label("0", "clear", ""), "清理旧版共用备份 (1)")
             self.assertEqual(self.page.action_label("1", "clear", ""), "清空安装备份 (1)")
             self.assertTrue(legacy.exists())
             with patch("cpa_manager.ui.pages.portable.messagebox.askyesno", return_value=True) as confirm:
-                self.page.clear_legacy_backups()
+                self.page.clear_backups()
+            self.assertEqual(confirm.call_args.args[0], "清理旧版共用备份")
             self.assertIn("所有旧版共用备份", confirm.call_args.args[1])
             self.page.start.call_args.args[0](Mock(), DownloadControl())
             self.assertFalse(legacy.exists())
+            self.assertEqual(self.page.action_label("0", "clear", ""), "清空安装备份")
             self.assertEqual(self.page.action_label("1", "clear", ""), "清空安装备份 (1)")
             self.page.row_actions.schedule_render = Mock()
             self.page.update_labels = Mock()
