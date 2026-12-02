@@ -326,10 +326,11 @@ class PortablePage:
                           profile.get("selected_version", "—"),
                           profile.get("selected_asset") or "—", self.package_size(profile))
                 iid = profile["id"]
+                tags = ("installed",) if local else ()
                 if self.table.exists(iid):
-                    self.table.item(iid, values=values)
+                    self.table.item(iid, values=values, tags=tags)
                 else:
-                    self.table.insert("", "end", iid=iid, values=values)
+                    self.table.insert("", "end", iid=iid, values=values, tags=tags)
                 catalog = self.row_catalogs.get(profile["id"]) or self.cache.get(profile.get("repository", ""), include_prerelease=getattr(self.app, "include_prerelease", False))
                 latest = (catalog[0]["tag"] if catalog else None) or profile.get("latest_version") or profile.get("selected_version")
                 has_newer = bool(local) and (installed_update_available(local, latest) or (profile.get("selected_version") and installed_update_available(local, profile.get("selected_version"))))

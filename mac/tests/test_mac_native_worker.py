@@ -128,6 +128,21 @@ class NativeWorkerTests(unittest.TestCase):
             self.assertEqual(record["value"]["asset"], "tool-macos-arm64.dmg")
             self.assertTrue(record["value"]["update"])
 
+    def test_batch_check_reports_completed_rows_including_failures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            request = self.request(Path(folder))
+            request["body"] = {"all": True, "force": True}
+            packages = request["config"]["packages"]
+            packages.append(dict(packages[0], id="failed", name="Failed", repository="example/failed"))
+            release = {"tag": "v2.0.0", "assets": [{"name": "tool-macos-arm64.dmg"}]}
+            events = []
+            with patch.object(github, "fetch_latest", side_effect=[release, RuntimeError("检查失败")]), \
+                 patch.object(worker, "host_architecture", return_value="arm64"):
+                with self.assertRaisesRegex(RuntimeError, "部分操作失败"):
+                    worker.execute(request, events.append)
+            self.assertEqual([(event["type"], event["id"]) for event in events if "id" in event],
+                             [("record", "test"), ("check_finished", "test"), ("check_finished", "failed")])
+
     def test_download_all_does_not_open_installers_and_single_install_does(self):
         with tempfile.TemporaryDirectory() as folder:
             request = self.request(Path(folder), "upgrade_all")

@@ -633,6 +633,12 @@ label.checkbox-label {
 /* 弹窗系统 (与 05-设置, 06-软件库, 07-关联已安装软件 对齐) */
 /* ========================================================================== */
 
+#row-remove-menu {
+  position: fixed;
+  z-index: 10;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18);
+}
+
 .modal-backdrop {
   position: fixed;
   top: 0;

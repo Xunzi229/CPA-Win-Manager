@@ -11,6 +11,7 @@ from cpa_mac.core.github_mirror import normalize_mirror
 
 
 TAB_KEYS = ("cli", "plus", "portable", "package")
+DEFAULT_VISIBLE_TABS = ("cli", "plus", "package")
 
 
 def normalize_visible_tabs(tabs):
@@ -61,6 +62,9 @@ def _clean_software(items, portable):
             "preserve": item.get("preserve").strip() if isinstance(item.get("preserve"), str) else "",
             "latest": item.get("latest") if isinstance(item.get("latest"), str) else "",
             "asset": item.get("asset") if isinstance(item.get("asset"), str) else "",
+            "selected_tag": item.get("selected_tag") if isinstance(item.get("selected_tag"), str) else "",
+            "selected_asset": item.get("selected_asset") if isinstance(item.get("selected_asset"), str) else "",
+            "preferred_asset": item.get("preferred_asset") if isinstance(item.get("preferred_asset"), str) else "",
             "last_check": item.get("last_check") if isinstance(item.get("last_check"), (int, float)) else 0,
             "installed_id": item.get("installed_id", ""),
             "installed_name": item.get("installed_name", ""),
@@ -87,7 +91,7 @@ def load_data():
         "download_directory": download.strip() or str(Path.home() / "Downloads"),
         "download_workers": normalize_download_workers(saved.get("download_workers", DEFAULT_DOWNLOAD_WORKERS)),
         "prerelease": bool(saved.get("prerelease", False)),
-        "visible_tabs": normalize_visible_tabs(saved.get("visible_tabs")) or list(TAB_KEYS),
+        "visible_tabs": normalize_visible_tabs(saved.get("visible_tabs")) or list(DEFAULT_VISIBLE_TABS),
         "cli": _clean_project(saved.get("cli"), str(support / "CLIProxyAPI")),
         "plus": _clean_project(saved.get("plus"), str(support / "CPA-Manager-Plus")),
         "portable": _clean_software(saved.get("portable"), True),
@@ -106,7 +110,7 @@ def save_data(data):
         "download_directory": data["download_directory"],
         "download_workers": normalize_download_workers(data.get("download_workers", DEFAULT_DOWNLOAD_WORKERS)),
         "prerelease": bool(data.get("prerelease", False)),
-        "visible_tabs": normalize_visible_tabs(data.get("visible_tabs")) or list(TAB_KEYS),
+        "visible_tabs": normalize_visible_tabs(data.get("visible_tabs")) or list(DEFAULT_VISIBLE_TABS),
         "cli": data["cli"],
         "plus": data["plus"],
         "portable": data["portable"],

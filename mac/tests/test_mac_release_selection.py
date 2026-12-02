@@ -103,9 +103,15 @@ class ReleaseSelectionTests(unittest.TestCase):
             result = selection.selection(record, "package", "arm64", {"tag": "", "asset": "tool-macos-arm64.zip"})
             self.assertEqual(result["selected_tag"], "v2.0.0")
             self.assertEqual(result["selected_asset"], "tool-macos-arm64.zip")
-            result = selection.selection(record, "package", "arm64", {"tag": "", "asset": ""})
+            self.assertEqual(result["preferred_asset"], "tool-macos-arm64.zip")
+            result = selection.selection({**record, **result}, "package", "arm64", {"tag": "v2.0.0"})
+            self.assertEqual(result["asset"], "tool-macos-arm64.zip")
+            self.assertEqual(result["preferred_asset"], "tool-macos-arm64.zip")
+            result = selection.selection({**record, **result}, "package", "arm64", {"tag": "", "asset": ""})
             self.assertEqual(result["selected_tag"], "")
             self.assertEqual(result["selected_asset"], "")
+            self.assertEqual(result["preferred_asset"], "")
+            self.assertEqual(result["asset"], "tool-macos-arm64.dmg")
 
     def test_native_save_emits_persistent_selection_and_rejects_changed_repo(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -116,6 +122,7 @@ class ReleaseSelectionTests(unittest.TestCase):
                 worker.execute(request, events.append)
                 self.assertEqual(events[0]["value"]["selected_tag"], "v2.0.0")
                 self.assertEqual(events[0]["value"]["selected_asset"], "tool-macos-arm64.zip")
+                self.assertEqual(events[0]["value"]["preferred_asset"], "tool-macos-arm64.zip")
                 request["body"]["repository"] = "different/repo"
                 with self.assertRaisesRegex(ValueError, "仓库已修改"):
                     worker.execute(request, events.append)
@@ -132,19 +139,75 @@ class ReleaseSelectionTests(unittest.TestCase):
                 self.assertEqual(install.call_args.args[0]["tag"], "v2.0.0")
                 self.assertEqual(install.call_args.args[1]["name"], "tool-macos-arm64.zip")
 
-    def test_check_switches_to_latest_and_clears_manual_selection(self):
+    def test_check_switches_to_latest_and_matches_the_manual_asset_family(self):
         with tempfile.TemporaryDirectory() as directory:
             request = self.request(Path(directory), "check")
+            request["config"]["packages"][0]["selected_asset"] = "DBX_0.6.77_arm64.dmg"
+            latest = {"tag": "v0.6.78", "assets": [
+                {"name": "DBX_0.6.78-beta.20261202.1_arm64.dmg"},
+                {"name": "DBX_0.6.78_aarch64.dmg"},
+                {"name": "DBX_0.6.78_arm64-portable.zip"},
+            ]}
             events = []
-            with patch.object(selection, "fetch_release", return_value=self.release()), \
-                 patch.object(github, "fetch_latest", return_value=self.release("v3.0.0")), \
+            with patch.object(github, "fetch_latest", return_value=latest), \
                  patch.object(worker, "host_architecture", return_value="arm64"):
                 worker.execute(request, events.append)
             record = next(event["value"] for event in events if event["type"] == "record")
-            self.assertEqual(record["latest"], "v3.0.0")
-            self.assertEqual(record["asset"], "tool-macos-arm64.dmg")
+            self.assertEqual(record["latest"], "v0.6.78")
+            self.assertEqual(record["asset"], "DBX_0.6.78_aarch64.dmg")
             self.assertEqual(record["selected_tag"], "")
             self.assertEqual(record["selected_asset"], "")
+            self.assertEqual(record["preferred_asset"], "DBX_0.6.77_arm64.dmg")
+
+    def test_preferred_type_returns_when_available_after_a_fallback(self):
+        record = {"repository": "example/test", "preferred_asset": "tool-v2.0.0-mac-arm64-portable.zip"}
+        latest = {"tag": "v3.0.0", "assets": [{"name": "tool-v3.0.0-mac-arm64.dmg"},
+                                             {"name": "tool-v3.0.0-mac-x64-portable.zip"}]}
+        _, asset = selection.resolve(record, "package", "arm64", latest=latest)
+        self.assertEqual(asset["name"], "tool-v3.0.0-mac-arm64.dmg")
+        latest["assets"].extend([{"name": "tool-v3.0.0-jdbc-plugin.zip"},
+                                 {"name": "tool-v3.0.0-mac-arm64-portable.zip"}])
+        _, asset = selection.resolve(record, "package", "arm64", latest=latest)
+        self.assertEqual(asset["name"], "tool-v3.0.0-mac-arm64-portable.zip")
+
+    def test_renamed_asset_prefers_the_closest_prefix_of_the_same_type(self):
+        record = {"repository": "example/test", "preferred_asset": "DBXDesktopBuild-v2.0.0-macos-arm64.zip"}
+        latest = {"tag": "v3.0.0", "assets": [
+            {"name": "aaa-v3.0.0-macos-arm64.zip"},
+            {"name": "DBX-v3.0.0-macos-arm64.zip"},
+            {"name": "DBXDesktop-v3.0.0-macos-arm64.dmg"},
+            {"name": "DBXDesktop-v3.0.0-macos-arm64-beta.zip"},
+            {"name": "DBXDesktop-v3.0.0-macos-arm64-plugin.zip"},
+            {"name": "DBXDesktopSetup-v3.0.0-macos-arm64.zip"},
+        ]}
+        _, asset = selection.resolve(record, "package", "arm64", latest=latest)
+        self.assertEqual(asset["name"], "DBXDesktopSetup-v3.0.0-macos-arm64.zip")
+
+        latest["assets"].pop()
+        _, asset = selection.resolve(record, "package", "arm64", latest=latest)
+        self.assertEqual(asset["name"], "DBX-v3.0.0-macos-arm64.zip")
+
+        latest["assets"] = [asset for asset in latest["assets"] if asset["name"] != "DBX-v3.0.0-macos-arm64.zip"]
+        _, asset = selection.resolve(record, "package", "arm64", latest=latest)
+        self.assertEqual(asset["name"], "DBXDesktop-v3.0.0-macos-arm64.dmg")
+
+    def test_web_check_matches_and_persists_asset_preference(self):
+        from cpa_mac import webapp
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"CPA_MAC_HOME": directory}):
+            store = webapp.Store()
+            packages = self.request(Path(directory), "check")["config"]["packages"]
+            record = packages[0]
+            record["selected_asset"] = "tool-v2-macos-arm64.zip"
+            store.data["packages"] = packages
+            latest = {"tag": "v3", "assets": [{"name": "tool-v3-macos-arm64.dmg"}, {"name": "tool-v3-macos-arm64.zip"}]}
+            with patch.object(selection, "fetch_catalog", return_value=[latest]), \
+                 patch.object(webapp, "host_architecture", return_value="arm64"):
+                _, asset = webapp.check_record(store, "package", record, lambda *_: None)
+            self.assertEqual(asset["name"], "tool-v3-macos-arm64.zip")
+            saved = webapp.Store().data["packages"][0]
+            self.assertEqual(saved["preferred_asset"], "tool-v2-macos-arm64.zip")
+            self.assertEqual(saved["selected_tag"], "")
 
     def test_bulk_respects_pinned_release_and_skips_downgrade(self):
         with tempfile.TemporaryDirectory() as directory:

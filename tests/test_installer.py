@@ -476,6 +476,21 @@ class InstallerPageTests(unittest.TestCase):
             self.assertEqual(str(self.page.table.column(column, "anchor")), "center")
             self.assertEqual(str(self.page.table.heading(column, "anchor")), "center")
 
+    def test_installed_rows_with_unknown_version_sort_above_uninstalled_rows(self):
+        uninstalled = {"id": "uninstalled", "name": "Another Tool", "repository": "https://github.com/owner/another"}
+        installed = {"id": "installed", "name": "Tool", "repository": "https://github.com/owner/tool"}
+        self.app.installer_profiles.extend((uninstalled, installed))
+        self.page.events.put(("installed", [{"id": "system-tool", "name": installed["name"], "version": ""}]))
+        self.page.poll()
+
+        self.assertEqual(self.page.table.set(installed["id"], "local"), "版本未知")
+        self.assertEqual(self.page.table.get_children(), (installed["id"], uninstalled["id"]))
+        self.assertEqual(self.page.table.get_children(), self.page.row_actions.tree.get_children())
+
+        self.page.events.put(("installed", []))
+        self.page.poll()
+        self.assertEqual(self.page.table.get_children(), (uninstalled["id"], installed["id"]))
+
     def test_uninstall_button_hidden_until_associated_and_removed_when_record_disappears(self):
         p = profile()
         self.app.installer_profiles.append(p)

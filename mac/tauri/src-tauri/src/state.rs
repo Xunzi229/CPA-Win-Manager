@@ -48,6 +48,8 @@ pub struct SoftwareRecord {
     #[serde(default)]
     pub selected_asset: String,
     #[serde(default)]
+    pub preferred_asset: String,
+    #[serde(default)]
     pub installed_id: String,
     #[serde(default)]
     pub installed_name: String,
@@ -76,6 +78,7 @@ pub struct JobSnapshot {
     pub error: String,
     pub progress: u32,
     pub lines: Vec<String>,
+    pub checked_ids: Vec<String>,
     #[serde(default)]
     pub queued: bool,
 }
@@ -132,7 +135,7 @@ pub struct SavedConfig {
 pub const TAB_KEYS: [&str; 4] = ["cli", "plus", "portable", "package"];
 
 pub fn default_visible_tabs() -> Vec<String> {
-    TAB_KEYS.iter().map(|key| key.to_string()).collect()
+    ["cli", "plus", "package"].into_iter().map(String::from).collect()
 }
 
 pub fn normalize_visible_tabs(tabs: &[String]) -> Vec<String> {
@@ -172,6 +175,7 @@ pub struct ActiveJob {
     pub error: String,
     pub progress: u32,
     pub lines: Vec<String>,
+    pub checked_ids: Vec<String>,
     pub cancelled: Arc<AtomicBool>,
     pub request: Option<serde_json::Value>,
 }
@@ -184,6 +188,7 @@ impl ActiveJob {
             error: self.error.clone(),
             progress: self.progress,
             lines: self.lines.clone(),
+            checked_ids: self.checked_ids.clone(),
             queued: self.queued,
         }
     }

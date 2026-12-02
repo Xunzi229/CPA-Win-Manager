@@ -217,6 +217,7 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     const call = app.calls.find(call => call.args?.action === "select_release");
     assert.equal(call.args.body.tag, "v2");
     assert.equal(call.args.body.id, "release-test");
+    assert.equal(Object.hasOwn(call.args.body, "asset"), false);
     assert.match(app.nodes.log.textContent, /已切换目标版本为 v2/);
   });
 
@@ -262,18 +263,31 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.equal((versionSelect.innerHTML.match(/value="v2"/g) || []).length, 1);
   });
 
-  test(`${relative}: 手动切换过版本后点击检查自动切回最新版本`, async () => {
+  test(`${relative}: 检查后按后端结果显示新版和匹配的附件`, async () => {
+    const row = {id: "release-test", name: "测试软件", repository: "example/test", latest: "v3",
+      selected_tag: "v2", selected_asset: "tool-v2.zip"};
     const app = await loadFrontend(directory, true, releaseFixtures({
-      packages: [{id: "release-test", name: "测试软件", repository: "example/test", latest: "v3", selected_tag: "v2", selected_asset: "tool-v2.dmg"}]
+      packages: [row],
+      invoke: (command, args) => {
+        if (args?.action === "check") return {job_id: "check-release"};
+        if (command === "get_job") {
+          Object.assign(row, {latest: "v4", selected_tag: "", selected_asset: "",
+            preferred_asset: "tool-v2.zip", asset: "tool-v4.zip"});
+          return {done: true, lines: []};
+        }
+        if (args?.action === "release_assets" && args.body.tag === "v4") {
+          return {tag: "v4", recommended: "tool-v4.zip", assets: [{name: "tool-v4.zip"}, {name: "tool-v4.dmg"}]};
+        }
+      }
     }));
     app.tabs[3].listeners.click();
     await new Promise(resolve => setImmediate(resolve));
     const button = {dataset: {id: "release-test", rowCheck: "package"}, closest: () => null};
     await app.body.listeners.click({target: {closest: () => button}});
-    const state = vm.runInContext("state", app.context);
-    const row = state.packages.find(p => p.id === "release-test");
-    assert.equal(row.selected_tag, "");
-    assert.equal(row.selected_asset, "");
+    const html = app.nodes["panel-package"].innerHTML;
+    assert.match(html, /<option value="">v4<\/option>/);
+    assert.match(html, /<option value="tool-v4.zip" selected>/);
+    assert.match(html, /清除附件偏好/);
   });
 
   test(`${relative}: 切换版本网络失败时给出明确提示`, async () => {
@@ -494,6 +508,40 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
   });
 
   for (const mode of ["portable", "package"]) {
+    test(`${relative}: ${mode} 右键移除记录只操作点中的行且可取消`, async () => {
+      const records = [{id: "selected", repository: "example/first"}, {id: "clicked", repository: "example/second"}];
+      const app = await loadFrontend(directory, true, {[mode === "portable" ? "portable" : "packages"]: records});
+      const menu = app.nodes["row-remove-menu"];
+      const row = {dataset: {id: "clicked", mode}};
+      let prevented = false;
+      const rightClick = {
+        target: {closest: selector => selector === "tr[data-mode][data-id]" ? row : null},
+        clientX: 99, clientY: 89,
+        preventDefault: () => { prevented = true; }
+      };
+      menu.closest = selector => selector.startsWith("button, a") ? menu : null;
+      Object.assign(menu, {offsetWidth: 30, offsetHeight: 20});
+      Object.assign(app.context.window, {innerWidth: 100, innerHeight: 90, __mockConfirm: undefined});
+
+      app.body.listeners.contextmenu(rightClick);
+      assert.equal(prevented, true);
+      assert.equal(menu.classList.contains("hidden"), false);
+      assert.deepEqual(menu.style, {left: "70px", top: "70px"});
+      const cancelled = app.body.listeners.click({target: menu});
+      assert.equal(menu.classList.contains("hidden"), true);
+      assert.match(app.nodes["confirm-modal-message"].textContent, /不会卸载软件或删除本地文件/);
+      app.nodes["confirm-modal-cancel"].onclick();
+      await cancelled;
+      assert.equal(app.calls.some(call => call.command === "software_action"), false);
+
+      app.body.listeners.contextmenu(rightClick);
+      const confirmed = app.body.listeners.click({target: menu});
+      app.nodes["confirm-modal-ok"].onclick();
+      await confirmed;
+      const call = app.calls.find(call => call.command === "software_action");
+      assert.deepEqual([call.args.mode, call.args.action, call.args.body.id], [mode, "remove", "clicked"]);
+    });
+
     for (const action of ["check", "install"]) {
       test(`${relative}: ${mode} 行${action}不会路由到其他类型`, async () => {
         const app = await loadFrontend(directory);
@@ -761,6 +809,40 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
       await pending;
       assert.equal(button.disabled, false);
       assert.equal(replacement.disabled, false);
+    });
+  }
+
+  for (const mode of ["portable", "package"]) {
+    test(`${relative}: ${mode} 全部检查后逐行恢复检查按钮`, async () => {
+      const records = [{id: "first", repository: "example/first"}, {id: "second", repository: "example/second"}];
+      let finish;
+      const completion = new Promise(resolve => { finish = resolve; });
+      let polls = 0;
+      const app = await loadFrontend(directory, true, {packages: records, portable: records, invoke: command => {
+        if (command === "software_action") return {job_id: "batch-job"};
+        if (command === "get_job") return ++polls === 1 ? {done: false, checked_ids: ["first"]} : completion;
+      }});
+      let buttons = records.map(row => ({...element({rowCheck: mode, id: row.id}), closest: () => null}));
+      const otherMode = element({rowCheck: mode === "portable" ? "package" : "portable", id: "first"});
+      const originalQuery = app.context.document.querySelectorAll;
+      app.context.document.querySelectorAll = selector => selector === "button[data-row-check]"
+        ? [...buttons, otherMode] : originalQuery(selector);
+
+      const pending = app.context.handleClick({target: {...element({checkAll: mode}), closest: () => null}});
+      assert.deepEqual(buttons.map(button => [button.disabled, button.textContent]), [[true, "检查中"], [true, "检查中"]]);
+      assert.equal(otherMode.disabled, false);
+      await app.context.handleClick({target: buttons[1]});
+      assert.equal(app.calls.filter(call => call.command === "software_action").length, 1);
+
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(buttons.map(button => [button.disabled, button.textContent]), [[false, "检查"], [true, "检查中"]]);
+      buttons = buttons.map(button => element(button.dataset));
+      app.context.render();
+      assert.deepEqual(buttons.map(button => button.disabled), [false, true]);
+
+      finish({done: true, error: "任务已取消。", checked_ids: ["first"]});
+      await pending;
+      assert.deepEqual(buttons.map(button => [button.disabled, button.textContent]), [[false, "检查"], [false, "检查"]]);
     });
   }
 
@@ -1197,6 +1279,30 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.ok(pos2 !== -1 && pos1 !== -1 && pos2 < pos1, "置顶的 pkg-2 应排在未置顶的 pkg-1 前面");
   });
 
+  test(`${relative}: 置顶和普通分组内均优先显示已安装软件`, async () => {
+    const rows = [
+      { id: "uninstalled", repository: "example/aa" },
+      { id: "pinned-uninstalled", repository: "example/ab", pinned: true },
+      { id: "installed-b", repository: "example/b", local: "1.0" },
+      { id: "pinned-installed", repository: "example/c", pinned: true, local: "1.0" },
+      { id: "installed-a", repository: "example/a", local: "1.0" }
+    ];
+    const app = await loadFrontend(directory, true, {
+      portable: rows,
+      packages: rows.map(row => row.id === "pinned-installed"
+        ? { ...row, local: "", installed_dir: "/Applications/Tool.app" } : row)
+    });
+    const defaultOrder = ["pinned-installed", "pinned-uninstalled", "installed-b", "installed-a", "uninstalled"];
+    for (const mode of ["portable", "package"]) {
+      const order = () => Array.from(app.context.getSortedAndPinnedRows(mode), row => row.id);
+      assert.deepEqual(order(), defaultOrder);
+      app.context.handleColumnSort(mode, "repository");
+      assert.deepEqual(order(), ["pinned-installed", "pinned-uninstalled", "installed-a", "installed-b", "uninstalled"]);
+      app.context.handleColumnSort(mode, "repository");
+      assert.deepEqual(order(), defaultOrder);
+    }
+  });
+
   test(`${relative}: 表格支持按列进行自然排序且置顶行始终排在最前面`, async () => {
     const app = await loadFrontend(directory, true, {
       packages: [
@@ -1279,12 +1385,10 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.match(app.nodes["panel-package"].innerHTML, /row-pinned/);
   });
 
-  test(`${relative}: 未配置显示页面时四个页面全部显示并勾选`, async () => {
+  test(`${relative}: 未配置显示页面时默认不勾选免安装软件`, async () => {
     const app = await loadFrontend(directory, true);
-    assert.ok(app.tabs.every(tab => !tab.classList.contains("hidden")));
-    for (const key of ["cli", "plus", "portable", "package"]) {
-      assert.equal(app.nodes[`tab-visible-${key}`].checked, true);
-    }
+    assert.deepEqual(app.tabs.map(tab => tab.classList.contains("hidden")), [false, false, true, false]);
+    assert.deepEqual(app.tabs.map(tab => app.nodes[`tab-visible-${tab.dataset.tab}`].checked), [true, true, false, true]);
   });
 
   test(`${relative}: 隐藏的页面不显示，当前页被隐藏时切换到第一个可见页面且不自动检查`, async () => {
@@ -1389,6 +1493,27 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     app.context.logLine("后续操作日志");
     assert.match(app.nodes.log.textContent, /后续操作日志/);
     assert.doesNotMatch(app.nodes.log.textContent, /管理页面就绪/);
+  });
+
+  test(`${relative}: 安装包标签仅在已安装软件可升级时显示红点`, async () => {
+    const current = {id: "current", repository: "example/current", installed_version: "1.0.0", latest: "1.0.0", update: false};
+    const app = await loadFrontend(directory, true, {packages: [
+      {id: "uninstalled", repository: "example/uninstalled", latest: "1.0.0", update: true},
+      {id: "unknown", repository: "example/unknown", installed_dir: "/Applications/Unknown.app", update: true},
+      current
+    ]});
+    const badge = app.nodes["dot-package"];
+    assert.equal(badge.classList.contains("hidden"), true);
+
+    current.latest = "2.0.0";
+    current.update = true;
+    await app.context.refresh();
+    assert.equal(badge.classList.contains("hidden"), false);
+
+    current.installed_version = "2.0.0";
+    current.update = false;
+    await app.context.refresh();
+    assert.equal(badge.classList.contains("hidden"), true);
   });
 
   test(`${relative}: 已安装且无更新时显示重装并使用浅灰样式，有更新显示升级，未安装显示安装`, async () => {

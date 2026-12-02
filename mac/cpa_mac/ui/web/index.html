@@ -23,7 +23,7 @@
   <nav class="main-tabs">
     <button type="button" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli">◆</span></button>
     <button type="button" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus">◆</span></button>
-    <button type="button" data-tab="portable">免安装软件 <span class="tab-dot hidden" id="dot-portable">◆</span></button>
+    <button type="button" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable">◆</span></button>
     <button type="button" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package">◆</span></button>
   </nav>
 </div>
@@ -40,6 +40,8 @@
 
   <!-- 安装向导软件 面板 -->
   <section id="panel-package" class="panel-section hidden"></section>
+
+  <button id="row-remove-menu" type="button" class="btn-default hidden">移除记录</button>
 
   <!-- 全局进度条 (仅任务进行时显示) -->
   <div id="progress-container" class="progress-wrap hidden">
@@ -129,7 +131,7 @@
           <div class="feature-options">
             <label class="feature-option"><input id="tab-visible-cli" type="checkbox" data-visible-tab="cli" checked><span>CLIProxyAPI</span></label>
             <label class="feature-option"><input id="tab-visible-plus" type="checkbox" data-visible-tab="plus" checked><span>CPA-Manager-Plus</span></label>
-            <label class="feature-option"><input id="tab-visible-portable" type="checkbox" data-visible-tab="portable" checked><span>免安装软件</span></label>
+            <label class="feature-option"><input id="tab-visible-portable" type="checkbox" data-visible-tab="portable"><span>免安装软件</span></label>
             <label class="feature-option"><input id="tab-visible-package" type="checkbox" data-visible-tab="package" checked><span>安装向导软件 / 安装包</span></label>
           </div>
           <span class="settings-hint">取消勾选后隐藏对应功能页面，至少保留一个。</span>

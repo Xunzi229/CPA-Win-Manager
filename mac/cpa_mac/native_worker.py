@@ -318,8 +318,9 @@ def execute(request, output=emit, cancel=None):
                     break
             if release is None:
                 release = release_selection.fetch_release(record["repository"], target_tag, proxy, prerelease)
-            assets = release_selection.compatible_assets(release, mode, host_architecture())
-            recommended = github.recommend(assets, mode, host_architecture())
+            architecture = host_architecture()
+            assets = release_selection.compatible_assets(release, mode, architecture)
+            recommended = release_selection.recommend_asset(assets, mode, architecture, record)
             return {"tag": release["tag"], "assets": [{"name": item["name"], "size": item.get("size")} for item in assets],
                     "recommended": recommended["name"] if recommended else ""}
         value = release_selection.selection(record, mode, host_architecture(), body, proxy, prerelease)
@@ -358,20 +359,14 @@ def execute(request, output=emit, cancel=None):
                                 force=body.get("force", False))
                     except Exception as error:
                         report(None, f"{record['name']}：拉取历史版本提示：{error}")
-                record_for_resolve = dict(record)
-                if action == "check":
-                    record_for_resolve["selected_tag"] = ""
-                    record_for_resolve["selected_asset"] = ""
-                release, asset = release_selection.resolve(record_for_resolve, mode, host_architecture(), proxy, prerelease,
+                selection = release_selection.latest_selection(record) if action == "check" else {}
+                release, asset = release_selection.resolve({**record, **selection}, mode, host_architecture(), proxy, prerelease,
                                                             force=body.get("force", False), latest=latest)
                 local = software.installed_tag(Path(record["directory"]).expanduser()) if mode == "portable" else record.get("local", "")
                 latest_tag = latest["tag"] if latest else release["tag"]
                 target_tag = latest_tag if action == "check" else (record.get("selected_tag") or latest_tag)
                 value = {"latest": latest_tag, "asset": asset["name"], "local": local,
-                         "update": not local or has_update(local, target_tag)}
-                if action == "check":
-                    value["selected_tag"] = ""
-                    value["selected_asset"] = ""
+                         "update": not local or has_update(local, target_tag), **selection}
                 output({"type": "record", "mode": mode, "id": record["id"], "repository": record["repository"], "value": value})
                 if not asset:
                     raise ValueError("该发布没有适合当前 Mac 架构的附件。")
@@ -411,6 +406,9 @@ def execute(request, output=emit, cancel=None):
             detail = record["name"] + "：" + str(error)
             errors.append(detail)
             report(None, detail)
+        finally:
+            if action == "check" and body.get("all"):
+                output({"type": "check_finished", "id": record["id"]})
     if errors:
         raise RuntimeError("部分操作失败：\n" + "\n".join(errors))
     return {"ok": True}

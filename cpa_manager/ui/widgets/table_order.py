@@ -51,7 +51,8 @@ class TableOrder:
         if self.column:
             rows.sort(key=lambda row: sort_value(self.table.set(row, self.column), self.column),
                       reverse=self.descending)
-        rows.sort(key=lambda row: profiles.get(row, {}).get("pinned") is not True)
+        installed = set(self.table.tag_has("installed"))
+        rows.sort(key=lambda row: (profiles.get(row, {}).get("pinned") is not True, row not in installed))
         for position, row in enumerate(rows):
             pinned = profiles.get(row, {}).get("pinned") is True
             tags = [tag for tag in self.table.item(row, "tags") if tag != "pinned"]

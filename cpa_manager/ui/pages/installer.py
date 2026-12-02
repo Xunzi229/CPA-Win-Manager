@@ -454,10 +454,11 @@ class InstallerPage:
             local = "检测中…"
         values = (profile["name"], profile["repository"], local, release.get("tag", "—"), package,
                   size_text(asset.get("size")) if asset else "—")
+        tags = ("installed",) if installed else ()
         if self.table.exists(profile["id"]):
-            self.table.item(profile["id"], values=values)
+            self.table.item(profile["id"], values=values, tags=tags)
         else:
-            self.table.insert("", "end", iid=profile["id"], values=values)
+            self.table.insert("", "end", iid=profile["id"], values=values, tags=tags)
         catalog = backend.catalog(profile)
         latest = catalog[0] if catalog else release
         self.update_badges.set(profile["id"], bool(installed) and installed_update_available(installed["version"], latest.get("tag")))

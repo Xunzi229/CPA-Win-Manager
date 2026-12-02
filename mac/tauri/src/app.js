@@ -18,6 +18,7 @@ let refreshGeneration = 0;
 const pendingServiceActions = {};
 const pendingButtonActions = new Map();
 const busyButtonStates = new WeakMap();
+const batchCheckRows = { portable: new Set(), package: new Set() };
 const inlineReleases = {};
 const inlineAssets = {};
 const inlineLoading = {};
@@ -72,6 +73,14 @@ function syncBusyButtons() {
   document.querySelectorAll("button").forEach(button => {
     const buttons = pendingButtonActions.get(buttonActionKey(button));
     if (buttons) markButtonBusy(button, buttons);
+  });
+}
+
+function syncBatchCheckButtons() {
+  document.querySelectorAll("button[data-row-check]").forEach(button => {
+    const checking = batchCheckRows[button.dataset.rowCheck].has(button.dataset.id);
+    button.textContent = checking ? "检查中" : "检查";
+    setButtonDisabled(button, checking);
   });
 }
 
@@ -631,28 +640,16 @@ function compareSortValues(valA, valB, colKey) {
 function getSortedAndPinnedRows(mode) {
   const listKey = mode === "portable" ? "portable" : "packages";
   const rows = (state?.[listKey] || []).slice();
-  const sortConf = tableSort[mode];
+  const { column, desc } = tableSort[mode];
 
-  const pinnedRows = [];
-  const normalRows = [];
-  for (const r of rows) {
-    if (r.pinned) pinnedRows.push(r);
-    else normalRows.push(r);
-  }
-
-  if (sortConf && sortConf.column) {
-    const colKey = sortConf.column;
-    const descMult = sortConf.desc ? -1 : 1;
-    const comparator = (r1, r2) => {
-      const val1 = getColumnSortValue(r1, colKey, mode);
-      const val2 = getColumnSortValue(r2, colKey, mode);
-      return compareSortValues(val1, val2, colKey) * descMult;
-    };
-    pinnedRows.sort(comparator);
-    normalRows.sort(comparator);
-  }
-
-  return [...pinnedRows, ...normalRows];
+  return rows.sort((first, second) => {
+    const groupOrder = Number(Boolean(second.pinned)) - Number(Boolean(first.pinned))
+      || Number(isSoftwareInstalled(second, mode)) - Number(isSoftwareInstalled(first, mode));
+    if (groupOrder || !column) return groupOrder;
+    const firstValue = getColumnSortValue(first, column, mode);
+    const secondValue = getColumnSortValue(second, column, mode);
+    return compareSortValues(firstValue, secondValue, column) * (desc ? -1 : 1);
+  });
 }
 
 function handleColumnSort(mode, col) {
@@ -696,16 +693,20 @@ async function handleTogglePin(mode, id) {
   }
 }
 
+function isSoftwareInstalled(row, mode) {
+  return Boolean(row.local || (mode === "package" && (row.installed_dir || row.installed_version)));
+}
+
+function hasSoftwareUpgrade(row, mode) {
+  const localVersion = mode === "package" ? (row.installed_version || row.local) : row.local;
+  return Boolean(localVersion && row.update);
+}
+
 function installButtonMeta(row, mode) {
-  const localVer = mode === "package" ? (row.installed_version || row.local || "") : (row.local || "");
-  const isInstalled = mode === "package"
-    ? Boolean(row.installed_dir || localVer)
-    : Boolean(localVer);
-  const hasUpgrade = Boolean(localVer && row.update);
-  if (!isInstalled) {
+  if (!isSoftwareInstalled(row, mode)) {
     return { label: "安装", cls: row.update ? "btn-primary" : "btn-subtle" };
   }
-  if (hasUpgrade) {
+  if (hasSoftwareUpgrade(row, mode)) {
     return { label: "升级", cls: "btn-primary" };
   }
   return { label: "重装", cls: "btn-muted" };
@@ -881,7 +882,7 @@ function packagePanel() {
       </table>
     </div>
 
-    <div class="meta-hint">在表格列中可直接切换目标版本与安装附件；批量下载遵循已保存的选择，不自动降级；卸载不删除个人配置。</div>
+    <div class="meta-hint">可直接切换目标版本与安装附件；新版优先匹配手选附件类型。批量下载遵循已保存的选择，不自动降级；卸载不删除个人配置。</div>
     <div class="meta-hint">填写 GitHub 地址添加软件，或选择一行检查、安装、更新。</div>
   `;
 }
@@ -905,13 +906,12 @@ function renderInlineVersionOptions(row) {
   return html;
 }
 
-function renderInlineAssetOptions(row, tag, chosenAsset) {
-  const activeTag = tag !== undefined ? tag : (row.selected_tag || row.latest || "");
+function renderInlineAssetOptions(row, activeTag = row.selected_tag || row.latest || "") {
   const cached = inlineAssets[row.id]?.[activeTag];
   const assets = cached?.assets || [];
-  const selectedAsset = chosenAsset !== undefined ? chosenAsset : (row.selected_asset || "");
   const autoName = cached?.recommended || row.asset || "";
-  const defaultLabel = autoName ? esc(autoName) : "推荐附件";
+  const selectedAsset = row.selected_asset || (row.preferred_asset ? autoName : "");
+  const defaultLabel = row.preferred_asset ? "清除附件偏好（自动推荐）" : esc(autoName || "推荐附件");
   let html = '<option value="">' + defaultLabel + "</option>";
   if (selectedAsset && !assets.some(a => a.name === selectedAsset)) {
     html += '<option value="' + esc(selectedAsset) + '" selected>' + esc(selectedAsset) + "</option>";
@@ -947,7 +947,6 @@ async function preloadRowOptions(id, repository, tag) {
       const row = (state.packages || []).find(p => p.id === id);
       if (aSelect && row && document.activeElement !== aSelect) {
         aSelect.innerHTML = renderInlineAssetOptions(row, currentTag);
-        aSelect.value = row.selected_asset || "";
       }
     }
   } catch (_) {
@@ -1001,20 +1000,8 @@ async function handleInlineVersionChange(event) {
   if (assetSelect) assetSelect.disabled = true;
 
   try {
-    let assetsInfo = inlineAssets[id]?.[newTag];
-    if (!assetsInfo && newTag) {
-      assetsInfo = await api("/api/software/package/release-assets", {
-        id, repository: row.repository, tag: newTag
-      });
-      if (!inlineAssets[id]) inlineAssets[id] = {};
-      inlineAssets[id][newTag] = assetsInfo;
-    }
-
-    const prevAsset = row.selected_asset || "";
-    const targetAsset = (prevAsset && assetsInfo?.assets?.some(a => a.name === prevAsset)) ? prevAsset : "";
-
     const result = await api("/api/software/package/select-release", {
-      id, repository: row.repository, tag: newTag, asset: targetAsset
+      id, repository: row.repository, tag: newTag
     });
     state = result;
     render();
@@ -1043,6 +1030,7 @@ async function handleInlineAssetChange(event) {
     const result = await api("/api/software/package/select-release", {
       id, repository: row.repository, tag: currentTag, asset: newAsset
     });
+    delete inlineAssets[id];
     state = result;
     render();
     logLine(softwareDisplayName(row) + "：已切换安装附件为 " + (newAsset || "推荐附件") + "。");
@@ -1101,7 +1089,7 @@ function render() {
   const cliHasUp = state.projects && state.projects.cli && state.projects.cli.update;
   const plusHasUp = state.projects && state.projects.plus && state.projects.plus.update;
   const portHasUp = (state.portable || []).some(r => r.update);
-  const pkgHasUp = (state.packages || []).some(r => r.update);
+  const pkgHasUp = (state.packages || []).some(row => hasSoftwareUpgrade(row, "package"));
 
   document.getElementById("dot-cli").classList.toggle("hidden", !cliHasUp);
   document.getElementById("dot-plus").classList.toggle("hidden", !plusHasUp);
@@ -1174,6 +1162,7 @@ function render() {
   document.querySelectorAll(".quick-pill").forEach(pill => {
     pill.classList.toggle("active", parseInt(pill.dataset.workers, 10) === curWorkers);
   });
+  syncBatchCheckButtons();
   syncBusyButtons();
 }
 
@@ -1262,7 +1251,7 @@ async function refreshAdminKey(manual = false) {
 let activePollCount = 0;
 let hideProgressTimer = null;
 
-async function poll(jobId, onBeforeRefresh = null) {
+async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
   const container = document.getElementById("progress-container");
   const bar = document.getElementById("progress-bar");
   const statusEl = document.getElementById("status-text");
@@ -1295,6 +1284,7 @@ async function poll(jobId, onBeforeRefresh = null) {
       await new Promise(r => setTimeout(r, 400));
       try {
         const job = await api(`/api/job/${jobId}`);
+        onProgress?.(job);
         const isWaitingInQueue = Boolean(job.queued) && !job.done && activePollCount > 1;
         if (!isWaitingInQueue && job.progress !== undefined) {
           bar.style.width = `${job.progress}%`;
@@ -1460,10 +1450,11 @@ function renderAssociateList(query) {
 }
 
 const TAB_KEYS = ["cli", "plus", "portable", "package"];
+const DEFAULT_VISIBLE_TABS = ["cli", "plus", "package"];
 
 function visibleTabs() {
   const saved = Array.isArray(state?.visible_tabs) ? state.visible_tabs.filter(key => TAB_KEYS.includes(key)) : [];
-  return saved.length ? saved : TAB_KEYS;
+  return saved.length ? saved : DEFAULT_VISIBLE_TABS;
 }
 
 function selectTab(key) {
@@ -1951,15 +1942,6 @@ async function performClick(event) {
     if (rowAction === "check") {
       delete inlineReleases[id];
       delete inlineAssets[id];
-      const row = (state[rowMode === "portable" ? "portable" : "packages"] || []).find(p => p.id === id);
-      if (row) {
-        row.selected_tag = "";
-        row.selected_asset = "";
-      }
-      const vSelect = document.getElementById("pkg-version-" + id);
-      if (vSelect) vSelect.value = "";
-      const aSelect = document.getElementById("pkg-asset-" + id);
-      if (aSelect) aSelect.value = "";
     }
     try {
       const data = await api(`/api/software/${rowMode}/${rowAction}`, {id, force: rowAction === "check"});
@@ -1998,26 +1980,30 @@ async function performClick(event) {
 
   if (target.dataset.checkAll) {
     const mode = target.dataset.checkAll;
+    const pending = batchCheckRows[mode];
     lastJobAction = "check";
     Object.keys(inlineReleases).forEach(k => delete inlineReleases[k]);
     Object.keys(inlineAssets).forEach(k => delete inlineAssets[k]);
-    (state[mode === "portable" ? "portable" : "packages"] || []).forEach(row => {
-      row.selected_tag = "";
-      row.selected_asset = "";
-      const vSelect = document.getElementById("pkg-version-" + row.id);
-      if (vSelect) vSelect.value = "";
-      const aSelect = document.getElementById("pkg-asset-" + row.id);
-      if (aSelect) aSelect.value = "";
-    });
+    (state[mode === "portable" ? "portable" : "packages"] || []).forEach(row => pending.add(row.id));
+    syncBatchCheckButtons();
     try {
       const data = await api(`/api/software/${mode}/check`, {all: true, force: true});
       if (data && data.job_id) {
         await poll(data.job_id, () => {
           Object.keys(inlineReleases).forEach(k => delete inlineReleases[k]);
           Object.keys(inlineAssets).forEach(k => delete inlineAssets[k]);
+        }, job => {
+          const previousSize = pending.size;
+          if (job.done) pending.clear();
+          else job.checked_ids?.forEach(id => pending.delete(id));
+          if (pending.size !== previousSize) syncBatchCheckButtons();
         });
       }
     } catch (err) { showMessage(err.message); }
+    finally {
+      pending.clear();
+      syncBatchCheckButtons();
+    }
     return;
   }
   if (target.dataset.upgradeAll) {
@@ -2031,11 +2017,11 @@ async function performClick(event) {
   }
   if (target.dataset.remove) {
     const mode = target.dataset.remove;
-    const id = selected[mode];
+    const id = target.dataset.id || selected[mode];
     if (!id) return showMessage("请先在列表中选中一行。");
-    if (!await confirmAction("确定从列表中移出该配置记录？")) return;
+    if (!await confirmAction("确定从列表中移出该配置记录？不会卸载软件或删除本地文件。")) return;
     state = await api(`/api/software/${mode}/remove`, {id});
-    selected[mode] = "";
+    if (selected[mode] === id) selected[mode] = "";
     render();
     return;
   }
@@ -2113,7 +2099,23 @@ async function performClick(event) {
   }
 }
 
+const rowRemoveMenu = document.getElementById("row-remove-menu");
+
+document.body.addEventListener("contextmenu", event => {
+  rowRemoveMenu.classList.add("hidden");
+  const row = event.target.closest("tr[data-mode][data-id]");
+  if (!row) return;
+  event.preventDefault();
+  rowRemoveMenu.dataset.remove = row.dataset.mode;
+  rowRemoveMenu.dataset.id = row.dataset.id;
+  rowRemoveMenu.classList.remove("hidden");
+  rowRemoveMenu.style.left = `${Math.min(event.clientX, window.innerWidth - rowRemoveMenu.offsetWidth)}px`;
+  rowRemoveMenu.style.top = `${Math.min(event.clientY, window.innerHeight - rowRemoveMenu.offsetHeight)}px`;
+  rowRemoveMenu.focus();
+});
+
 document.body.addEventListener("click", async event => {
+  rowRemoveMenu.classList.add("hidden");
   const link = typeof event?.target?.closest === "function" ? event.target.closest("a[href]") : null;
   if (link && typeof link.getAttribute === "function") {
     const href = (link.getAttribute("href") || "").trim();
@@ -2178,6 +2180,7 @@ document.body.addEventListener("focusout", async event => {
 });
 
 document.body.addEventListener("keydown", event => {
+  if (event.key === "Escape") rowRemoveMenu.classList.add("hidden");
   const target = event.target;
   if (target && (target.id === "dir-cli" || target.id === "dir-plus")) {
     if (event.key === "Enter") {

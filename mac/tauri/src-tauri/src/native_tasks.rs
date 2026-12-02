@@ -40,7 +40,7 @@ fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
             let records = if event["mode"] == "portable" { &mut cfg.portable } else { &mut cfg.packages };
             if let Some(record) = records.iter_mut().find(|record| record.id == event["id"] && record.repository == event["repository"]) {
                 let mut value = serde_json::to_value(&*record).map_err(|error| error.to_string())?;
-                for field in ["local", "latest", "asset", "update", "selected_tag", "selected_asset", "installed_id", "installed_name", "installed_version", "installed_dir", "installed_auto_disabled"] {
+                for field in ["local", "latest", "asset", "update", "selected_tag", "selected_asset", "preferred_asset", "installed_id", "installed_name", "installed_version", "installed_dir", "installed_auto_disabled"] {
                     if let Some(update) = event["value"].get(field) {
                         value[field] = update.clone();
                     }
@@ -104,12 +104,13 @@ async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Va
                     apply_event(&mut cfg, &event)?;
                     save_config(&cfg);
                 }
-                if event["type"] == "progress" {
+                if matches!(event["type"].as_str(), Some("progress" | "check_finished")) {
                     if let Some(id) = job_id {
                         let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
                         if let Some(job) = jobs.get_mut(id).filter(|job| !job.done) {
                             if let Some(progress) = event["progress"].as_f64() { job.progress = progress.clamp(0.0, 100.0) as u32; }
                             if let Some(line) = event["line"].as_str() { job.lines.push(line.into()); }
+                            if let Some(row_id) = event["id"].as_str() { job.checked_ids.push(row_id.into()); }
                         }
                     }
                 }
@@ -156,6 +157,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
             error: String::new(),
             progress: 0,
             lines: vec!["已加入检查队列，等待当前任务完成…".into()],
+            checked_ids: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             request: Some(request),
         });
@@ -168,6 +170,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
         error: String::new(),
         progress: 0,
         lines: vec!["任务已开始。".into()],
+        checked_ids: Vec::new(),
         cancelled: Arc::new(AtomicBool::new(false)),
         request: None,
     });
@@ -282,12 +285,14 @@ mod tests {
         })).unwrap();
         assert!(record.selected_tag.is_empty());
         assert!(record.selected_asset.is_empty());
+        assert!(record.preferred_asset.is_empty());
         cfg.packages.push(record);
         apply_event(&mut cfg, &json!({"type":"record", "mode":"package", "id":"test", "repository":"example/test",
-            "value":{"selected_tag":"v2", "selected_asset":"manual.zip", "asset":"manual.zip"}})).unwrap();
+            "value":{"selected_tag":"v2", "selected_asset":"manual.zip", "preferred_asset":"manual.zip", "asset":"manual.zip"}})).unwrap();
         let restored: SavedConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(restored.packages[0].selected_tag, "v2");
         assert_eq!(restored.packages[0].selected_asset, "manual.zip");
+        assert_eq!(restored.packages[0].preferred_asset, "manual.zip");
         assert_eq!(restored.packages[0].latest, "v3");
         apply_event(&mut cfg, &json!({"type":"record", "mode":"package", "id":"test", "repository":"different/test",
             "value":{"selected_tag":"v4", "selected_asset":"wrong.zip"}})).unwrap();

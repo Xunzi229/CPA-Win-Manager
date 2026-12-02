@@ -1,5 +1,6 @@
 """Release and asset selection for Mac software records."""
 import json
+from os.path import commonprefix
 import re
 import urllib.parse
 
@@ -141,14 +142,64 @@ def compatible_assets(release, mode, architecture):
     return [asset for asset in release.get("assets", []) if github.recommend([asset], mode, architecture)]
 
 
+def asset_preference(record):
+    return record.get("preferred_asset") or record.get("selected_asset") or ""
+
+
+def latest_selection(record):
+    return {"selected_tag": "", "selected_asset": "", "preferred_asset": asset_preference(record)}
+
+
+def asset_family(name):
+    name = name.lower()
+    suffix = next((suffix for suffix in github.PACKAGE_SUFFIXES + github.ARCHIVE_SUFFIXES if name.endswith(suffix)), "")
+    stem = re.sub(r"(?<![a-z0-9])(?:v\d+|\d+\.\d+)(?:\.\d+)*(?![a-z0-9])", "", name.removesuffix(suffix))
+    return suffix, re.sub(r"[-_.\s]+", "-", stem.replace("aarch64", "arm64")).strip("-")
+
+
+def asset_prefix_score(preferred, candidate):
+    preferred_suffix, preferred_stem = preferred
+    candidate_suffix, candidate_stem = candidate
+    if preferred_suffix != candidate_suffix:
+        return (0, 0, 0)
+    if preferred_stem == candidate_stem:
+        return (2, 0, 0)
+    preferred_words = preferred_stem.split("-")
+    candidate_words = candidate_stem.split("-")
+    prefix = commonprefix((preferred_stem, candidate_stem)).rstrip("-")
+    preferred_head, candidate_head = preferred_words[0], candidate_words[0]
+    shorter_head = min(len(preferred_head), len(candidate_head))
+    if preferred_head != candidate_head and (len(prefix) < 3 or 2 * len(prefix) < shorter_head):
+        return (0, 0, 0)
+    variants = r"(?:^|-)(alpha|beta|rc|preview|nightly|portable|plugin)\d*(?=-|$)"
+    if not prefix or set(re.findall(variants, preferred_stem)) != set(re.findall(variants, candidate_stem)):
+        return (0, 0, 0)
+    return (1, len(prefix), len(set(preferred_words).intersection(candidate_words)))
+
+
+def recommend_asset(candidates, mode, architecture, record):
+    preferred = asset_preference(record)
+    if preferred:
+        exact = next((item for item in candidates if item["name"] == preferred), None)
+        if exact:
+            return exact
+        family = asset_family(preferred)
+        ranked = [(asset_prefix_score(family, asset_family(item["name"])), item) for item in candidates]
+        best = max((score for score, _ in ranked), default=(0, 0, 0))
+        if best[0]:
+            matches = [item for score, item in ranked if score == best]
+            return github.recommend(matches, mode, architecture)
+    return github.recommend(candidates, mode, architecture)
+
+
 def resolve(record, mode, architecture, proxy="", include_prerelease=False, force=False, latest=None):
     tag = record.get("selected_tag") or ""
     release = latest if not tag and latest is not None else fetch_release(
         record["repository"], tag, proxy, include_prerelease, force)
     name = record.get("selected_asset") or ""
     candidates = compatible_assets(release, mode, architecture)
-    asset = next((item for item in candidates if item["name"] == name), None) if name else github.recommend(
-        candidates, mode, architecture)
+    asset = next((item for item in candidates if item["name"] == name), None) if name else recommend_asset(
+        candidates, mode, architecture, record)
     if asset is None:
         raise ValueError("所选版本/附件不存在或不适合当前 Mac 架构；请重新选择，不会静默替换附件。")
     return release, asset
@@ -158,6 +209,8 @@ def selection(record, mode, architecture, body, proxy="", include_prerelease=Fal
     tag, name = body.get("tag", ""), body.get("asset", "")
     if not isinstance(tag, str) or not isinstance(name, str):
         raise ValueError("版本与附件必须是文本。")
-    release, asset = resolve({**record, "selected_tag": tag, "selected_asset": name},
+    preferred = name if "asset" in body else asset_preference(record)
+    release, asset = resolve({**record, "selected_tag": tag, "selected_asset": name, "preferred_asset": preferred},
                              mode, architecture, proxy, include_prerelease, force=True)
-    return {"selected_tag": release["tag"] if name else tag, "selected_asset": name, "asset": asset["name"]}
+    return {"selected_tag": release["tag"] if name else tag, "selected_asset": name,
+            "preferred_asset": preferred, "asset": asset["name"]}

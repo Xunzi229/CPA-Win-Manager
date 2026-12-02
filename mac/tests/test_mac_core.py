@@ -171,6 +171,17 @@ class InstallTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_visible_tabs_default_and_preserve_saved_selection(self):
+        from unittest.mock import patch
+        from cpa_mac.state import load_data, save_data
+
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"CPA_MAC_HOME": temporary}):
+            data = load_data()
+            self.assertEqual(data["visible_tabs"], ["cli", "plus", "package"])
+            data["visible_tabs"] = ["portable"]
+            save_data(data)
+            self.assertEqual(load_data()["visible_tabs"], ["portable"])
+
     def test_roundtrip_is_private(self):
         with tempfile.TemporaryDirectory() as temporary:
             previous = os.environ.get("CPA_MAC_HOME")

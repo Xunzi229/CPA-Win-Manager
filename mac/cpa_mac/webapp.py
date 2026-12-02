@@ -32,6 +32,7 @@ class Job:
         self.error = ""
         self.progress = 0
         self.lines = []
+        self.checked_ids = []
         self.cancel = threading.Event()
         self.lock = threading.Lock()
 
@@ -52,7 +53,7 @@ class Job:
     def snapshot(self):
         with self.lock:
             return {"id": self.id, "done": self.done, "queued": self.queued, "error": self.error,
-                    "progress": self.progress, "lines": list(self.lines)}
+                    "progress": self.progress, "lines": list(self.lines), "checked_ids": list(self.checked_ids)}
 
 
 class Store:
@@ -389,15 +390,13 @@ def check_record(store, mode, record, report, force=False):
         report(None, f"{record['name']}：拉取历史版本失败（{error}），尝试仅获取最新版本…")
         release = github.fetch_latest(record["repository"], proxy,
                                       include_prerelease=store.prerelease(), force=force)
-    target, asset = release_selection.resolve({**record, "selected_tag": "", "selected_asset": ""},
+    selection = release_selection.latest_selection(record)
+    target, asset = release_selection.resolve({**record, **selection},
                                                mode, host_architecture(), proxy,
                                                store.prerelease(), force, latest=release)
     if asset is None:
         raise RuntimeError(f"{record['name']} 的最新 Release 没有适合当前 Mac 的附件。")
-    record["latest"] = release["tag"]
-    record["asset"] = asset["name"]
-    record["selected_tag"] = ""
-    record["selected_asset"] = ""
+    record.update(selection, latest=release["tag"], asset=asset["name"])
     store.save()
     local = software.installed_tag(record["directory"]) if mode == "portable" else ""
     if has_update(local, release["tag"]):
@@ -679,8 +678,9 @@ class Handler(BaseHTTPRequestHandler):
                         break
                 if release is None:
                     release = release_selection.fetch_release(record["repository"], target_tag, store.proxy(), store.prerelease())
-                assets = release_selection.compatible_assets(release, mode, host_architecture())
-                recommended = github.recommend(assets, mode, host_architecture())
+                architecture = host_architecture()
+                assets = release_selection.compatible_assets(release, mode, architecture)
+                recommended = release_selection.recommend_asset(assets, mode, architecture, record)
                 return {"tag": release["tag"], "assets": [{"name": item["name"], "size": item.get("size")} for item in assets],
                         "recommended": recommended["name"] if recommended else ""}
             if store.has_unfinished():
@@ -748,6 +748,7 @@ class Handler(BaseHTTPRequestHandler):
                     record["asset"] = ""
                     record["selected_tag"] = ""
                     record["selected_asset"] = ""
+                    record["preferred_asset"] = ""
                     new_proj = repo.rstrip("/").rsplit("/", 1)[-1]
                     if new_proj:
                         record["name"] = new_proj
@@ -791,9 +792,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("列表是空的。")
 
                 def work(report):
+                    job = store.job
                     for item in items:
                         cancelled(store)
-                        check_record(store, mode, item, report, force=force)
+                        try:
+                            check_record(store, mode, item, report, force=force)
+                        finally:
+                            with job.lock:
+                                job.checked_ids.append(item["id"])
 
                 return {"job_id": store.start(work, allow_queue=True)}
             record = find_record(store, mode, body.get("id"))

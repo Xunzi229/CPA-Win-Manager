@@ -245,6 +245,22 @@ class SoftwareSwitchTests(unittest.TestCase):
             self.assertEqual(original.read_text(encoding="utf-8"), "keep")
             self.page.check.assert_not_called()
 
+    def test_portable_rows_sort_by_installation_within_pin_groups(self):
+        first, installed, last = self.profiles
+        first["pinned"] = installed["pinned"] = True
+        installed["directory"] = str(self.root)
+        metadata = self.root / ".github-install.json"
+        metadata.write_text(json.dumps({"repository": installed["repository"], "version": "v1"}), encoding="utf-8")
+
+        self.page.update_labels()
+        self.assertEqual(self.page.table.get_children(), (installed["id"], first["id"], last["id"]))
+        self.page.table_order.sort("repository")
+        self.assertEqual(self.page.table.get_children(), (installed["id"], first["id"], last["id"]))
+
+        metadata.unlink()
+        self.page.update_labels()
+        self.assertEqual(self.page.table.get_children(), (first["id"], installed["id"], last["id"]))
+
     def test_invalid_directory_and_failed_save_keep_previous_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             self.page.variables["directory"].set(directory)

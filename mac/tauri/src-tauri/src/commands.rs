@@ -453,7 +453,7 @@ pub async fn software_action(
                 id: format!("{:x}", rand_u128()), name, repository: repo, directory,
                 preserve: body["preserve"].as_str().unwrap_or("").trim().into(),
                 latest: String::new(), asset: String::new(), local: String::new(), update: false,
-                selected_tag: String::new(), selected_asset: String::new(),
+                selected_tag: String::new(), selected_asset: String::new(), preferred_asset: String::new(),
                 installed_id: String::new(), installed_name: String::new(), installed_version: String::new(),
                 installed_dir: String::new(), installed_auto_disabled: false,
                 pinned: false,
@@ -486,6 +486,7 @@ pub async fn software_action(
                     if repository != record.repository {
                         record.latest.clear(); record.asset.clear(); record.update = false;
                         record.selected_tag.clear(); record.selected_asset.clear();
+                        record.preferred_asset.clear();
                         if let Some(project) = repository.rsplit("/").next() {
                             if !project.is_empty() {
                                 record.name = project.to_string();
@@ -719,13 +720,18 @@ mod tests {
         let tabs = vec!["package".to_string(), "unknown".to_string(), "cli".to_string(), "cli".to_string()];
         assert_eq!(normalize_visible_tabs(&tabs), vec!["cli".to_string(), "package".to_string()]);
         assert!(normalize_visible_tabs(&["unknown".to_string()]).is_empty());
-        let saved: crate::state::SavedConfig = serde_json::from_value(json!({
+        let mut config = json!({
             "proxy_enabled": false, "proxy": "", "download_directory": "", "download_workers": 4,
             "prerelease": false, "cli_directory": "", "plus_directory": "", "portable": [], "packages": []
-        })).unwrap();
-        assert_eq!(saved.visible_tabs, default_visible_tabs());
+        });
+        let saved: crate::state::SavedConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(saved.visible_tabs, ["cli", "plus", "package"]);
+        assert_eq!(crate::state::SavedConfig::default().visible_tabs, saved.visible_tabs);
         assert!(saved.github_mirror.is_empty());
         assert!(!saved.mirror_use_proxy);
+        config["visible_tabs"] = json!(["portable"]);
+        let saved: crate::state::SavedConfig = serde_json::from_value(config).unwrap();
+        assert_eq!(saved.visible_tabs, ["portable"]);
     }
 
     #[test]
