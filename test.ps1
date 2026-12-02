@@ -49,6 +49,8 @@ foreach ($mode in @('running', 'other-directory', 'not-running', 'timeout', 'fai
         $runner = @'
 param([string]$Source, [string]$Target, [string]$Mode)
 $ErrorActionPreference = 'Stop'
+# .NET Framework expands 8.3 TEMP paths; compare the same canonical target as the build.
+$Target = [IO.Path]::GetFullPath($Target)
 $parseErrors = $null
 $tokens = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$parseErrors)
