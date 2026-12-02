@@ -16,41 +16,45 @@ macOS 实现在 [`mac/`](mac/README.md)，与 Windows 程序分开。
 
 ## 界面截图
 
+Windows 截图更新于 **2026-12-02**，展示 **v1.5.22** 的最新界面。截图使用独立演示配置：个人安装路径替换为示例目录，管理员 Key、代理地址及凭据留空，仅展示公开软件信息。macOS 截图沿用现有版本。
+
+点击图片可查看原图。“关联已安装软件”展示搜索后的空列表，避免公开本机已安装软件清单。
+
 <table>
   <tr><th>页面</th><th>Windows</th><th>macOS</th></tr>
   <tr>
     <td>CLIProxyAPI</td>
-    <td><img src="img/01-CLIProxyAPI.png" width="420" alt="Windows CLIProxyAPI"></td>
-    <td><img src="img/mac/01-CLIProxyAPI.png" width="420" alt="macOS CLIProxyAPI"></td>
+    <td><a href="img/01-CLIProxyAPI.png"><img src="img/01-CLIProxyAPI.png" width="420" alt="Windows CLIProxyAPI"></a></td>
+    <td><a href="img/mac/01-CLIProxyAPI.png"><img src="img/mac/01-CLIProxyAPI.png" width="420" alt="macOS CLIProxyAPI"></a></td>
   </tr>
   <tr>
     <td>CPA-Manager-Plus</td>
-    <td><img src="img/02-CPA-Manager-Plus.png" width="420" alt="Windows CPA-Manager-Plus"></td>
-    <td><img src="img/mac/02-CPA-Manager-Plus.png" width="420" alt="macOS CPA-Manager-Plus"></td>
+    <td><a href="img/02-CPA-Manager-Plus.png"><img src="img/02-CPA-Manager-Plus.png" width="420" alt="Windows CPA-Manager-Plus"></a></td>
+    <td><a href="img/mac/02-CPA-Manager-Plus.png"><img src="img/mac/02-CPA-Manager-Plus.png" width="420" alt="macOS CPA-Manager-Plus"></a></td>
   </tr>
   <tr>
     <td>免安装软件</td>
-    <td><img src="img/03-免安装软件.png" width="420" alt="Windows 免安装软件"></td>
-    <td><img src="img/mac/03-免安装软件.png" width="420" alt="macOS 免安装软件"></td>
+    <td><a href="img/03-免安装软件.png"><img src="img/03-免安装软件.png" width="420" alt="Windows 免安装软件"></a></td>
+    <td><a href="img/mac/03-免安装软件.png"><img src="img/mac/03-免安装软件.png" width="420" alt="macOS 免安装软件"></a></td>
   </tr>
   <tr>
     <td>安装向导软件</td>
-    <td><img src="img/04-安装向导软件.png" width="420" alt="Windows 安装向导软件"></td>
-    <td><img src="img/mac/04-安装向导软件.png" width="420" alt="macOS 安装向导软件"></td>
+    <td><a href="img/04-安装向导软件.png"><img src="img/04-安装向导软件.png" width="420" alt="Windows 安装向导软件"></a></td>
+    <td><a href="img/mac/04-安装向导软件.png"><img src="img/mac/04-安装向导软件.png" width="420" alt="macOS 安装向导软件"></a></td>
   </tr>
   <tr>
     <td>设置</td>
-    <td><img src="img/05-设置.png" width="420" alt="Windows 设置"></td>
-    <td><img src="img/mac/05-设置.png" width="420" alt="macOS 设置"></td>
+    <td><a href="img/05-设置.png"><img src="img/05-设置.png" width="420" alt="Windows 设置"></a></td>
+    <td><a href="img/mac/05-设置.png"><img src="img/mac/05-设置.png" width="420" alt="macOS 设置"></a></td>
   </tr>
   <tr>
     <td>软件库</td>
-    <td><img src="img/06-软件库.png" width="420" alt="Windows 软件库"></td>
+    <td><a href="img/06-软件库.png"><img src="img/06-软件库.png" width="420" alt="Windows 软件库"></a></td>
     <td>—</td>
   </tr>
   <tr>
     <td>关联已安装软件</td>
-    <td><img src="img/07-关联已安装软件.png" width="420" alt="Windows 关联已安装软件"></td>
+    <td><a href="img/07-关联已安装软件.png"><img src="img/07-关联已安装软件.png" width="420" alt="Windows 关联已安装软件"></a></td>
     <td>—</td>
   </tr>
 </table>

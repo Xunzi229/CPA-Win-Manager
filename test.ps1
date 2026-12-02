@@ -110,10 +110,9 @@ New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
 try {
     $smokeExe = Join-Path $smokeDir 'CPA-Unified-Manager.exe'
     Copy-Item -LiteralPath $exeToTest -Destination $smokeExe
-    $realSettings = Join-Path $PSScriptRoot 'manager-settings.json'
-    if (Test-Path -LiteralPath $realSettings -PathType Leaf) {
-        Copy-Item -LiteralPath $realSettings -Destination (Join-Path $smokeDir 'manager-settings.json')
-    }
+    # Exercise all pages without inheriting the user's hidden tabs, paths or credentials.
+    $smokeSettings = '{"visible_tabs":["cli","plus","portable","package"]}'
+    Set-Content -LiteralPath (Join-Path $smokeDir 'manager-settings.json') -Value $smokeSettings -Encoding UTF8
     $reportPath = Join-Path $smokeDir 'smoke.json'
     $proc = Start-Process -FilePath $smokeExe -ArgumentList @('--smoke-report', $reportPath) -Wait -PassThru
     if ($proc.ExitCode -ne 0) { throw "Smoke process exited with code $($proc.ExitCode)" }
