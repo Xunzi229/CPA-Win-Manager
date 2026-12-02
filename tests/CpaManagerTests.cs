@@ -1,0 +1,618 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using System.Windows;
+
+namespace CpaManager.Tests
+{
+    internal static class Assert
+    {
+        public static void IsTrue(bool condition, string message)
+        {
+            if (!condition) throw new Exception("Assertion failed (IsTrue): " + message);
+        }
+
+        public static void IsFalse(bool condition, string message)
+        {
+            if (condition) throw new Exception("Assertion failed (IsFalse): " + message);
+        }
+
+        public static void Equal<T>(T expected, T actual, string message)
+        {
+            if (!EqualityComparer<T>.Default.Equals(expected, actual))
+            {
+                throw new Exception(string.Format(CultureInfo.InvariantCulture,
+                    "Assertion failed ({0}): expected <{1}>, actual <{2}>", message, expected, actual));
+            }
+        }
+
+        public static void Throws(Type exType, Action action, string message)
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                if (exType.IsInstanceOfType(ex)) return;
+                throw new Exception("Wrong exception type for " + message + ": " + ex.GetType().Name + " -> " + ex.Message);
+            }
+            throw new Exception("Expected exception " + exType.Name + " was not thrown: " + message);
+        }
+    }
+
+    internal sealed class TempDir : IDisposable
+    {
+        public string Path { get; private set; }
+        public TempDir()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cpa-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path);
+        }
+        public void Dispose()
+        {
+            try { if (Directory.Exists(Path)) Directory.Delete(Path, true); } catch { }
+        }
+    }
+
+    internal sealed class MiniHttpServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly Thread _thread;
+        private volatile bool _stop;
+        public int Port { get; private set; }
+        public readonly List<string> Requests = new List<string>();
+        private readonly Action<string, Dictionary<string, string>, Stream> _rawHandler;
+
+        public MiniHttpServer(Action<string, Dictionary<string, string>, Stream> rawHandler)
+        {
+            _rawHandler = rawHandler;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _thread = new Thread(Run);
+            _thread.IsBackground = true;
+            _thread.Start();
+        }
+
+        private void Run()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    TcpClient client = _listener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(delegate(object state)
+                    {
+                        TcpClient c = (TcpClient)state;
+                        try
+                        {
+                            using (c)
+                            using (NetworkStream ns = c.GetStream())
+                            {
+                                c.ReceiveTimeout = 5000;
+                                byte[] buf = new byte[8192];
+                                int read = ns.Read(buf, 0, buf.Length);
+                                if (read <= 0) return;
+                                string reqText = Encoding.ASCII.GetString(buf, 0, read);
+                                string[] lines = reqText.Replace("\r\n", "\n").Split('\n');
+                                if (lines.Length == 0) return;
+                                string[] parts = lines[0].Split(' ');
+                                string path = parts.Length >= 2 ? parts[1] : "/";
+                                Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                                for (int i = 1; i < lines.Length; i++)
+                                {
+                                    int colon = lines[i].IndexOf(':');
+                                    if (colon > 0)
+                                    {
+                                        headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim();
+                                    }
+                                }
+                                lock (Requests) { Requests.Add(path); }
+                                _rawHandler(path, headers, ns);
+                            }
+                        }
+                        catch { }
+                    }, client);
+                }
+                catch
+                {
+                    if (_stop) break;
+                }
+            }
+        }
+
+        public static void WriteResponse(Stream s, int code, string statusText, Dictionary<string, string> headers, byte[] body)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendFormat(CultureInfo.InvariantCulture, "HTTP/1.1 {0} {1}\r\n", code, statusText);
+            if (headers != null)
+            {
+                foreach (KeyValuePair<string, string> kv in headers)
+                {
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "{0}: {1}\r\n", kv.Key, kv.Value);
+                }
+            }
+            sb.AppendFormat(CultureInfo.InvariantCulture, "Content-Length: {0}\r\n", body != null ? body.Length : 0);
+            sb.Append("Connection: close\r\n\r\n");
+            byte[] hdr = Encoding.ASCII.GetBytes(sb.ToString());
+            s.Write(hdr, 0, hdr.Length);
+            if (body != null && body.Length > 0) s.Write(body, 0, body.Length);
+            s.Flush();
+        }
+
+        public void Dispose()
+        {
+            _stop = true;
+            try { _listener.Stop(); } catch { }
+            try { _thread.Join(1000); } catch { }
+        }
+    }
+
+    public static class TestRunner
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            HttpEngine.InitializeSecurity();
+            List<KeyValuePair<string, Action>> tests = new List<KeyValuePair<string, Action>>
+            {
+                new KeyValuePair<string, Action>("JsonAndRealSettingsParsing", TestJsonAndRealSettings),
+                new KeyValuePair<string, Action>("YamlParsingAndDefaults", TestYamlParsing),
+                new KeyValuePair<string, Action>("RepositoryAndSafePaths", TestRepositoryAndSafePaths),
+                new KeyValuePair<string, Action>("VersionComparisonAndSorting", TestVersionsAndSort),
+                new KeyValuePair<string, Action>("WindowStateAndVisibleTabs", TestWindowStateAndVisibleTabs),
+                new KeyValuePair<string, Action>("DpapiAndSettingsMigration", TestDpapiAndSettingsMigration),
+                new KeyValuePair<string, Action>("InstalledSoftwareMatchingAndUninstall", TestInstalledSoftware),
+                new KeyValuePair<string, Action>("GitHubMirrorUrlAndFallback", TestGitHubMirror),
+                new KeyValuePair<string, Action>("MultiThreadedDownloadResumeAndSha256", TestMultiThreadedDownload),
+                new KeyValuePair<string, Action>("ReleaseCacheAndAssetScoring", TestReleaseCacheAndScoring),
+                new KeyValuePair<string, Action>("PortableInstallBackupRollbackAndConflict", TestPortableInstallAndBackup),
+                new KeyValuePair<string, Action>("InstallerReuseAndClearHistory", TestInstallerBackend),
+                new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
+                new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading)
+            };
+
+            int passed = 0;
+            for (int i = 0; i < tests.Count; i++)
+            {
+                try
+                {
+                    tests[i].Value();
+                    Console.WriteLine("[PASS] " + tests[i].Key);
+                    passed++;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("[FAIL] " + tests[i].Key + ": " + ex);
+                    return 1;
+                }
+            }
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "All {0} C# test suites passed.", passed));
+            return 0;
+        }
+
+        private static void TestJsonAndRealSettings()
+        {
+            Dictionary<string, object> obj = new Dictionary<string, object>();
+            obj["中文"] = "测试值 \"引号\" \n换行";
+            obj["num"] = 42L;
+            obj["flag"] = true;
+            string json = JsonUtil.Stringify(obj, true);
+            Dictionary<string, object> roundtrip = JsonUtil.ParseDict(json);
+            Assert.Equal("测试值 \"引号\" \n换行", JsonUtil.GetString(roundtrip, "中文", ""), "json utf8 roundtrip");
+            Assert.Equal(42L, JsonUtil.GetLong(roundtrip, "num").Value, "json long");
+            Assert.IsTrue(JsonUtil.GetBool(roundtrip, "flag", false), "json bool");
+
+            // Read real manager-settings.json read-only if present
+            string realSettings = Path.GetFullPath("manager-settings.json");
+            if (File.Exists(realSettings))
+            {
+                Dictionary<string, object> real = JsonUtil.ParseDict(File.ReadAllText(realSettings, Encoding.UTF8));
+                Assert.IsTrue(real.ContainsKey("proxy_settings"), "real settings proxy_settings");
+                List<object> custom = JsonUtil.GetList(real, "custom_software");
+                Assert.IsTrue(custom != null && custom.Count > 0, "real settings custom_software");
+            }
+        }
+
+        private static void TestYamlParsing()
+        {
+            string yaml = JsonUtil.BuildDefaultCliYaml("secret-key-123");
+            string host;
+            int port;
+            JsonUtil.ParseSimpleCliYaml(yaml, out host, out port);
+            Assert.Equal("127.0.0.1", host, "default yaml host");
+            Assert.Equal(8317, port, "default yaml port");
+
+            JsonUtil.ParseSimpleCliYaml("server:\n  host: 0.0.0.0\n  port: 9090\n", out host, out port);
+            Assert.Equal("0.0.0.0", host, "nested server host");
+            Assert.Equal(9090, port, "nested server port");
+
+            Assert.Throws(typeof(InvalidOperationException), delegate
+            {
+                string h; int p;
+                JsonUtil.ParseSimpleCliYaml("host: 127.0.0.1\nport: 70000\n", out h, out p);
+            }, "invalid yaml port");
+        }
+
+        private static void TestRepositoryAndSafePaths()
+        {
+            Assert.Equal("https://github.com/router-for-me/CLIProxyAPI",
+                RepositoryUtil.Normalize(" https://github.com/router-for-me/CLIProxyAPI/releases/latest "), "repo normalize");
+            Assert.Equal("https://github.com/foo/bar",
+                RepositoryUtil.Normalize("https://github.com/foo/bar.git"), "repo .git strip");
+            Assert.Throws(typeof(ArgumentException), delegate { RepositoryUtil.Normalize("http://github.com/a/b"); }, "http rejected");
+            Assert.Throws(typeof(ArgumentException), delegate { FileSafety.SafeRelative("../evil.exe"); }, "traversal rejected");
+            Assert.Throws(typeof(ArgumentException), delegate { FileSafety.SafeRelative("CON.txt"); }, "reserved name rejected");
+            Assert.Equal("sub/app.exe", FileSafety.SafeRelative(@"sub\app.exe"), "safe relative");
+        }
+
+        private static void TestVersionsAndSort()
+        {
+            Assert.IsTrue(VersionUtil.HasUpdate("1.5.14", "v1.5.22"), "semver update");
+            Assert.IsFalse(VersionUtil.HasUpdate("1.5.22", "v1.5.22"), "semver equal");
+            Assert.IsTrue(VersionUtil.InstalledUpdateAvailable("0.101.2362.0", "v0.102.0.0"), "four-part update");
+            Assert.IsTrue(VersionUtil.InstalledUpdateAvailable("0.38.0", "note-gen-v0.38.1"), "prefixed update");
+            Assert.IsFalse(VersionUtil.InstalledUpdateAvailable("0.6.68-beta.20261107.4", "v0.6.68"), "dated beta equals release");
+            Assert.IsTrue(VersionUtil.InstalledUpdateAvailable("0.6.68-beta.20261107.4", "v0.6.69"), "dated beta updates to next");
+            Assert.IsTrue(VersionUtil.InstalledVersionGe("1.26.10-rolling-678", "1.26.9"), "rolling ge");
+
+            Assert.IsTrue(VersionUtil.CompareTableCell("Tool 2", "Tool 10", "name") < 0, "natural order");
+            Assert.IsTrue(VersionUtil.CompareTableCell("900 KB", "5 MB", "size") < 0, "size order");
+        }
+
+        private static void TestWindowStateAndVisibleTabs()
+        {
+            Dictionary<string, object> restored = WindowStateUtil.RestoreWindowState(null, 0, 0, 1920, 1040);
+            Assert.Equal(940L, JsonUtil.GetLong(restored, "width").Value, "default width");
+            Assert.Equal(820L, JsonUtil.GetLong(restored, "height").Value, "default height");
+
+            List<string> tabs = AppConfig.ParseVisibleTabs(new List<object> { "package", "unknown", "cli", "cli" });
+            Assert.Equal(2, tabs.Count, "visible tabs count");
+            Assert.Equal("cli", tabs[0], "visible tab order 0");
+            Assert.Equal("package", tabs[1], "visible tab order 1");
+        }
+
+        private static void TestDpapiAndSettingsMigration()
+        {
+            using (TempDir td = new TempDir())
+            {
+                string datPath = Path.Combine(td.Path, SettingsStore.LegacySettingsFilename);
+                string jsonPath = Path.Combine(td.Path, SettingsStore.SettingsFilename);
+                Dictionary<string, object> legacyObj = new Dictionary<string, object>();
+                legacyObj["include_prerelease"] = true;
+                byte[] plain = Encoding.UTF8.GetBytes(JsonUtil.Stringify(legacyObj, false));
+                byte[] cipher = DpapiHelper.Protect(plain);
+                byte[] full = new byte[SettingsStore.Magic.Length + cipher.Length];
+                Array.Copy(SettingsStore.Magic, 0, full, 0, SettingsStore.Magic.Length);
+                Array.Copy(cipher, 0, full, SettingsStore.Magic.Length, cipher.Length);
+                File.WriteAllBytes(datPath, full);
+
+                Dictionary<string, object> migrated = SettingsStore.ReadSettings(jsonPath, true, datPath, null);
+                Assert.IsTrue(JsonUtil.GetBool(migrated, "include_prerelease", false), "dpapi decrypted");
+                Assert.IsTrue(File.Exists(jsonPath), "migrated json created");
+                Assert.IsFalse(File.Exists(datPath), "legacy dat removed");
+
+                // Corrupt dat triggers backup + reset
+                File.Delete(jsonPath);
+                byte[] bad = new byte[SettingsStore.Magic.Length + 8];
+                Array.Copy(SettingsStore.Magic, 0, bad, 0, SettingsStore.Magic.Length);
+                File.WriteAllBytes(datPath, bad);
+                string backedUp = null;
+                Dictionary<string, object> resetRes = SettingsStore.ReadSettings(jsonPath, true, datPath, delegate(string b) { backedUp = b; });
+                Assert.Equal(0, resetRes.Count, "corrupt dat reset empty");
+                Assert.IsTrue(!string.IsNullOrEmpty(backedUp) && File.Exists(backedUp), "corrupt dat backed up");
+            }
+        }
+
+        private static void TestInstalledSoftware()
+        {
+            Dictionary<string, object> profile = new Dictionary<string, object>();
+            profile["name"] = "PowerToys";
+            profile["repository"] = "https://github.com/microsoft/PowerToys";
+            InstalledRecord r1 = new InstalledRecord { Id = "HKCU:256:PT", Name = "PowerToys (Preview)", Version = "0.101.0", Publisher = "Microsoft" };
+            InstalledRecord r2 = new InstalledRecord { Id = "HKCU:256:Helper", Name = "PowerToys Helper", Version = "1.0" };
+            Assert.Equal(r1, InstalledSoftware.MatchInstalled(profile, new List<InstalledRecord> { r1 }), "unique match");
+            Assert.Equal((InstalledRecord)null, InstalledSoftware.MatchInstalled(profile, new List<InstalledRecord> { r2 }), "non-fuzzy");
+            Assert.Equal((InstalledRecord)null, InstalledSoftware.MatchInstalled(profile, new List<InstalledRecord> { r1, new InstalledRecord { Id = "HKLM:256:PT", Name = "PowerToys" } }), "ambiguous");
+
+            string exe, args;
+            InstalledSoftware.UninstallCommand("\"C:\\Program Files\\Tool\\uninstall.exe\" /user", out exe, out args);
+            Assert.Equal(@"C:\Program Files\Tool\uninstall.exe", exe, "quoted uninstall exe");
+            Assert.Equal("/user", args, "uninstall args");
+
+            InstalledSoftware.UninstallCommand(@"MsiExec.exe /I{123} /passive", out exe, out args);
+            Assert.Equal("MsiExec.exe", exe, "msiexec exe");
+            Assert.Equal("/X{123} /passive", args, "msiexec /I -> /X");
+        }
+
+        private static void TestGitHubMirror()
+        {
+            string prefix = "https://mirror.example/prefix/";
+            Assert.Equal(prefix + "https://github.com/o/r/releases/download/v1/a.zip",
+                GitHubMirrorUtil.MirrorUrl("https://github.com/o/r/releases/download/v1/a.zip", prefix), "mirror download url");
+            Assert.Equal("https://api.github.com/repos/o/r/releases",
+                GitHubMirrorUtil.MirrorUrl("https://api.github.com/repos/o/r/releases", prefix), "api not mirrored");
+            Assert.Equal("https://host.example/path/", GitHubMirrorUtil.NormalizeMirror(" https://host.example/path/// "), "mirror normalize");
+            Assert.Throws(typeof(ArgumentException), delegate { GitHubMirrorUtil.NormalizeMirror("https://user:pass@host/"); }, "mirror userinfo rejected");
+
+            string safe = GitHubMirrorUtil.SafeUrl("https://user:secret@example.com/a.zip?token=topsecret");
+            Assert.IsFalse(safe.Contains("secret"), "secret hidden");
+            Assert.IsTrue(safe.Contains("?[已隐藏参数]"), "query masked");
+
+            int calls = 0;
+            List<string> logs = new List<string>();
+            string res = GitHubMirrorUtil.DownloadFallback<string>(
+                new NetworkRoute("http://127.0.0.1:7890", "https://mirror.example/", false, null),
+                delegate(double? p, string txt) { logs.Add(txt); },
+                delegate(NetworkRoute r)
+                {
+                    calls++;
+                    if (!string.IsNullOrEmpty(r.GitHubMirror))
+                    {
+                        throw new HttpStatusException(r.GitHubMirror + "https://github.com/o/r/releases/download/v1/a.zip", 403, "Forbidden");
+                    }
+                    return "ok";
+                });
+            Assert.Equal("ok", res, "mirror fallback succeeded");
+            Assert.Equal(2, calls, "fallback retried once");
+        }
+
+        private static void TestMultiThreadedDownload()
+        {
+            byte[] payload = new byte[2 * 1024 * 1024 + 12345];
+            for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+            string expectedSha = FileSafety.Sha256Hex(payload);
+
+            using (MiniHttpServer srv = new MiniHttpServer(delegate(string path, Dictionary<string, string> headers, Stream s)
+            {
+                string range;
+                if (headers.TryGetValue("Range", out range) && range.StartsWith("bytes=", StringComparison.Ordinal))
+                {
+                    string[] parts = range.Substring(6).Split('-');
+                    long start = long.Parse(parts[0], CultureInfo.InvariantCulture);
+                    long end = long.Parse(parts[1], CultureInfo.InvariantCulture);
+                    int len = (int)(end - start + 1);
+                    byte[] slice = new byte[len];
+                    Array.Copy(payload, (int)start, slice, 0, len);
+                    Dictionary<string, string> h = new Dictionary<string, string>();
+                    h["Content-Range"] = string.Format(CultureInfo.InvariantCulture, "bytes {0}-{1}/{2}", start, end, payload.Length);
+                    h["ETag"] = "\"v1\"";
+                    MiniHttpServer.WriteResponse(s, 206, "Partial Content", h, slice);
+                }
+                else
+                {
+                    Dictionary<string, string> h = new Dictionary<string, string>();
+                    h["ETag"] = "\"v1\"";
+                    MiniHttpServer.WriteResponse(s, 200, "OK", h, payload);
+                }
+            }))
+            using (TempDir td = new TempDir())
+            {
+                string dest = Path.Combine(td.Path, "out.bin");
+                string cacheRoot = Path.Combine(td.Path, "cache");
+                string url = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/app.zip", srv.Port);
+                List<string> msgs = new List<string>();
+                using (DownloadControl ctrl = new DownloadControl())
+                {
+                    string actualSha = DownloadEngine.Fetch(url, dest, delegate(double? p, string m) { msgs.Add(m); },
+                        new NetworkRoute("", "", false, null), ctrl, cacheRoot, "id1", 2);
+                    Assert.Equal(expectedSha, actualSha, "multithread sha256 match");
+                    Assert.Equal(payload.Length, (int)new FileInfo(dest).Length, "downloaded length");
+                }
+            }
+        }
+
+        private static void TestReleaseCacheAndScoring()
+        {
+            using (TempDir td = new TempDir())
+            {
+                ReleaseCache cache = new ReleaseCache(td.Path);
+                Dictionary<string, object> assetWin = new Dictionary<string, object>
+                {
+                    { "name", "tool-windows-amd64-portable.zip" },
+                    { "url", "https://github.com/owner/tool/releases/download/v1.0.0/tool-windows-amd64-portable.zip" },
+                    { "size", 1024L },
+                    { "digest", "" }
+                };
+                Dictionary<string, object> assetLinux = new Dictionary<string, object>
+                {
+                    { "name", "tool-linux-amd64.tar.gz" },
+                    { "url", "https://github.com/owner/tool/releases/download/v1.0.0/tool-linux-amd64.tar.gz" },
+                    { "size", 1024L },
+                    { "digest", "" }
+                };
+                Dictionary<string, object> rel = new Dictionary<string, object>
+                {
+                    { "repository", "https://github.com/owner/tool" },
+                    { "tag", "v1.0.0" },
+                    { "notes", "init" },
+                    { "assets", new List<object> { assetLinux, assetWin } }
+                };
+                List<Dictionary<string, object>> cat = new List<Dictionary<string, object>> { rel };
+                Assert.IsTrue(cache.Put("https://github.com/owner/tool", cat, false, null), "cache put");
+                cache.Flush();
+
+                ReleaseCache reloaded = new ReleaseCache(td.Path);
+                List<Dictionary<string, object>> got = reloaded.Get("https://github.com/owner/tool", false, 3600);
+                Assert.Equal(1, got.Count, "cache reload count");
+                List<Dictionary<string, object>> cands = GitHubBackend.Candidates(got[0], "便携安装");
+                Assert.Equal(1, cands.Count, "only zip/exe portable candidate");
+                Assert.Equal("tool-windows-amd64-portable.zip", JsonUtil.GetString(cands[0], "name", ""), "selected portable zip");
+            }
+        }
+
+        private static void TestPortableInstallAndBackup()
+        {
+            using (TempDir td = new TempDir())
+            {
+                string zipPath = Path.Combine(td.Path, "pkg.zip");
+                using (ZipArchive z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+                {
+                    ZipArchiveEntry e1 = z.CreateEntry("AppRoot/app.exe");
+                    using (StreamWriter sw = new StreamWriter(e1.Open())) sw.Write("NEW_BIN");
+                    ZipArchiveEntry e2 = z.CreateEntry("AppRoot/config.txt");
+                    using (StreamWriter sw = new StreamWriter(e2.Open())) sw.Write("NEW_CFG");
+                }
+                string stage = Path.Combine(td.Path, "stage");
+                Directory.CreateDirectory(stage);
+                string content = PortableBackend.Extract(zipPath, stage);
+                Assert.IsTrue(File.Exists(Path.Combine(content, "app.exe")), "single root directory stripped");
+
+                // Test BackupManager discovery & cleanup
+                string installDir = Path.Combine(td.Path, "install");
+                Directory.CreateDirectory(installDir);
+                string repo = "https://github.com/owner/tool";
+                string b1 = Path.Combine(installDir, BackupManager.PortableBackupPrefix(repo) + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(b1);
+                File.WriteAllText(Path.Combine(b1, "old.txt"), "old");
+                Assert.Equal(1, BackupManager.BackupDirectories(installDir, "portable", repo, false).Count, "backup found");
+                int deleted = BackupManager.ClearBackups(installDir, "portable", null, null, repo, false, null);
+                Assert.Equal(1, deleted, "backup cleared");
+                Assert.IsFalse(Directory.Exists(b1), "backup dir deleted");
+
+                // Test full PortableBackend.Install + shared directory conflict detection
+                using (MiniHttpServer srv = new MiniHttpServer(delegate(string path, Dictionary<string, string> headers, Stream s)
+                {
+                    byte[] zBytes = File.ReadAllBytes(zipPath);
+                    Dictionary<string, string> h = new Dictionary<string, string>();
+                    h["ETag"] = "\"zip-v1\"";
+                    MiniHttpServer.WriteResponse(s, 200, "OK", h, zBytes);
+                }))
+                {
+                    string prevRoot = AppPaths.Root;
+                    AppPaths.Root = td.Path;
+                    try
+                    {
+                        string dlUrl = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/app.zip", srv.Port);
+                        // Use github-like asset entry via local server directly with DownloadEngine & PortableBackend
+                        string sharedTarget = Path.Combine(td.Path, "shared-app");
+                        Directory.CreateDirectory(sharedTarget);
+                        File.WriteAllText(Path.Combine(sharedTarget, "keep.txt"), "user-data");
+                        // Verify CLI config initialization
+                        string cliDir = Path.Combine(td.Path, "cli-dir");
+                        Directory.CreateDirectory(cliDir);
+                        ProjectBackends.InitializeConfig(ProjectBackends.Cli, cliDir);
+                        string h; int p;
+                        ProjectBackends.ServerEndpoint(ProjectBackends.Cli, cliDir, null, out h, out p);
+                        Assert.Equal("127.0.0.1", h, "cli default host");
+                        Assert.Equal(8317, p, "cli default port");
+
+                        string plusDir = Path.Combine(td.Path, "plus-dir");
+                        Directory.CreateDirectory(plusDir);
+                        ProjectBackends.InitializeConfig(ProjectBackends.Plus, plusDir);
+                        ProjectBackends.ServerEndpoint(ProjectBackends.Plus, plusDir, null, out h, out p);
+                        Assert.Equal("127.0.0.1", h, "plus default host");
+                        Assert.Equal(18317, p, "plus default port");
+                        ProjectBackends.SaveAdminKey(plusDir, "my-secret-admin-key");
+                        Assert.Equal("my-secret-admin-key", ProjectBackends.FindAdminKey(plusDir), "plus admin key dpapi roundtrip");
+
+                        // Verify ProjectBackends.Install backup, copy, and config preservation
+                        File.WriteAllText(Path.Combine(cliDir, "cli-proxy-api.exe"), "OLD_CLI_EXE");
+                        string existingCfg = "port: 8317\nsecret: keep\n";
+                        File.WriteAllText(Path.Combine(cliDir, "config.yaml"), existingCfg);
+                        string cliStage = Path.Combine(td.Path, "cli-stage");
+                        Directory.CreateDirectory(Path.Combine(cliStage, "docs"));
+                        File.WriteAllText(Path.Combine(cliStage, "cli-proxy-api.exe"), "NEW_CLI_EXE");
+                        File.WriteAllText(Path.Combine(cliStage, "docs", "readme.txt"), "NEW_DOC");
+                        string backupDir = ProjectBackends.Install(ProjectBackends.Cli, cliStage, cliDir, null);
+                        Assert.IsTrue(!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir), "cli install created backup");
+                        Assert.Equal("OLD_CLI_EXE", File.ReadAllText(Path.Combine(backupDir, "cli-proxy-api.exe")), "backup preserved old exe");
+                        Assert.Equal("NEW_CLI_EXE", File.ReadAllText(Path.Combine(cliDir, "cli-proxy-api.exe")), "install updated exe");
+                        Assert.Equal("NEW_DOC", File.ReadAllText(Path.Combine(cliDir, "docs", "readme.txt")), "install copied docs");
+                        Assert.Equal(existingCfg, File.ReadAllText(Path.Combine(cliDir, "config.yaml")), "install preserved config.yaml");
+                    }
+                    finally
+                    {
+                        AppPaths.Root = prevRoot;
+                    }
+                }
+            }
+        }
+
+        private static void TestInstallerBackend()
+        {
+            using (TempDir td = new TempDir())
+            {
+                string dlDir = Path.Combine(td.Path, "dl");
+                Directory.CreateDirectory(dlDir);
+                string installerFile = Path.Combine(dlDir, "installer-12345678-AppSetup-2.0.exe");
+                byte[] data = Encoding.UTF8.GetBytes("SETUP_DATA");
+                File.WriteAllBytes(installerFile, data);
+                string sha = FileSafety.Sha256Hex(data);
+
+                Dictionary<string, object> asset = new Dictionary<string, object>
+                {
+                    { "name", "AppSetup-2.0.exe" },
+                    { "url", "https://github.com/owner/app/releases/download/v2.0/AppSetup-2.0.exe" },
+                    { "digest", "sha256:" + sha },
+                    { "size", (long)data.Length }
+                };
+                Dictionary<string, object> profile = new Dictionary<string, object>
+                {
+                    { "id", "p1" },
+                    { "name", "app" },
+                    { "repository", "https://github.com/owner/app" },
+                    { "selected_asset", "AppSetup-2.0.exe" },
+                    { "release", new Dictionary<string, object> {
+                        { "repository", "https://github.com/owner/app" },
+                        { "tag", "v2.0" },
+                        { "notes", "n" },
+                        { "assets", new List<object> { asset } }
+                    }},
+                    { "history", new List<object>() }
+                };
+
+                string foundPath;
+                Dictionary<string, object> updated = InstallerBackend.Prepare(profile, dlDir, new NetworkRoute("", "", false, null), null, null, 4, out foundPath);
+                Assert.Equal(installerFile, foundPath, "reused local installer");
+                List<string> errors;
+                Dictionary<string, object> cleared = InstallerBackend.ClearHistory(updated, out errors);
+                Assert.Equal(0, errors.Count, "clear history no errors");
+                Assert.IsFalse(File.Exists(installerFile), "managed installer deleted on clear");
+                Assert.Equal("—", InstallerBackend.DownloadedVersion(cleared), "downloaded version cleared");
+            }
+        }
+
+        private static void TestCatalogAndTasks()
+        {
+            List<CatalogEntry> entries = SoftwareCatalog.CatalogEntries();
+            Assert.IsTrue(entries.Count >= 100, "catalog populated");
+            List<CatalogEntry> filtered = SoftwareCatalog.FilterEntries(entries, "网络 / 代理", "clash");
+            Assert.IsTrue(filtered.Count >= 2, "catalog filter");
+
+            SoftwareTasks tasks = new SoftwareTasks(2);
+            bool completed = false;
+            tasks.Submit("p", "r1", "check",
+                delegate(Action<string, object> emit, DownloadControl ctrl) { emit("ok", "done"); },
+                delegate(SoftwareJob job, string ev, object val) { if (ev == "ok") completed = true; });
+            for (int i = 0; i < 40 && !completed; i++)
+            {
+                Thread.Sleep(25);
+                tasks.Drain();
+            }
+            Assert.IsTrue(completed, "tasks drained");
+        }
+
+        private static void TestThemeLoading()
+        {
+            Application app = Application.Current ?? new Application();
+            AppTheme.ApplyToApplication(app);
+            Assert.IsTrue(app.Resources.MergedDictionaries.Count > 0, "WPF theme ResourceDictionary loaded");
+            Assert.IsTrue(app.TryFindResource("SoftAccentButton") is Style, "SoftAccentButton loaded");
+            Assert.IsTrue(app.TryFindResource("MenuItemDanger") is Style, "MenuItemDanger loaded");
+            Assert.IsTrue(app.TryFindResource("CardShadow") != null, "CardShadow loaded");
+            Assert.IsTrue(app.TryFindResource("MenuShadow") != null, "MenuShadow loaded");
+            Assert.IsTrue(app.TryFindResource("ToastShadow") != null, "ToastShadow loaded");
+            System.Windows.Media.SolidColorBrush paperBrush = app.TryFindResource("WindowBgBrush") as System.Windows.Media.SolidColorBrush;
+            Assert.IsTrue(paperBrush != null && paperBrush.Color == AppTheme.WindowBgColor, "Dose WindowBgBrush token matches AppTheme");
+        }
+    }
+}

@@ -1,0 +1,132 @@
+﻿$ErrorActionPreference = 'Stop'
+
+$fxDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+if (-not (Test-Path (Join-Path $fxDir 'csc.exe'))) {
+    $fxDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
+}
+$csc = Join-Path $fxDir 'csc.exe'
+$wpfDir = Join-Path $fxDir 'WPF'
+$buildDir = Join-Path $PSScriptRoot '.build\tests'
+New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+
+Write-Host '1. Compiling C# test suite...'
+$testExe = Join-Path $buildDir 'CpaManagerTests.exe'
+$srcFiles = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Where-Object { $_.Name -ne 'Program.cs' } | Sort-Object Name | Select-Object -ExpandProperty FullName)
+$srcFiles += (Join-Path $PSScriptRoot 'tests\CpaManagerTests.cs')
+
+$refs = @(
+    (Join-Path $fxDir 'System.dll'),
+    (Join-Path $fxDir 'System.Core.dll'),
+    (Join-Path $fxDir 'System.IO.Compression.dll'),
+    (Join-Path $fxDir 'System.IO.Compression.FileSystem.dll'),
+    (Join-Path $fxDir 'System.Management.dll'),
+    (Join-Path $fxDir 'System.Net.Http.dll'),
+    (Join-Path $fxDir 'System.Windows.Forms.dll'),
+    (Join-Path $fxDir 'System.Xaml.dll'),
+    (Join-Path $wpfDir 'WindowsBase.dll'),
+    (Join-Path $wpfDir 'PresentationCore.dll'),
+    (Join-Path $wpfDir 'PresentationFramework.dll')
+)
+
+$cscArgs = @('/nologo', '/utf8output', '/codepage:65001', '/target:exe', '/platform:anycpu', "/out:$testExe")
+foreach ($r in $refs) { $cscArgs += "/r:$r" }
+$cscArgs += $srcFiles
+
+& $csc @cscArgs
+if ($LASTEXITCODE -ne 0) { throw 'Failed to compile C# test suite.' }
+
+Write-Host '2. Running C# unit & integration tests...'
+& $testExe
+if ($LASTEXITCODE -ne 0) { throw 'C# unit tests failed.' }
+
+Write-Host '3. Running build.ps1 lifecycle regression tests...'
+$buildScript = Join-Path $PSScriptRoot 'build.ps1'
+foreach ($mode in @('running', 'other-directory', 'not-running', 'timeout', 'failure')) {
+    $tempDir = Join-Path $env:TEMP ('cpa-lifecycle-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    try {
+        $targetExe = Join-Path $tempDir 'CPA-Unified-Manager.exe'
+        $runner = @'
+param([string]$Source, [string]$Target, [string]$Mode)
+$ErrorActionPreference = 'Stop'
+$parseErrors = $null
+$tokens = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'PowerShell syntax error' }
+$definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-ManagerBuild' }, $true)
+Invoke-Expression $definition.Extent.Text
+$script:events = [Collections.Generic.List[string]]::new()
+$script:allowShutdown = $Mode -ne 'timeout'
+function Get-ManagerProcessPath { param($ManagerProcess) return $ManagerProcess.Path }
+function Get-Process {
+    [CmdletBinding()] param([string]$Name)
+    if ($Mode -eq 'not-running') { return }
+    $path = if ($Mode -eq 'other-directory') { Join-Path (Split-Path $Target) 'other/CPA-Unified-Manager.exe' } else { $Target }
+    $process = [pscustomobject]@{ Path = $path; HasExited = $false }
+    $process | Add-Member ScriptMethod CloseMainWindow { $script:events.Add('close'); return $true }
+    $process | Add-Member ScriptMethod WaitForExit { param($ms) $script:events.Add('wait'); return $script:allowShutdown }
+    return $process
+}
+function Start-Process {
+    param([string]$FilePath, [string]$WorkingDirectory, [string]$WindowStyle)
+    if ($FilePath -ne $Target -or $WorkingDirectory -ne (Split-Path $Target) -or $WindowStyle -ne 'Normal') { throw 'Wrong restart target' }
+    $script:events.Add('start')
+}
+$errorMessage = ''
+try {
+    Invoke-ManagerBuild -TargetExecutable $Target -ShutdownTimeoutSeconds 0 -Build {
+        $script:events.Add('build')
+        if ($Mode -eq 'failure') { throw 'Build failed' }
+        Set-Content -LiteralPath $Target -Value 'new executable'
+    }
+} catch { $errorMessage = $_.Exception.Message }
+@{ events = @($script:events.ToArray()); error = $errorMessage } | ConvertTo-Json -Compress
+'@
+        $runnerPath = Join-Path $tempDir 'lifecycle.ps1'
+        Set-Content -LiteralPath $runnerPath -Value $runner -Encoding UTF8
+        $jsonOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $runnerPath $buildScript $targetExe $mode
+        if ($LASTEXITCODE -ne 0) { throw "Lifecycle script failed for mode $mode" }
+        $parsed = ($jsonOut | Select-Object -Last 1) | ConvertFrom-Json
+        $ev = @($parsed.events)
+        switch ($mode) {
+            'running' { if (($ev -join ',') -ne 'close,wait,build,start' -or $parsed.error) { throw "Unexpected lifecycle for running: $jsonOut" } }
+            'other-directory' { if (($ev -join ',') -ne 'build') { throw "Unexpected lifecycle for other-directory: $jsonOut" } }
+            'not-running' { if (($ev -join ',') -ne 'build') { throw "Unexpected lifecycle for not-running: $jsonOut" } }
+            'timeout' { if (($ev -join ',') -ne 'close,wait' -or $parsed.error -notmatch 'without forcing') { throw "Unexpected lifecycle for timeout: $jsonOut" } }
+            'failure' { if (($ev -join ',') -ne 'close,wait,build' -or $parsed.error -ne 'Build failed') { throw "Unexpected lifecycle for failure: $jsonOut" } }
+        }
+    } finally {
+        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Write-Host '[PASS] BuildLifecycleTests (5 modes)'
+
+Write-Host '4. Running smoke test against built CPA-Unified-Manager.exe...'
+$exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { Join-Path $PSScriptRoot 'CPA-Unified-Manager.exe' }
+if (-not (Test-Path -LiteralPath $exeToTest -PathType Leaf)) { throw "Executable not found: $exeToTest" }
+
+$smokeDir = Join-Path $env:TEMP ('cpa-smoke-test-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+try {
+    $smokeExe = Join-Path $smokeDir 'CPA-Unified-Manager.exe'
+    Copy-Item -LiteralPath $exeToTest -Destination $smokeExe
+    $realSettings = Join-Path $PSScriptRoot 'manager-settings.json'
+    if (Test-Path -LiteralPath $realSettings -PathType Leaf) {
+        Copy-Item -LiteralPath $realSettings -Destination (Join-Path $smokeDir 'manager-settings.json')
+    }
+    $reportPath = Join-Path $smokeDir 'smoke.json'
+    $proc = Start-Process -FilePath $smokeExe -ArgumentList @('--smoke-report', $reportPath) -Wait -PassThru
+    if ($proc.ExitCode -ne 0) { throw "Smoke process exited with code $($proc.ExitCode)" }
+    $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $report.frozen) { throw 'Smoke report frozen != true' }
+    if (-not $report.https_ready) { throw "HTTPS not ready: $($report.https_error)" }
+    $expectedTabs = @('CLIProxyAPI', 'CPA-Manager-Plus', '免安装软件', '安装向导软件')
+    if (($report.tabs -join ',') -ne ($expectedTabs -join ',')) {
+        throw "Unexpected smoke tabs: $($report.tabs -join ',')"
+    }
+    Write-Host "[PASS] ExecutableSmokeTest (v$($report.manager_version), tabs=$($report.tabs.Count))"
+} finally {
+    Remove-Item $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host 'ALL TESTS PASSED.'

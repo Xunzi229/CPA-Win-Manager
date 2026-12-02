@@ -100,25 +100,20 @@ Windows 与 macOS 的设置均提供“GitHub 下载源”：默认使用 GitHub
 
 目前支持公开 GitHub 仓库中的 ZIP、EXE 和 MSI，不支持私有仓库、RAR/7z/tar、源码包安装和无人值守安装。
 
-## 从源码运行
+## 从源码编译与运行
 
-需要 Windows、Python 3.10+ 和 PowerShell。
+Windows 版本采用 **C# (.NET Framework 4.8 + WPF)** 实现，零第三方依赖，无需安装 Visual Studio 或 .NET SDK，直接调用 Windows 系统自带的 `csc.exe` 即可把 `src/` 编译为单个独立的 `CPA-Unified-Manager.exe`。
 
-```powershell
-python -m pip install -r requirements.txt
-python manager.py
-```
-
-运行测试：
+编译生成根目录的 `CPA-Unified-Manager.exe`（也可直接双击 `build.bat`）：
 
 ```powershell
-python -m unittest discover -q
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-本地打包：
+运行全量自动化回归与冒烟测试：
 
 ```powershell
-.\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-生成文件为仓库根目录下的 `CPA-Unified-Manager.exe`。推送 `v*` 标签后，GitHub Actions 会构建 Windows amd64 和 ARM64 版本并发布 Release。
+推送 `v*` 标签后，GitHub Actions 会构建并发布 Windows 和 macOS Release。

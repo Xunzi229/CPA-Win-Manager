@@ -1,5 +1,6 @@
 param(
-    [string]$OutputDirectory = $PSScriptRoot
+    [string]$OutputDirectory = $PSScriptRoot,
+    [string]$Platform = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,8 +54,6 @@ function Invoke-ManagerBuild {
         Write-Host 'Closing the running manager before rebuilding...'
         foreach ($managerProcess in $runningManagers) {
             if (-not $managerProcess.HasExited) {
-                # PyInstaller also has a parent process without a window.
-                # Closing the GUI child lets both processes exit normally.
                 $null = $managerProcess.CloseMainWindow()
             }
         }
@@ -76,42 +75,121 @@ function Invoke-ManagerBuild {
     }
 }
 
+function Resolve-BuildVersion {
+    param([string]$AppVersionCs)
+    $raw = $env:RELEASE_TAG
+    if (-not $raw -and $env:GITHUB_REF_TYPE -eq 'tag') {
+        $raw = $env:GITHUB_REF_NAME
+    }
+    if (-not $raw) {
+        $content = Get-Content -LiteralPath $AppVersionCs -Raw -Encoding UTF8
+        if ($content -match 'SourceVersion\s*=\s*"([^"]+)"') {
+            $raw = $Matches[1]
+        }
+    }
+    if (-not $raw) { throw 'Failed to resolve application version.' }
+    $clean = $raw.Trim().TrimStart('v', 'V')
+    if ($clean -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+        throw "Invalid release version: $raw"
+    }
+    return $clean
+}
+
+function Find-CscPath {
+    $candidates = @(
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+        (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    throw 'Could not locate .NET Framework 4.x csc.exe on this Windows machine.'
+}
+
 $distRoot = if ([IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory } else { Join-Path $PSScriptRoot $OutputDirectory }
 $distRoot = [IO.Path]::GetFullPath($distRoot)
+New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
+
 $buildRoot = Join-Path $PSScriptRoot '.build'
+New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
+
+$srcDir = Join-Path $PSScriptRoot 'src'
 $icon = Join-Path $PSScriptRoot 'assets\app-icon.ico'
-$python = Join-Path $buildRoot 'venv\Scripts\python.exe'
-$needVenv = -not (Test-Path -LiteralPath $python)
-if (-not $needVenv) {
-    try {
-        & $python -c "import sys" 2>$null
-        if ($LASTEXITCODE -ne 0) { $needVenv = $true }
-    } catch {
-        $needVenv = $true
+$manifest = Join-Path $srcDir 'app.manifest'
+$csc = Find-CscPath
+$fxDir = Split-Path -Parent $csc
+$wpfDir = Join-Path $fxDir 'WPF'
+
+if (-not $Platform) {
+    $arch = ($env:PACKAGE_ARCH, $env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE | Where-Object { $_ } | Select-Object -First 1).ToUpperInvariant()
+    if ($arch -eq 'ARM64') {
+        $Platform = 'anycpu'
+    } elseif ($arch -eq 'AMD64' -or $arch -eq 'X64') {
+        $Platform = 'x64'
+    } else {
+        $Platform = 'anycpu'
     }
 }
-if ($needVenv) {
-    python -m venv --clear (Join-Path $buildRoot 'venv')
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to create build environment.' }
+
+$version = Resolve-BuildVersion -AppVersionCs (Join-Path $srcDir 'AppVersion.cs')
+$numericVersion = ($version -split '[-+]')[0]
+$asmInfoPath = Join-Path $buildRoot 'AssemblyInfo.g.cs'
+$asmInfoContent = @"
+using System.Reflection;
+using System.Runtime.Versioning;
+[assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+[assembly: AssemblyTitle("CPA Unified Manager")]
+[assembly: AssemblyProduct("CPA Unified Manager")]
+[assembly: AssemblyVersion("$numericVersion.0")]
+[assembly: AssemblyFileVersion("$numericVersion.0")]
+[assembly: AssemblyInformationalVersion("$version")]
+"@
+Set-Content -LiteralPath $asmInfoPath -Value $asmInfoContent -Encoding UTF8
+
+$sourceFiles = @(Get-ChildItem -LiteralPath $srcDir -Filter '*.cs' | Sort-Object Name | Select-Object -ExpandProperty FullName)
+$sourceFiles += $asmInfoPath
+
+$references = @(
+    (Join-Path $fxDir 'System.dll'),
+    (Join-Path $fxDir 'System.Core.dll'),
+    (Join-Path $fxDir 'System.IO.Compression.dll'),
+    (Join-Path $fxDir 'System.IO.Compression.FileSystem.dll'),
+    (Join-Path $fxDir 'System.Management.dll'),
+    (Join-Path $fxDir 'System.Net.Http.dll'),
+    (Join-Path $fxDir 'System.Windows.Forms.dll'),
+    (Join-Path $fxDir 'System.Xaml.dll'),
+    (Join-Path $wpfDir 'WindowsBase.dll'),
+    (Join-Path $wpfDir 'PresentationCore.dll'),
+    (Join-Path $wpfDir 'PresentationFramework.dll')
+)
+
+$targetExe = Join-Path $distRoot 'CPA-Unified-Manager.exe'
+$tempOut = Join-Path $buildRoot 'CPA-Unified-Manager.tmp.exe'
+
+Invoke-ManagerBuild -TargetExecutable $targetExe -Build {
+    $cscArgs = @(
+        '/nologo',
+        '/utf8output',
+        '/codepage:65001',
+        '/optimize+',
+        '/target:winexe',
+        "/platform:$Platform",
+        "/out:$tempOut",
+        "/win32icon:$icon",
+        "/win32manifest:$manifest",
+        "/resource:$icon,CpaManager.app-icon.ico"
+    )
+    foreach ($ref in $references) {
+        $cscArgs += "/r:$ref"
+    }
+    $cscArgs += $sourceFiles
+
+    & $csc @cscArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Build failed. See the csc.exe compiler output for details.'
+    }
+    Move-Item -LiteralPath $tempOut -Destination $targetExe -Force
 }
-$env:PYYAML_FORCE_LIBYAML = '0'
-& $python -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt') pyinstaller==6.22.3
-if ($LASTEXITCODE -ne 0) { throw 'Failed to install build dependencies.' }
-$versionFile = Join-Path $buildRoot 'app-version.json'
-Push-Location $PSScriptRoot
-try {
-    & $python -c "import json, os, sys; from cpa_manager.core.version import SOURCE_VERSION; from cpa_manager.backends.cli import version_key; version = os.environ.get('RELEASE_TAG') or (os.environ.get('GITHUB_REF_NAME', '') if os.environ.get('GITHUB_REF_TYPE') == 'tag' else SOURCE_VERSION); assert version_key(version) is not None, 'Invalid release version'; open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps({'version': version.removeprefix('v')}))" $versionFile
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to generate application version.' }
-} finally { Pop-Location }
-$sslData = @()
-$sslCertificate = & $python -c "from pathlib import Path; import ssl; path = Path(ssl.__file__).with_name('codex-rejected-cas.pem'); print(path if path.is_file() else '')"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to locate SSL runtime data.' }
-if ($sslCertificate) {
-    # Some Python distributions load this certificate beside ssl.py whenever an
-    # HTTPS context is created. PyInstaller does not collect it automatically.
-    $sslData = @('--add-data', "$sslCertificate;.")
-}
-Invoke-ManagerBuild -TargetExecutable (Join-Path $distRoot 'CPA-Unified-Manager.exe') -Build {
-    & $python -m PyInstaller --noconfirm --clean --onefile --windowed --name CPA-Unified-Manager --icon $icon --add-data "$icon;assets" --add-data "$versionFile;." @sslData --distpath $distRoot --workpath (Join-Path $buildRoot 'work') --specpath $buildRoot (Join-Path $PSScriptRoot 'manager.py')
-    if ($LASTEXITCODE -ne 0) { throw 'Build failed. See the build output for details.' }
-}
+Write-Host "Built $targetExe (v$version, platform=$Platform)"
