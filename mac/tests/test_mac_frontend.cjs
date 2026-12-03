@@ -9,6 +9,7 @@ function element(dataset = {}) {
   const listeners = {};
   return {
     dataset, listeners, style: {}, value: "", checked: false, textContent: "", innerHTML: "", focus: () => {},
+    querySelector: () => null,
     classList: {
       add: name => classes.add(name),
       remove: name => classes.delete(name),
@@ -226,6 +227,8 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     app.tabs[3].listeners.click();
     await new Promise(resolve => setImmediate(resolve));
     const assetSelect = app.context.document.getElementById("pkg-asset-release-test");
+    assert.match(assetSelect.innerHTML, /<option value="">自动推荐<\/option>/);
+    assert.equal((assetSelect.innerHTML.match(/>tool-macos-arm64\.dmg/g) || []).length, 1);
     assetSelect.dataset = {rowAsset: "package", id: "release-test"};
     assetSelect.value = "tool-macos-arm64.zip";
     await app.body.listeners.change({target: assetSelect});
@@ -301,6 +304,70 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     versionSelect.value = "v2";
     await app.body.listeners.change({target: versionSelect});
     assert.match(app.nodes.log.textContent, /切换版本失败：network-timeout/);
+    assert.equal(versionSelect.value, "");
+    assert.equal(versionSelect.disabled, false);
+  });
+
+  test(`${relative}: 轮询不重建未变化的安装包表格，选择完成后保留横向滚动`, async () => {
+    const app = await loadFrontend(directory, true, releaseFixtures());
+    const panel = app.nodes["panel-package"];
+    const table = {scrollLeft: 146};
+    const assetSelect = app.nodes["pkg-asset-release-test"];
+    let markup = panel.innerHTML;
+    let redraws = 0;
+    panel.querySelector = () => table;
+    Object.defineProperty(panel, "innerHTML", {
+      get: () => markup,
+      set: value => { markup = value; redraws++; table.scrollLeft = 0; }
+    });
+
+    await app.context.refresh();
+    assert.equal(redraws, 0);
+    app.context.document.activeElement = assetSelect;
+    const snapshot = vm.runInContext('JSON.parse(JSON.stringify(state))', app.context);
+    snapshot.packages[0].latest = "v4";
+    app.context.__TAURI__.core.invoke = () => snapshot;
+    await app.context.refresh();
+    assert.equal(redraws, 0);
+    assert.doesNotMatch(markup, /<option value="">v4<\/option>/);
+
+    app.context.document.activeElement = app.body;
+    await app.body.listeners.focusout({target: assetSelect});
+    assert.equal(redraws, 1);
+    assert.match(markup, /<option value="">v4<\/option>/);
+    assert.equal(table.scrollLeft, 146);
+  });
+
+  test(`${relative}: 保存附件使用下拉框显示的版本且不被旧轮询覆盖`, async () => {
+    const app = await loadFrontend(directory, true, releaseFixtures());
+    const assetSelect = app.nodes["pkg-asset-release-test"];
+    assetSelect.dataset.tag = "v3";
+    assetSelect.value = "tool-macos-arm64.zip";
+    app.context.document.activeElement = assetSelect;
+    const snapshot = vm.runInContext('JSON.parse(JSON.stringify(state))', app.context);
+    snapshot.packages[0].latest = "v4";
+    const saved = {...snapshot, packages: [{...snapshot.packages[0], selected_tag: "v3", selected_asset: assetSelect.value}]};
+    let finishOld;
+    let reads = 0;
+    let selection;
+    app.context.__TAURI__.core.invoke = (command, args) => {
+      if (command === "software_action") {
+        selection = args.body;
+        return {ok: true};
+      }
+      if (++reads === 1) return snapshot;
+      if (reads === 2) return new Promise(resolve => { finishOld = resolve; });
+      return saved;
+    };
+    await app.context.refresh();
+    const oldRefresh = app.context.refresh();
+    await app.body.listeners.change({target: assetSelect});
+    assert.equal(selection.tag, "v3");
+    assert.match(assetSelect.innerHTML, /value="tool-macos-arm64.zip" selected/);
+    finishOld(snapshot);
+    await oldRefresh;
+    assert.equal(vm.runInContext("state.packages[0].selected_asset", app.context), "tool-macos-arm64.zip");
+    assert.equal(assetSelect.disabled, false);
   });
 
   test(`${relative}: 打开后台使用原生命令且不依赖 window.open`, async () => {

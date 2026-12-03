@@ -1421,11 +1421,11 @@ label.checkbox-label input[type="checkbox"] {
 
 .data-table select.table-select {
   width: 100%;
-  max-width: 210px;
+  max-width: 230px;
   min-width: 95px;
   min-height: 28px;
   padding: 4px 8px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.35;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -1433,6 +1433,10 @@ label.checkbox-label input[type="checkbox"] {
   color: var(--text-primary);
   cursor: pointer;
   outline: none;
+}
+
+.data-table select.table-select:hover:not(:disabled) {
+  border-color: var(--primary);
 }
 
 .data-table select.table-select:focus {

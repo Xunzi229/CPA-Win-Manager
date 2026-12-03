@@ -22,6 +22,8 @@ const batchCheckRows = { portable: new Set(), package: new Set() };
 const inlineReleases = {};
 const inlineAssets = {};
 const inlineLoading = {};
+let packagePanelMarkup = "";
+let savingInlineSelection = false;
 const tableSort = {
   portable: { column: null, desc: false },
   package: { column: null, desc: false }
@@ -845,7 +847,7 @@ function packagePanel() {
           </select>
         </td>
         <td>
-          <select id="pkg-asset-${esc(row.id)}" class="table-select row-asset-select" data-row-asset="package" data-id="${esc(row.id)}" title="${esc(row.selected_asset || row.asset || "选择安装附件")}">
+          <select id="pkg-asset-${esc(row.id)}" class="table-select row-asset-select" data-row-asset="package" data-id="${esc(row.id)}" data-tag="${esc(row.selected_tag || row.latest || "")}" title="${esc(row.selected_asset || row.asset || "选择安装附件")}">
             ${renderInlineAssetOptions(row)}
           </select>
         </td>
@@ -900,6 +902,20 @@ function packagePanel() {
   `;
 }
 
+function isInlinePackageSelect(element) {
+  return element?.dataset?.rowVersion === "package" || element?.dataset?.rowAsset === "package";
+}
+
+function renderPackagePanel() {
+  if (savingInlineSelection || isInlinePackageSelect(document.activeElement)) return;
+  const markup = packagePanel();
+  if (markup === packagePanelMarkup) return;
+  const panel = document.getElementById("panel-package");
+  const scrollLeft = panel.querySelector(".table-container")?.scrollLeft || 0;
+  panel.innerHTML = packagePanelMarkup = markup;
+  if (scrollLeft) panel.querySelector(".table-container").scrollLeft = scrollLeft;
+}
+
 function renderInlineVersionOptions(row) {
   const cached = inlineReleases[row.id];
   const releases = cached?.releases || [];
@@ -922,9 +938,9 @@ function renderInlineVersionOptions(row) {
 function renderInlineAssetOptions(row, activeTag = row.selected_tag || row.latest || "") {
   const cached = inlineAssets[row.id]?.[activeTag];
   const assets = cached?.assets || [];
-  const autoName = cached?.recommended || row.asset || "";
+  const autoName = row.asset || cached?.recommended || "";
   const selectedAsset = row.selected_asset || (row.preferred_asset ? autoName : "");
-  const defaultLabel = row.preferred_asset ? "清除附件偏好（自动推荐）" : esc(autoName || "推荐附件");
+  const defaultLabel = row.preferred_asset ? "清除附件偏好（自动推荐）" : "自动推荐";
   let html = '<option value="">' + defaultLabel + "</option>";
   if (selectedAsset && !assets.some(a => a.name === selectedAsset)) {
     html += '<option value="' + esc(selectedAsset) + '" selected>' + esc(selectedAsset) + "</option>";
@@ -937,7 +953,18 @@ function renderInlineAssetOptions(row, activeTag = row.selected_tag || row.lates
   return html;
 }
 
-async function preloadRowOptions(id, repository, tag) {
+function syncInlinePackageSelect(select, row) {
+  if (select.dataset.rowVersion === "package") {
+    select.innerHTML = renderInlineVersionOptions(row);
+    select.value = row.selected_tag || "";
+  } else {
+    select.innerHTML = renderInlineAssetOptions(row);
+    select.dataset.tag = row.selected_tag || row.latest || "";
+    select.title = row.selected_asset || row.asset || "选择安装附件";
+  }
+}
+
+async function preloadRowOptions(id, repository) {
   if (inlineLoading[id]) return;
   inlineLoading[id] = true;
   try {
@@ -946,20 +973,20 @@ async function preloadRowOptions(id, repository, tag) {
       inlineReleases[id] = res;
       const vSelect = document.getElementById("pkg-version-" + id);
       const row = (state.packages || []).find(p => p.id === id);
-      if (vSelect && row && document.activeElement !== vSelect) {
-        vSelect.innerHTML = renderInlineVersionOptions(row);
-        vSelect.value = row.selected_tag || "";
+      if (vSelect && row && !savingInlineSelection && document.activeElement !== vSelect) {
+        syncInlinePackageSelect(vSelect, row);
       }
     }
-    const currentTag = tag || (state.packages || []).find(p => p.id === id)?.selected_tag || (state.packages || []).find(p => p.id === id)?.latest || "";
+    const current = (state.packages || []).find(p => p.id === id);
+    const currentTag = current?.selected_tag || current?.latest || "";
     if (currentTag && (!inlineAssets[id] || !inlineAssets[id][currentTag])) {
       const aRes = await api("/api/software/package/release-assets", { id, repository, tag: currentTag });
       if (!inlineAssets[id]) inlineAssets[id] = {};
       inlineAssets[id][currentTag] = aRes;
       const aSelect = document.getElementById("pkg-asset-" + id);
       const row = (state.packages || []).find(p => p.id === id);
-      if (aSelect && row && document.activeElement !== aSelect) {
-        aSelect.innerHTML = renderInlineAssetOptions(row, currentTag);
+      if (aSelect && row && (row.selected_tag || row.latest) === currentTag && !savingInlineSelection && document.activeElement !== aSelect) {
+        syncInlinePackageSelect(aSelect, row);
       }
     }
   } catch (_) {
@@ -971,7 +998,7 @@ async function preloadRowOptions(id, repository, tag) {
 function preloadPackageOptions() {
   if (!state?.packages || activeTab !== "package") return;
   state.packages.forEach(row => {
-    preloadRowOptions(row.id, row.repository, row.selected_tag || row.latest || "");
+    preloadRowOptions(row.id, row.repository);
   });
 }
 
@@ -982,7 +1009,13 @@ async function handleInlineVersionChange(event) {
   if (!row) return;
 
   if (select.value === "__more__") {
+    if (savingInlineSelection) {
+      syncInlinePackageSelect(select, row);
+      return;
+    }
     const prevVal = row.selected_tag || "";
+    const hadFocus = document.activeElement === select;
+    savingInlineSelection = true;
     select.disabled = true;
     try {
       const currentPage = inlineReleases[id]?.page || 1;
@@ -1002,28 +1035,14 @@ async function handleInlineVersionChange(event) {
       select.innerHTML = renderInlineVersionOptions(row);
       select.value = prevVal;
     } finally {
+      savingInlineSelection = false;
       select.disabled = false;
+      if (hadFocus && document.activeElement === document.body) select.focus({preventScroll: true});
     }
     return;
   }
 
-  const newTag = select.value;
-  const assetSelect = document.getElementById("pkg-asset-" + id);
-  select.disabled = true;
-  if (assetSelect) assetSelect.disabled = true;
-
-  try {
-    const result = await api("/api/software/package/select-release", {
-      id, repository: row.repository, tag: newTag
-    });
-    state = result;
-    render();
-    logLine(softwareDisplayName(row) + "：已切换目标版本为 " + (newTag || "最新版") + "。");
-  } catch (error) {
-    logLine(softwareDisplayName(row) + "：切换版本失败：" + error.message);
-    showMessage("切换版本失败：" + error.message);
-    render();
-  }
+  await saveInlineSelection(row, select, {tag: select.value});
 }
 
 async function handleInlineAssetChange(event) {
@@ -1034,22 +1053,45 @@ async function handleInlineAssetChange(event) {
 
   const newAsset = select.value;
   const versionSelect = document.getElementById("pkg-version-" + id);
-  const currentTag = versionSelect ? versionSelect.value : (row.selected_tag || "");
+  const currentTag = newAsset ? select.dataset.tag || row.selected_tag || row.latest || "" :
+    versionSelect?.value ?? row.selected_tag ?? "";
+  await saveInlineSelection(row, select, {tag: currentTag, asset: newAsset});
+}
 
-  select.disabled = true;
+async function saveInlineSelection(row, select, choice) {
+  if (savingInlineSelection) {
+    syncInlinePackageSelect(select, row);
+    return;
+  }
+  const {id, repository} = row;
+  const versionSelect = document.getElementById("pkg-version-" + id);
+  const assetSelect = document.getElementById("pkg-asset-" + id);
+  const editingAsset = "asset" in choice;
+  const label = editingAsset ? "安装附件" : "目标版本";
+  const hadFocus = document.activeElement === select;
+  savingInlineSelection = true;
   if (versionSelect) versionSelect.disabled = true;
+  if (assetSelect) assetSelect.disabled = true;
 
   try {
-    const result = await api("/api/software/package/select-release", {
-      id, repository: row.repository, tag: currentTag, asset: newAsset
-    });
-    delete inlineAssets[id];
+    const result = await api("/api/software/package/select-release", {id, repository, ...choice});
+    ++refreshGeneration;
+    if (editingAsset) delete inlineAssets[id];
     state = result;
-    render();
-    logLine(softwareDisplayName(row) + "：已切换安装附件为 " + (newAsset || "推荐附件") + "。");
+    const value = editingAsset ? choice.asset || "推荐附件" : choice.tag || "最新版";
+    logLine(`${softwareDisplayName(row)}：已切换${label}为 ${value}。`);
   } catch (error) {
-    logLine(softwareDisplayName(row) + "：切换附件失败：" + error.message);
-    showMessage("切换附件失败：" + error.message);
+    const action = editingAsset ? "切换附件" : "切换版本";
+    logLine(`${softwareDisplayName(row)}：${action}失败：${error.message}`);
+    showMessage(`${action}失败：${error.message}`);
+  } finally {
+    const current = (state.packages || []).find(item => item.id === id);
+    [versionSelect, assetSelect].filter(Boolean).forEach(control => {
+      if (current) syncInlinePackageSelect(control, current);
+      control.disabled = false;
+    });
+    savingInlineSelection = false;
+    if (hadFocus && document.activeElement === document.body) select.focus({preventScroll: true});
     render();
   }
 }
@@ -1135,7 +1177,7 @@ function render() {
   document.getElementById("panel-cli").innerHTML = projectCard("cli");
   document.getElementById("panel-plus").innerHTML = projectCard("plus");
   document.getElementById("panel-portable").innerHTML = portablePanel();
-  document.getElementById("panel-package").innerHTML = packagePanel();
+  renderPackagePanel();
 
   if (pkgInputValue !== null) {
     const el = document.getElementById("add-package-input");
@@ -1336,7 +1378,7 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
           }
           if (typeof onBeforeRefresh === "function") onBeforeRefresh();
           await refresh();
-          if (!job.error && (lastJobAction === "install" || activeTab === "package")) {
+          if (!job.error && lastJobAction === "install") {
             startPostInstallWatcher();
           }
           break;
@@ -2165,7 +2207,7 @@ document.body.addEventListener("focusin", event => {
   if (target.dataset?.rowVersion === "package" || target.dataset?.rowAsset === "package") {
     const id = target.dataset.id;
     const row = (state.packages || []).find(p => p.id === id);
-    if (row) preloadRowOptions(id, row.repository, row.selected_tag || row.latest || "");
+    if (row) preloadRowOptions(id, row.repository);
   }
   if (target?.dataset?.rowRepo) {
     const row = target.closest ? target.closest("tr[data-id]") : null;
@@ -2192,6 +2234,14 @@ document.body.addEventListener("focusin", event => {
 
 document.body.addEventListener("focusout", async event => {
   const target = event.target;
+  if (isInlinePackageSelect(target)) {
+    setTimeout(() => {
+      if (savingInlineSelection || document.activeElement === target) return;
+      const row = (state.packages || []).find(item => item.id === target.dataset.id);
+      if (row) syncInlinePackageSelect(target, row);
+      if (!document.activeElement?.closest?.("#panel-package")) render();
+    }, 0);
+  }
   if (target && (target.id === "dir-cli" || target.id === "dir-plus")) {
     target.setAttribute("readonly", "readonly");
   }
