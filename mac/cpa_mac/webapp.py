@@ -931,60 +931,75 @@ PAGE = """<!DOCTYPE html>
 <title>开源软件管理器</title>
 <style>
   :root {
-    --bg-app: #f5f6f8;
-    --bg-card: #ffffff;
-    --border: #e2e4e9;
-    --border-light: #f0f1f4;
-    --text-primary: #1d1d1f;
-    --text-secondary: #6e6e73;
-    --primary: #0071e3;
-    --primary-hover: #0077ed;
-    --success: #34c759;
-    --success-hover: #30b753;
-    --danger: #ff3b30;
-    --tag-bg: #f2f3f5;
+    --bg-app: #F7F5EE;
+    --bg-card: #FDFCF8;
+    --bg-surface-tint: #F0F6F2;
+    --bg-surface-well: #EDEBE2;
+    --bg-log: #FAF9F3;
+    --border: #CBD6CE;
+    --border-light: #E2EAE4;
+    --text-primary: #131F1A;
+    --text-body: #2A3932;
+    --text-secondary: #55685F;
+    --text-muted: #6E7B73;
+    --primary: #0F7A5A;
+    --primary-hover: #0D6B4E;
+    --primary-deep: #0B5E45;
+    --primary-ink: #F9FDFB;
+    --selected-bg: #E4F4EC;
+    --selected-row-bg: #DDF0E6;
+    --selected-border: #A8D4BD;
+    --selected-fg: #0B5E45;
+    --success: #0F7A5A;
+    --success-hover: #0D6B4E;
+    --danger: #B43B3E;
+    --danger-text: #992B2E;
+    --danger-bg: #FBECEB;
+    --danger-border: #E6B9B7;
+    --tag-bg: #EDEBE2;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif; background: var(--bg-app); color: var(--text-primary); -webkit-font-smoothing: antialiased; }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; background: #ffffff; border-bottom: 1px solid var(--border); }
-  h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.3px; }
-  .header-actions { display: flex; align-items: center; gap: 12px; }
-  .nav-wrap { padding: 14px 24px 2px; }
-  nav { display: inline-flex; background: #e5e5ea; border-radius: 9px; padding: 3px; gap: 3px; }
-  nav button { background: transparent; border: none; border-radius: 7px; padding: 6px 16px; font-weight: 500; color: #48484a; cursor: pointer; transition: all 0.16s ease; outline: none; }
-  nav button:hover { color: #1d1d1f; background: rgba(255, 255, 255, 0.4); }
-  nav button.active { background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.12), 0 1px 1px rgba(0,0,0,0.06); font-weight: 600; color: #000000; }
+  body { margin: 0; font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif; background: var(--bg-app); color: var(--text-body); -webkit-font-smoothing: antialiased; }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 22px 12px; background: var(--bg-app); border-bottom: 1px solid var(--border); }
+  h1 { margin: 0; font-size: 19px; font-weight: 700; color: var(--text-primary); letter-spacing: -0.015em; }
+  .header-actions { display: flex; align-items: center; gap: 10px; }
+  .nav-wrap { padding: 14px 24px 0; }
+  nav { display: inline-flex; background: var(--bg-surface-well); border: 1px solid var(--border); border-radius: 9px; padding: 3px; gap: 3px; }
+  nav button { background: transparent; border: none; border-bottom-width: 1px; border-radius: 7px; padding: 6px 16px; font-weight: 600; color: var(--text-secondary); cursor: pointer; transition: background-color 0.14s ease, color 0.14s ease; outline: none; box-shadow: none; }
+  nav button:hover { color: var(--text-primary); background: var(--bg-surface-tint); }
+  nav button.active { background: var(--bg-card); box-shadow: 0 1px 2px rgba(19,31,26,0.10); font-weight: 600; color: var(--selected-fg); }
   button, input { font: inherit; }
-  button { background: #f0f0f4; border: 1px solid var(--border); border-radius: 7px; padding: 6px 13px; cursor: pointer; color: var(--text-primary); transition: all 0.15s ease; outline: none; }
-  button:hover:not(:disabled) { background: #e6e6ec; border-color: #d1d3d8; }
-  button:disabled { opacity: 0.55; cursor: not-allowed; }
-  button.btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 500; }
-  button.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
-  button.btn-success { background: var(--success); color: #fff; border-color: var(--success); font-weight: 500; }
-  button.btn-success:hover:not(:disabled) { background: var(--success-hover); border-color: var(--success-hover); }
-  button.btn-danger { background: #fff1f0; color: var(--danger); border-color: #ffccc7; }
-  button.btn-danger:hover:not(:disabled) { background: #ffe4e6; }
+  button { background: var(--bg-card); border: 1px solid var(--border); border-bottom-width: 3px; border-radius: 8px; padding: 5px 13px; cursor: pointer; color: var(--text-primary); transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease; outline: none; }
+  button:hover:not(:disabled) { background: var(--bg-surface-tint); border-color: var(--selected-border); }
+  button:active:not(:disabled) { transform: translateY(1.5px); }
+  button:disabled { opacity: 0.58; border-bottom-width: 1px; cursor: not-allowed; }
+  button.btn-primary { background: var(--primary); color: var(--primary-ink); border-color: var(--primary-deep); font-weight: 600; }
+  button.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-deep); }
+  button.btn-success { background: var(--success); color: var(--primary-ink); border-color: var(--primary-deep); font-weight: 600; }
+  button.btn-success:hover:not(:disabled) { background: var(--success-hover); border-color: var(--primary-deep); }
+  button.btn-danger { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); font-weight: 600; }
+  button.btn-danger:hover:not(:disabled) { background: var(--danger); color: var(--primary-ink); border-color: var(--danger); }
   main { display: grid; gap: 14px; padding: 14px 24px 24px; }
-  .card { background: var(--bg-card); border-radius: 12px; border: 1px solid var(--border); padding: 18px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.02); }
+  .card { background: var(--bg-card); border-radius: 12px; border: 1px solid var(--border); padding: 18px 20px; box-shadow: 0 1px 2px rgba(19,31,26,0.05); }
   label { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; font-weight: 500; }
-  input[type="text"], input[type="number"] { border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; outline: none; transition: border-color 0.15s ease; background: #fff; }
-  input[type="text"]:focus, input[type="number"]:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.15); }
+  input[type="text"], input[type="number"] { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; outline: none; transition: border-color 0.14s ease; background: var(--bg-card); color: var(--text-primary); }
+  input[type="text"]:focus, input[type="number"]:focus { border-color: var(--primary); outline: 2px solid var(--selected-bg); }
   .row, .actions { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
-  .table-box { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #fff; margin-top: 10px; }
+  .table-box { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg-card); margin-top: 10px; }
   table { width: 100%; border-collapse: collapse; text-align: left; }
-  th { background: #f8f9fa; color: var(--text-secondary); font-size: 13px; font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--border); user-select: none; }
-  td { padding: 10px 12px; border-bottom: 1px solid var(--border-light); font-size: 13.5px; vertical-align: middle; }
+  th { background: var(--bg-surface-tint); color: var(--text-body); font-size: 12.5px; font-weight: 600; padding: 9px 12px; border-bottom: 1px solid var(--border); user-select: none; }
+  td { padding: 9px 12px; border-bottom: 1px solid var(--border-light); font-size: 13px; vertical-align: middle; color: var(--text-primary); }
   tr:last-child td { border-bottom: none; }
-  tr:hover td { background: #fbfbfc; }
-  tr.selected td { background: #edf4fe; }
-  .red-dot { display: inline-block; width: 7px; height: 7px; background: var(--danger); border-radius: 50%; box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.25); margin-right: 6px; vertical-align: middle; }
-  .update-badge { display: inline-flex; align-items: center; background: #fff1f0; color: var(--danger); border: 1px solid #ffccc7; border-radius: 10px; padding: 1px 7px; font-size: 12px; font-weight: 600; margin-left: 6px; }
-  .status-tag { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; background: var(--tag-bg); color: var(--text-secondary); }
-  .status-tag.active { background: #e6f4ea; color: #137333; font-weight: 500; }
-  button.btn-muted { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; }
-  #log { background: #ffffff; color: #1d1d1f; border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace; font-size: 12.5px; line-height: 1.6; min-height: 150px; max-height: 260px; overflow-y: auto; white-space: pre-wrap; box-shadow: inset 0 1px 2px rgba(0,0,0,0.02); }
-  .bar { height: 6px; background: #e5e5ea; border-radius: 3px; overflow: hidden; margin-top: 2px; }
-  .bar > div { height: 100%; width: 0; background: var(--primary); transition: width 0.15s ease; }
+  tr:hover td { background: var(--bg-surface-tint); }
+  tr.selected td { background: var(--selected-row-bg); }
+  .red-dot { display: inline-block; width: 7px; height: 7px; background: var(--danger); border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .update-badge { display: inline-flex; align-items: center; background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); border-radius: 10px; padding: 1px 7px; font-size: 12px; font-weight: 600; margin-left: 6px; }
+  .status-tag { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; background: var(--tag-bg); color: var(--text-secondary); border: 1px solid var(--border); font-weight: 600; }
+  .status-tag.active { background: var(--selected-bg); border-color: var(--selected-border); color: var(--selected-fg); }
+  button.btn-muted { background: var(--bg-surface-tint); color: var(--text-body); border-color: var(--border); }
+  #log { background: var(--bg-log); color: var(--text-body); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace; font-size: 12px; line-height: 1.6; min-height: 150px; max-height: 260px; overflow-y: auto; white-space: pre-wrap; }
+  .bar { height: 8px; background: var(--border-light); border-radius: 999px; overflow: hidden; margin-top: 2px; }
+  .bar > div { height: 100%; width: 0; background: var(--primary); }
   a { color: var(--primary); text-decoration: none; }
   a:hover { text-decoration: underline; }
   .hidden { display: none !important; }
@@ -1120,7 +1135,7 @@ function projectCard(key) {
       <button type="button" data-browse="${key}">选择</button>
       <button type="button" data-open="${esc(item.directory)}">打开目录</button>
     </div>
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0; background: #f8f9fa; padding: 12px 14px; border-radius: 8px;">
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0; background: var(--bg-surface-tint); border: 1px solid var(--border); padding: 12px 14px; border-radius: 10px;">
       <div><span style="color: var(--text-secondary);">本地版本：</span><strong>${esc(item.local || "未安装")}</strong></div>
       <div><span style="color: var(--text-secondary);">最新版本：</span>${latestTag}</div>
       <div><span style="color: var(--text-secondary);">附件文件：</span>${esc(item.asset || "尚未检查")}</div>
@@ -1152,7 +1167,7 @@ function libraryList(mode, query) {
     const button = listed(mode, item.repository)
       ? '<button type="button" disabled>已添加</button>'
       : `<button type="button" class="btn-primary" data-quick="${mode}" data-name="${esc(item.name)}" data-repo="${esc(item.repository)}">添加</button>`;
-    return `<div class="row" style="justify-content: space-between; border-bottom: 1px solid #f0f1f4; padding: 8px 0;">
+    return `<div class="row" style="justify-content: space-between; border-bottom: 1px solid var(--border-light); padding: 8px 0;">
       <div><strong>${esc(item.name)}</strong> <span style="color: var(--text-secondary); margin-left: 6px;">${esc(item.description)}</span></div>
       ${button}
     </div>`;
@@ -1231,7 +1246,7 @@ function softwareTable(mode) {
     </div>
 
     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 16px;">
-      <div style="background: #f8f9fa; border: 1px solid var(--border); border-radius: 9px; padding: 14px;">
+      <div style="background: var(--bg-surface-tint); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
         <h4 style="margin: 0 0 10px; font-size: 14px;">添加新软件</h4>
         <div class="row"><span>名称：</span><input id="add-name-${mode}" type="text" placeholder="例如 ripgrep"></div>
         <div class="row"><span>仓库：</span><input id="add-repo-${mode}" type="text" placeholder="https://github.com/作者/仓库"></div>
@@ -1242,7 +1257,7 @@ function softwareTable(mode) {
         <div class="actions"><button type="button" class="btn-primary" data-add="${mode}">添加到列表</button></div>
       </div>
 
-      <div style="background: #f8f9fa; border: 1px solid var(--border); border-radius: 9px; padding: 14px;">
+      <div style="background: var(--bg-surface-tint); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
           <h4 style="margin: 0; font-size: 14px;">内置软件库</h4>
           <div style="display: flex; gap: 6px;">

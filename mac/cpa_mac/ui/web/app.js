@@ -120,7 +120,7 @@ function getToastContainer() {
   return container;
 }
 
-function showToast(message, type = null, duration = 3000) {
+function showToast(message, type = null, duration = null) {
   const text = String(message ?? "").trim();
   if (!text) return;
   logLine(text);
@@ -140,6 +140,8 @@ function showToast(message, type = null, duration = 3000) {
     }
   }
 
+  const stayMs = duration !== null ? duration : ((type === "error" || type === "warning") ? 5000 : 3500);
+
   if (container.dataset) container.dataset.lastToast = text;
   container.lastToast = { message: text, type };
 
@@ -148,14 +150,20 @@ function showToast(message, type = null, duration = 3000) {
     return;
   }
 
+  if (container.children && typeof container.removeChild === "function") {
+    while (container.children.length >= 4) {
+      container.removeChild(container.children[0]);
+    }
+  }
+
   const toast = document.createElement("div");
   toast.className = "toast toast-" + type;
 
   const iconMap = {
-    success: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>',
-    error: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M2.343 13.657A8 8 0 1 1 13.657 2.343 8 8 0 0 1 2.343 13.657ZM6.03 4.97a.75.75 0 0 0-1.06 1.06L6.94 8 4.97 9.97a.75.75 0 1 0 1.06 1.06L8 9.06l1.97 1.97a.75.75 0 1 0 1.06-1.06L9.06 8l1.97-1.97a.75.75 0 0 0-1.06-1.06L8 6.94 6.03 4.97Z"/></svg>',
-    warning: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"/></svg>',
-    info: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>'
+    success: '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg>',
+    error: '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>',
+    warning: '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M8 2.25a.75.75 0 0 1 .75.75v5.5a.75.75 0 0 1-1.5 0V3a.75.75 0 0 1 .75-.75Zm0 9.75a1 1 0 1 0 0 2 1 1 0 0 0 0-2Z"/></svg>',
+    info: '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M8 2.5a1 1 0 1 0 0 2 1 1 0 0 0 0-2Zm-.75 4a.75.75 0 0 1 1.5 0v6a.75.75 0 0 1-1.5 0v-6Z"/></svg>'
   };
 
   toast.innerHTML = '<span class="toast-icon">' + (iconMap[type] || "") + '</span>' +
@@ -178,7 +186,7 @@ function showToast(message, type = null, duration = 3000) {
   const closeBtn = toast.querySelector ? toast.querySelector(".toast-close") : null;
   if (closeBtn) closeBtn.onclick = closeToast;
 
-  timer = setTimeout(closeToast, duration);
+  timer = setTimeout(closeToast, stayMs);
   toast.onmouseenter = () => { if (timer) { clearTimeout(timer); timer = null; } };
   toast.onmouseleave = () => { if (!timer) { timer = setTimeout(closeToast, 1200); } };
 
@@ -216,12 +224,14 @@ function confirmAction(message, title = "操作确认") {
   if (titleEl) titleEl.textContent = title;
   if (msgEl) msgEl.textContent = message;
 
+  const badgeEl = document.getElementById("confirm-modal-badge");
+  const isDestructive = /清空|移至废纸篓|移出|重置/.test(message);
   if (okBtn) {
-    if (/清空|移至废纸篓|移出|重置/.test(message)) {
-      okBtn.className = "btn-danger";
-    } else {
-      okBtn.className = "btn-primary";
-    }
+    okBtn.className = isDestructive ? "btn-danger" : "btn-primary";
+  }
+  if (badgeEl) {
+    badgeEl.textContent = isDestructive ? "!" : "?";
+    if (badgeEl.classList) badgeEl.classList.toggle("is-danger", isDestructive);
   }
 
   modal.classList.remove("hidden");
@@ -464,8 +474,9 @@ function projectCard(key) {
     let brewWarningHtml = "";
     if (brewMissing) {
       brewWarningHtml = `
-        <div class="system-status-banner warning" style="margin: 10px 0; padding: 10px 14px; border-radius: 6px; background: #fffbe6; border: 1px solid #ffe58f; color: #d46b08; font-size: 13px;">
-          ⚠️ 未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：<a href="https://brew.sh" target="_blank" class="link-text">https://brew.sh</a>
+        <div class="system-status-banner warning">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" style="flex-shrink: 0;"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575ZM8 5.25a.75.75 0 0 0-.75.75v3.25a.75.75 0 0 0 1.5 0V6A.75.75 0 0 0 8 5.25Zm0 6a1 1 0 1 0 0 2 1 1 0 0 0 0-2Z"/></svg>
+          <span>未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：<a href="https://brew.sh" target="_blank" class="link-text">https://brew.sh</a></span>
         </div>
       `;
     }
@@ -485,7 +496,7 @@ function projectCard(key) {
       <div class="info-line" style="margin: 10px 0;">
         <span>本地版本：${esc(item.local || "尚未安装")}</span>
         <span style="margin-left: 20px;">最新版本（缓存）：${esc(item.latest || "尚未检查")}</span>
-        ${hasUp ? '<span class="red-indicator">◆ 有新版本</span>' : ''}
+        ${hasUp ? '<span class="red-indicator"><span class="update-dot" aria-hidden="true"></span>有新版本</span>' : ''}
       </div>
 
       <div class="service-card">
@@ -498,7 +509,7 @@ function projectCard(key) {
       <div class="row-flex" style="margin-top: 14px;">
         <button type="button" class="btn-default" data-project="cli" data-action="check">检查最新版</button>
         ${actionButton}
-        ${hasUp ? '<span class="red-indicator">◆ 有新版本</span>' : ''}
+        ${hasUp ? '<span class="red-indicator"><span class="update-dot" aria-hidden="true"></span>有新版本</span>' : ''}
       </div>
 
       <div class="meta-hint" style="margin-top: 12px;">通过 Homebrew 安装与管理服务；更新时直接下载 GitHub 最新发布版覆盖本地程序，配置保持不变。</div>
@@ -540,7 +551,7 @@ function projectCard(key) {
     <div class="info-line">
       <span>本地版本：${esc(item.local || "尚未安装")}</span>
       <span style="margin-left: 20px;">最新版本（缓存）：${esc(item.latest || "尚未检查")}</span>
-      ${hasUp ? '<span class="red-indicator">◆ 有新版本</span>' : ''}
+      ${hasUp ? '<span class="red-indicator"><span class="update-dot" aria-hidden="true"></span>有新版本</span>' : ''}
     </div>
 
     <div class="service-card">
@@ -557,7 +568,7 @@ function projectCard(key) {
       <button type="button" class="btn-default" data-project="${key}" data-action="check">检查最新版</button>
       <button type="button" class="btn-primary" data-project="${key}" data-action="install" ${item.installed ? upgradeDisabled : ""}>${item.installed ? "升级" : "安装"}</button>
       <button type="button" class="btn-default" data-project="${key}" data-action="clear_backups">${backupText}</button>
-      ${hasUp ? '<span class="red-indicator">◆ 有新版本</span>' : ''}
+      ${hasUp ? '<span class="red-indicator"><span class="update-dot" aria-hidden="true"></span>有新版本</span>' : ''}
     </div>
 
     <div class="meta-hint" style="margin-top: 12px;">可检查版本，或在解压目录安装最新版。</div>
@@ -721,7 +732,8 @@ function portablePanel() {
     const isSel = selected.portable === row.id ? "selected" : "";
     const installMeta = installButtonMeta(row, "portable");
     const isPinned = Boolean(row.pinned);
-    const pinBtn = `<button type="button" class="btn-pin ${isPinned ? 'is-pinned' : ''}" data-row-pin="portable" data-id="${esc(row.id)}" title="${isPinned ? '取消置顶' : '置顶此行'}">📌</button>`;
+    const pinSvg = '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M9.828 1.172a1 1 0 0 1 1.414 0l3.586 3.586a1 1 0 0 1 0 1.414L12.7 8.3l-.354 2.828a1 1 0 0 1-1.7.58L8.243 9.305l-4.243 4.243a.75.75 0 0 1-1.06-1.06L7.182 8.245 4.78 5.843a1 1 0 0 1 .58-1.7L8.188 3.79l1.64-2.618Z"/></svg>';
+    const pinBtn = `<button type="button" class="btn-pin ${isPinned ? 'is-pinned' : ''}" data-row-pin="portable" data-id="${esc(row.id)}" title="${isPinned ? '取消置顶' : '置顶此行'}">${pinSvg}</button>`;
     const dirDisplay = esc(row.directory);
 
     return `
@@ -755,7 +767,7 @@ function portablePanel() {
         <button type="button" class="btn-default" data-check-all="portable">全部检查</button>
         <button type="button" class="btn-default" data-remove="portable">移除记录</button>
       </div>
-      <button type="button" class="btn-default" data-open-library="portable">软件库</button>
+      <button type="button" class="btn-subtle" data-open-library="portable">软件库</button>
     </div>
 
     <div class="table-container">
@@ -805,7 +817,8 @@ function packagePanel() {
     const isSel = selected.package === row.id ? "selected" : "";
     const hasUp = Boolean(row.update);
     const isPinned = Boolean(row.pinned);
-    const pinBtn = `<button type="button" class="btn-pin ${isPinned ? 'is-pinned' : ''}" data-row-pin="package" data-id="${esc(row.id)}" title="${isPinned ? '取消置顶' : '置顶此行'}">📌</button>`;
+    const pinSvg = '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M9.828 1.172a1 1 0 0 1 1.414 0l3.586 3.586a1 1 0 0 1 0 1.414L12.7 8.3l-.354 2.828a1 1 0 0 1-1.7.58L8.243 9.305l-4.243 4.243a.75.75 0 0 1-1.06-1.06L7.182 8.245 4.78 5.843a1 1 0 0 1 .58-1.7L8.188 3.79l1.64-2.618Z"/></svg>';
+    const pinBtn = `<button type="button" class="btn-pin ${isPinned ? 'is-pinned' : ''}" data-row-pin="package" data-id="${esc(row.id)}" title="${isPinned ? '取消置顶' : '置顶此行'}">${pinSvg}</button>`;
     const displayName = softwareDisplayName(row);
     const nameDisplay = esc(displayName);
     const localVer = row.installed_version || (row.installed_dir ? "未知" : row.local || "未关联");
@@ -857,7 +870,7 @@ function packagePanel() {
       <span class="info-label">GitHub 地址：</span>
       <input type="text" id="add-package-input" placeholder="输入 GitHub 地址，例如 https://github.com/localsend/localsend" class="input-flex">
       <button type="button" class="btn-primary" id="btn-add-package">添加软件</button>
-      <button type="button" class="btn-default" data-open-library="package">软件库</button>
+      <button type="button" class="btn-subtle" data-open-library="package">软件库</button>
     </div>
 
     <div class="meta-hint">本地版本来自 macOS 已安装软件记录；点击版本可关联软件。安装前会结束该程序已有进程。dmg 会装到本机应用程序目录，pkg 再打开安装向导。</div>
@@ -1083,8 +1096,16 @@ function render() {
   if (!state) return;
 
   const pEnabled = Boolean(state.proxy_enabled);
-  document.getElementById("proxy-badge").textContent = (pEnabled ? "代理：已启用" : "代理：直连") + (state.github_mirror ? " · GitHub 镜像" : "");
-  document.getElementById("header-version-text").textContent = `管理器版本: v${state.version || '1.5.23'}`;
+  const proxyBadge = document.getElementById("proxy-badge");
+  if (proxyBadge) {
+    proxyBadge.textContent = pEnabled ? "代理：已启用" : "代理：直连";
+    if (proxyBadge.classList) proxyBadge.classList.toggle("status-pill-accent", pEnabled);
+  }
+  const mirrorBadge = document.getElementById("mirror-badge");
+  if (mirrorBadge && mirrorBadge.classList) {
+    mirrorBadge.classList.toggle("hidden", !state.github_mirror);
+  }
+  document.getElementById("header-version-text").textContent = `管理器版本: v${state.version || '1.5.24-preview.1'}`;
 
   const cliHasUp = state.projects && state.projects.cli && state.projects.cli.update;
   const plusHasUp = state.projects && state.projects.plus && state.projects.plus.update;
@@ -1156,7 +1177,7 @@ function render() {
   document.getElementById("prerelease-enabled").checked = Boolean(state.prerelease);
   applyVisibleTabs();
   if (activeTab === "package") preloadPackageOptions();
-  document.getElementById("manager-current-ver").textContent = `管理器版本: v${state.version || '1.5.23'}`;
+  document.getElementById("manager-current-ver").textContent = `管理器版本: v${state.version || '1.5.24-preview.1'}`;
 
   const curWorkers = state.download_workers || 8;
   document.querySelectorAll(".quick-pill").forEach(pill => {

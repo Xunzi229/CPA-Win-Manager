@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="跨平台开源代理服务与桌面软件管理工具，支持一键检查更新、安装、服务控制与本地应用关联。">
 <title>开源软件管理器</title>
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -10,38 +11,44 @@
 <header>
   <div class="header-title-box">
     <h1>开源软件管理器</h1>
-    <span class="header-version" id="header-version-text">管理器版本: v1.5.23</span>
+    <span class="header-version" id="header-version-text">管理器版本: v1.5.24-preview.1</span>
   </div>
   <div class="header-actions">
-    <span id="proxy-badge" class="proxy-text">代理：直连</span>
-    <button id="mac-doctor-btn" type="button" class="btn-subtle" title="诊断 macOS 本地环境健康度">🍎 Mac 自检</button>
-    <button id="settings-toggle" type="button" class="btn-default">设置</button>
+    <span id="proxy-badge" class="status-pill proxy-text">代理：直连</span>
+    <span id="mirror-badge" class="status-pill status-pill-accent hidden">GitHub 镜像</span>
+    <button id="mac-doctor-btn" type="button" class="btn-default" title="诊断 macOS 本地环境健康度">
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8.5h2.7l1.8-4.5 2.5 8 2-4.5h4"/></svg>
+      <span>Mac 自检</span>
+    </button>
+    <button id="settings-toggle" type="button" class="btn-subtle">设置</button>
   </div>
 </header>
 
-<div class="nav-wrap">
-  <nav class="main-tabs">
-    <button type="button" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli">◆</span></button>
-    <button type="button" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus">◆</span></button>
-    <button type="button" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable">◆</span></button>
-    <button type="button" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package">◆</span></button>
-  </nav>
-</div>
-
 <main>
-  <!-- CLIProxyAPI 面板 -->
-  <section id="panel-cli" class="panel-section"></section>
+  <div class="workspace-shell">
+    <div class="nav-wrap">
+      <nav class="main-tabs">
+        <button type="button" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli" aria-hidden="true"></span></button>
+        <button type="button" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus" aria-hidden="true"></span></button>
+        <button type="button" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable" aria-hidden="true"></span></button>
+        <button type="button" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package" aria-hidden="true"></span></button>
+      </nav>
+    </div>
 
-  <!-- CPA-Manager-Plus 面板 -->
-  <section id="panel-plus" class="panel-section hidden"></section>
+    <!-- CLIProxyAPI 面板 -->
+    <section id="panel-cli" class="panel-section"></section>
 
-  <!-- 免安装软件 面板 -->
-  <section id="panel-portable" class="panel-section hidden"></section>
+    <!-- CPA-Manager-Plus 面板 -->
+    <section id="panel-plus" class="panel-section hidden"></section>
 
-  <!-- 安装向导软件 面板 -->
-  <section id="panel-package" class="panel-section hidden"></section>
+    <!-- 免安装软件 面板 -->
+    <section id="panel-portable" class="panel-section hidden"></section>
 
-  <button id="row-remove-menu" type="button" class="btn-default hidden">移除记录</button>
+    <!-- 安装向导软件 面板 -->
+    <section id="panel-package" class="panel-section hidden"></section>
+  </div>
+
+  <button id="row-remove-menu" type="button" class="context-menu-item context-menu-danger hidden">移除记录</button>
 
   <!-- 全局进度条 (仅任务进行时显示) -->
   <div id="progress-container" class="progress-wrap hidden">
@@ -52,7 +59,7 @@
     <div class="bar"><div id="progress-bar"></div></div>
   </div>
 
-  <!-- 底部白色背景日志输出框 -->
+  <!-- 底部日志输出框 -->
   <div class="log-section">
     <div class="log-header">
       <span class="log-title">运行日志</span>
@@ -61,12 +68,12 @@
     <div id="log" class="log-console"></div>
   </div>
 
-  <!-- 1. 设置模态弹窗 (对应 05-设置.png) -->
+  <!-- 1. 设置模态弹窗 -->
   <div id="settings-modal" class="modal-backdrop hidden">
     <div class="modal-dialog modal-settings">
       <div class="modal-header">
         <h3>设置</h3>
-        <button type="button" class="modal-close-x" id="settings-close-x">✕</button>
+        <button type="button" class="modal-close-x" id="settings-close-x" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body settings-content">
         <!-- 代理设置 -->
@@ -75,19 +82,19 @@
             <input id="proxy-enabled" type="checkbox"> <strong>启用代理</strong>
           </label>
           <input id="proxy-url" type="text" class="input-full" placeholder="http://127.0.0.1:7890">
-          <span class="settings-hint">HTTP/HTTPS · 例如 http://127.0.0.1:7890</span>
+          <span class="settings-hint">示例：http://127.0.0.1:7890</span>
         </div>
 
         <div class="settings-group">
           <label class="settings-label" for="github-source">GitHub 下载源</label>
           <select id="github-source" class="input-full">
             <option value="">GitHub 官方源</option>
-            <option value="https://gh-proxy.com/">GitHub 镜像 · gh-proxy.com</option>
-            <option value="https://ghfast.top/">GitHub 镜像 · ghfast.top</option>
+            <option value="https://gh-proxy.com/">GitHub 镜像 (gh-proxy.com)</option>
+            <option value="https://ghfast.top/">GitHub 镜像 (ghfast.top)</option>
             <option value="custom">自定义反代</option>
           </select>
           <input id="github-mirror" type="text" class="input-full" placeholder="https://gh-proxy.com/" aria-label="GitHub 反代前缀">
-          <label class="checkbox-label"><input id="mirror-use-proxy" type="checkbox"> 镜像下载使用上方 HTTP/HTTPS 代理（默认直连）</label>
+          <label class="checkbox-label"><input id="mirror-use-proxy" type="checkbox"> 镜像下载同时走上方代理（默认直连）</label>
           <span class="settings-hint">第三方镜像默认直连；官方源和版本查询使用上方代理设置。</span>
         </div>
 
@@ -107,7 +114,7 @@
 
         <!-- 并发下载分块数 -->
         <div class="settings-group">
-          <span class="settings-label">并发下载分块数 <span class="settings-subtext">（范围 1 ～ 16 · 自动限制）</span></span>
+          <span class="settings-label">并发下载分块数 <span class="settings-subtext">（范围 1 ～ 16，自动限制）</span></span>
           <div class="stepper-row">
             <div class="stepper-control">
               <button type="button" id="workers-minus" class="stepper-btn">-</button>
@@ -137,7 +144,7 @@
           <span class="settings-hint">取消勾选后隐藏对应功能页面，至少保留一个。</span>
         </div>
 
-        <!-- 预发版本设置卡片 (单独分块设计) -->
+        <!-- 预发版本设置卡片 -->
         <div class="card-box">
           <h4 class="card-box-title">预发版本设置</h4>
           <label class="checkbox-label">
@@ -150,7 +157,7 @@
         <div class="card-box">
           <h4 class="card-box-title">管理器更新</h4>
           <div class="manager-update-row">
-            <span id="manager-current-ver">管理器版本: v1.5.23</span>
+            <span id="manager-current-ver">管理器版本: v1.5.24-preview.1</span>
             <span id="manager-update-msg" class="manager-msg"></span>
           </div>
           <div class="row-flex" style="margin-top: 10px;">
@@ -167,12 +174,12 @@
     </div>
   </div>
 
-  <!-- 2. 软件库模态弹窗 (对应 06-软件库.png) -->
+  <!-- 2. 软件库模态弹窗 -->
   <div id="library-modal" class="modal-backdrop hidden">
     <div class="modal-dialog modal-library">
       <div class="modal-header">
         <h3>软件库</h3>
-        <button type="button" class="modal-close-x" id="library-close-x">✕</button>
+        <button type="button" class="modal-close-x" id="library-close-x" aria-label="关闭">✕</button>
       </div>
       <div class="library-toolbar">
         <div class="toolbar-left">
@@ -217,12 +224,12 @@
     </div>
   </div>
 
-  <!-- 3. 关联已安装软件模态弹窗 (对应 07-关联已安装软件.png) -->
+  <!-- 3. 关联已安装软件模态弹窗 -->
   <div id="associate-modal" class="modal-backdrop hidden">
     <div class="modal-dialog modal-associate">
       <div class="modal-header">
         <h3 id="associate-modal-title">关联已安装软件</h3>
-        <button type="button" class="modal-close-x" id="associate-close-x">✕</button>
+        <button type="button" class="modal-close-x" id="associate-close-x" aria-label="关闭">✕</button>
       </div>
       <div class="associate-desc">
         选择本机已安装的软件，关联后自动读取其版本和安装位置。名称不同也可以手动关联。
@@ -252,8 +259,8 @@
   <div id="doctor-modal" class="modal-backdrop hidden">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>🍎 macOS 环境健康自检</h3>
-        <button type="button" class="modal-close-x" id="doctor-modal-close">✕</button>
+        <h3>macOS 环境健康自检</h3>
+        <button type="button" class="modal-close-x" id="doctor-modal-close" aria-label="关闭">✕</button>
       </div>
       <div id="doctor-modal-content" class="modal-body" style="padding: 10px 0;"></div>
       <div class="modal-footer">
@@ -261,35 +268,41 @@
       </div>
     </div>
   </div>
-    <!-- 5. 自定义操作确认弹窗 -->
+
+  <!-- 5. 自定义操作确认弹窗 -->
   <div id="confirm-modal" class="modal-backdrop hidden">
     <div class="modal-dialog modal-confirm">
       <div class="modal-header">
-        <h3 id="confirm-modal-title">操作确认</h3>
-        <button type="button" class="modal-close-x" id="confirm-modal-close">✕</button>
+        <div class="confirm-title-wrap">
+          <span id="confirm-modal-badge" class="confirm-badge" aria-hidden="true">?</span>
+          <h3 id="confirm-modal-title">操作确认</h3>
+        </div>
+        <button type="button" class="modal-close-x" id="confirm-modal-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
         <p id="confirm-modal-message" class="confirm-modal-text"></p>
       </div>
       <div class="modal-footer">
-        <button type="button" id="confirm-modal-cancel">取消</button>
+        <button type="button" id="confirm-modal-cancel" class="btn-default">取消</button>
         <button type="button" id="confirm-modal-ok" class="btn-primary">确定</button>
       </div>
     </div>
   </div>
+
   <div id="input-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-confirm">
       <div class="modal-header"><h3>输入信息</h3></div>
       <div class="modal-body">
-        <p id="input-modal-message"></p>
-        <input id="input-modal-value" type="text" class="input-flex" autocomplete="off">
+        <p id="input-modal-message" class="confirm-modal-text"></p>
+        <input id="input-modal-value" type="text" class="input-full" autocomplete="off">
       </div>
       <div class="modal-footer">
-        <button type="button" id="input-modal-cancel">取消</button>
+        <button type="button" id="input-modal-cancel" class="btn-default">取消</button>
         <button type="button" id="input-modal-ok" class="btn-primary">确定</button>
       </div>
     </div>
   </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </main>
 
