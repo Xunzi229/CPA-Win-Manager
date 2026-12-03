@@ -618,7 +618,7 @@ namespace CpaManager.Tests
             Assert.IsTrue(paperBrush != null && paperBrush.Color == AppTheme.WindowBgColor, "Dose WindowBgBrush token matches AppTheme");
         }
 
-        private static void RunTarPack(string tarExe, string zipPath, string compOption, string baseDir, string entryName)
+        private static bool TryPackTestZip(string tarExe, string zipPath, string compOption, string baseDir, string entryName)
         {
             ProcessStartInfo psi = new ProcessStartInfo(tarExe,
                 string.Format(CultureInfo.InvariantCulture, "-a -cf \"{0}\" --options zip:compression={1} -C \"{2}\" \"{3}\"",
@@ -630,7 +630,14 @@ namespace CpaManager.Tests
             {
                 string err = p.StandardError.ReadToEnd();
                 Assert.IsTrue(p.WaitForExit(30000), "tar pack timeout");
+                if (p.ExitCode != 0 && compOption != "deflate" &&
+                    err.IndexOf(compOption + " compression not supported", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    Console.WriteLine("[SKIP] System tar cannot create the " + compOption + " ZIP fixture.");
+                    return false;
+                }
                 Assert.Equal(0, p.ExitCode, "tar pack exit 0 (" + compOption + "): " + err);
+                return true;
             }
         }
 
@@ -648,12 +655,12 @@ namespace CpaManager.Tests
                 File.WriteAllText(Path.Combine(appRoot, "cpa-manager-plus.exe"), "PLUS_EXE_PAYLOAD", Encoding.UTF8);
                 File.WriteAllText(Path.Combine(appRoot, "data.txt"), new string('A', 4096), Encoding.UTF8);
 
-                string[] comps = new string[] { "lzma", "zstd" };
+                string[] comps = new string[] { "deflate", "lzma", "zstd" };
                 for (int i = 0; i < comps.Length; i++)
                 {
                     string comp = comps[i];
                     string zipPath = Path.Combine(td.Path, "pkg-" + comp + ".zip");
-                    RunTarPack(tarExe, zipPath, comp, payloadSrc, "AppRoot");
+                    if (!TryPackTestZip(tarExe, zipPath, comp, payloadSrc, "AppRoot")) continue;
 
                     string stagePortable = Path.Combine(td.Path, "stage-p-" + comp);
                     Directory.CreateDirectory(stagePortable);

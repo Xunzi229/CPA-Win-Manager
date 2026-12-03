@@ -5,7 +5,7 @@ namespace CpaManager
 {
     public static class AppVersion
     {
-        public const string SourceVersion = "1.5.23";
+        public const string SourceVersion = "1.5.24";
 
         public static string CurrentVersion()
         {
