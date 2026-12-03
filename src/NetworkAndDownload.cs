@@ -418,9 +418,16 @@ namespace CpaManager
 
         public static string ReadText(string url, NetworkRoute route, string userAgent)
         {
+            string unusedFinalUrl;
+            return ReadText(url, route, userAgent, out unusedFinalUrl);
+        }
+
+        public static string ReadText(string url, NetworkRoute route, string userAgent, out string finalUrl)
+        {
             using (HttpResponseWrapper resp = Open(url, route, userAgent, null, 45000))
             using (MemoryStream ms = new MemoryStream())
             {
+                finalUrl = resp.FinalUrl;
                 resp.Stream.CopyTo(ms);
                 byte[] bytes = ms.ToArray();
                 if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
@@ -433,11 +440,17 @@ namespace CpaManager
 
         public static string ReadReleaseText(string url, NetworkRoute route, string userAgent)
         {
+            string unusedFinalUrl;
+            return ReadReleaseText(url, route, userAgent, out unusedFinalUrl);
+        }
+
+        public static string ReadReleaseText(string url, NetworkRoute route, string userAgent, out string finalUrl)
+        {
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 try
                 {
-                    return ReadText(url, route, userAgent);
+                    return ReadText(url, route, userAgent, out finalUrl);
                 }
                 catch (Exception ex)
                 {

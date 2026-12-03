@@ -184,19 +184,54 @@ namespace CpaManager
             return (long)(val * mult);
         }
 
+        private static string CanonicalReleaseRepo(string repo, string candidateUrl)
+        {
+            if (string.IsNullOrEmpty(candidateUrl)) return null;
+            Uri uri;
+            if (!Uri.TryCreate(candidateUrl.Trim(), UriKind.Absolute, out uri) ||
+                !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            string[] parts = uri.AbsolutePath.Trim('/').Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 3 || !string.Equals(parts[2], "releases", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            string resolved = RepositoryUtil.TryExtractGitHubRepo(candidateUrl);
+            if (string.IsNullOrEmpty(resolved) || string.Equals(resolved, repo, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return resolved;
+        }
+
         public static List<Dictionary<string, object>> ScrapeExpandedAssets(string repo, string tag, NetworkRoute route)
         {
+            return ScrapeExpandedAssets(repo, tag, route, null);
+        }
+
+        private static List<Dictionary<string, object>> ScrapeExpandedAssets(string repo, string tag, NetworkRoute route, string fetchRepo)
+        {
             string repoUrl = RepositoryUtil.Normalize(repo);
-            string ownerRepo = repoUrl.Substring("https://github.com/".Length).Trim('/');
+            string targetRepo = !string.IsNullOrEmpty(fetchRepo) ? RepositoryUtil.Normalize(fetchRepo) : repoUrl;
+            string ownerRepo = targetRepo.Substring("https://github.com/".Length).Trim('/');
             string url = "https://github.com/" + ownerRepo + "/releases/expanded_assets/" + Uri.EscapeDataString(tag);
             string content;
+            string finalUrl;
             try
             {
-                content = HttpEngine.ReadText(url, route, "CLIProxyAPI-Updater/1.0");
+                content = HttpEngine.ReadText(url, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
             }
             catch
             {
                 return new List<Dictionary<string, object>>();
+            }
+            string canonicalRepo = CanonicalReleaseRepo(repoUrl, finalUrl);
+            if (string.IsNullOrEmpty(canonicalRepo) && !string.Equals(targetRepo, repoUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                canonicalRepo = targetRepo;
             }
             MatchCollection items = Regex.Matches(content, @"<li[^>]*class=""[^""]*Box-row[^""]*""[^>]*>(.*?)</li>", RegexOptions.Singleline);
             List<Dictionary<string, object>> assets = new List<Dictionary<string, object>>();
@@ -208,7 +243,11 @@ namespace CpaManager
                 string path = m.Groups["path"].Value;
                 string name = WebUtility.HtmlDecode(m.Groups["name"].Value);
                 string assetUrl = "https://github.com" + path;
-                if (!AssetUrlMatches(assetUrl, repoUrl)) continue;
+                if (!AssetUrlMatches(assetUrl, repoUrl) &&
+                    (string.IsNullOrEmpty(canonicalRepo) || !AssetUrlMatches(assetUrl, canonicalRepo)))
+                {
+                    continue;
+                }
                 Match digestM = Regex.Match(li, @"sha256:([0-9a-fA-F]{64})");
                 string digest = digestM.Success ? digestM.Groups[1].Value.ToLowerInvariant() : "";
                 Match sizeM = Regex.Match(li, @">\s*([\d.]+\s*(?:[KMGTP]?B|Bytes))\s*</span>", RegexOptions.IgnoreCase);
@@ -231,16 +270,20 @@ namespace CpaManager
             string ownerRepo = repo.Substring("https://github.com/".Length).Trim('/');
             string releasesUrl = "https://github.com/" + ownerRepo + "/releases";
             string htmlText;
+            string finalUrl;
             try
             {
-                htmlText = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0");
+                htmlText = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
             }
             catch (Exception ex)
             {
                 throw new InvalidOperationException("无法通过网页获取 Release 列表。", ex);
             }
-            Match tagMatch = Regex.Match(htmlText, @"/" + Regex.Escape(ownerRepo) + @"/releases/tag/([^""\s<>/?#]+)");
-            if (!tagMatch.Success) tagMatch = Regex.Match(htmlText, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)");
+            string canonicalRepo = CanonicalReleaseRepo(repo, finalUrl);
+            string effectiveRepo = canonicalRepo ?? repo;
+            string effectiveOwnerRepo = effectiveRepo.Substring("https://github.com/".Length).Trim('/');
+            Match tagMatch = Regex.Match(htmlText, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/tag/([^""\s<>/?#]+)", RegexOptions.IgnoreCase);
+            if (!tagMatch.Success) tagMatch = Regex.Match(htmlText, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
             if (!tagMatch.Success) tagMatch = Regex.Match(htmlText, @"/releases/tag/([^""\s<>/?#]+)");
             if (!tagMatch.Success)
             {
@@ -251,13 +294,14 @@ namespace CpaManager
             if (!bodyM.Success) bodyM = Regex.Match(htmlText, @"class=""markdown-body[^""]*""[^>]*>(.*?)</div>", RegexOptions.Singleline);
             string notes = bodyM.Success ? Regex.Replace(bodyM.Groups[1].Value, @"<[^>]+>", "").Trim() : "暂无更新说明。";
 
-            List<Dictionary<string, object>> assets = ScrapeExpandedAssets(repo, tag, route);
+            List<Dictionary<string, object>> assets = ScrapeExpandedAssets(repo, tag, route, effectiveRepo);
             if (assets.Count == 0)
             {
                 throw new InvalidOperationException("此仓库的最新正式 Release 没有可下载附件。");
             }
             Dictionary<string, object> rel = new Dictionary<string, object>(StringComparer.Ordinal);
             rel["repository"] = repo;
+            if (!string.IsNullOrEmpty(canonicalRepo)) rel["canonical_repository"] = canonicalRepo;
             rel["tag"] = tag;
             rel["assets"] = ConvertAssetsToObjectList(assets);
             rel["notes"] = notes;
@@ -277,7 +321,11 @@ namespace CpaManager
             string repo = RepositoryUtil.Normalize(value);
             string ownerRepo = repo.Substring("https://github.com/".Length).Trim('/');
             string releasesUrl = "https://github.com/" + ownerRepo + "/releases";
-            string content = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0");
+            string finalUrl;
+            string content = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
+            string canonicalRepo = CanonicalReleaseRepo(repo, finalUrl);
+            string effectiveRepo = canonicalRepo ?? repo;
+            string effectiveOwnerRepo = effectiveRepo.Substring("https://github.com/".Length).Trim('/');
 
             MatchCollection sections = Regex.Matches(content, @"<section[^>]*aria-labelledby=""[^""]*""[^>]*>(.*?)</section>", RegexOptions.Singleline);
             if (sections.Count == 0)
@@ -293,7 +341,7 @@ namespace CpaManager
                 {
                     string s = sections[i].Groups[1].Value;
                     Match tm = Regex.Match(s, @"/releases/tag/([^""\s<>/?#]+)");
-                    if (!tm.Success) tm = Regex.Match(s, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)");
+                    if (!tm.Success) tm = Regex.Match(s, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
                     if (!tm.Success) continue;
                     string tag = tm.Groups[1].Value;
                     if (!seen.Add(tag)) continue;
@@ -310,7 +358,7 @@ namespace CpaManager
             }
             else
             {
-                MatchCollection tagsRaw = Regex.Matches(content, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)");
+                MatchCollection tagsRaw = Regex.Matches(content, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
                 for (int i = 0; i < tagsRaw.Count; i++)
                 {
                     string tag = tagsRaw[i].Groups[1].Value;
@@ -342,11 +390,12 @@ namespace CpaManager
             {
                 try
                 {
-                    List<Dictionary<string, object>> assets = ScrapeExpandedAssets(repo, filtered[i].Tag, route);
+                    List<Dictionary<string, object>> assets = ScrapeExpandedAssets(repo, filtered[i].Tag, route, effectiveRepo);
                     if (assets.Count > 0)
                     {
                         Dictionary<string, object> rel = new Dictionary<string, object>(StringComparer.Ordinal);
                         rel["repository"] = repo;
+                        if (!string.IsNullOrEmpty(canonicalRepo)) rel["canonical_repository"] = canonicalRepo;
                         rel["tag"] = filtered[i].Tag;
                         rel["assets"] = ConvertAssetsToObjectList(assets);
                         rel["notes"] = filtered[i].Notes;
@@ -532,6 +581,19 @@ namespace CpaManager
             }
             catch { return false; }
 
+            string canonical = null;
+            object canonicalObj;
+            if (dict.TryGetValue("canonical_repository", out canonicalObj) && canonicalObj != null)
+            {
+                string canonicalStr = canonicalObj as string;
+                if (canonicalStr == null) return false;
+                if (!string.IsNullOrEmpty(canonicalStr))
+                {
+                    try { canonical = RepositoryUtil.Normalize(canonicalStr); }
+                    catch { return false; }
+                }
+            }
+
             string tag = JsonUtil.GetString(dict, "tag", "");
             if (string.IsNullOrEmpty(tag)) return false;
             object notesObj;
@@ -544,7 +606,12 @@ namespace CpaManager
                 if (a == null) return false;
                 string name = JsonUtil.GetString(a, "name", "");
                 if (string.IsNullOrEmpty(name)) return false;
-                if (!AssetUrlMatches(JsonUtil.GetString(a, "url", ""), source)) return false;
+                string assetUrl = JsonUtil.GetString(a, "url", "");
+                if (!AssetUrlMatches(assetUrl, source) &&
+                    (string.IsNullOrEmpty(canonical) || !AssetUrlMatches(assetUrl, canonical)))
+                {
+                    return false;
+                }
                 object sizeObj;
                 if (a.TryGetValue("size", out sizeObj) && sizeObj != null)
                 {
@@ -589,6 +656,8 @@ namespace CpaManager
 
         public static Dictionary<string, object> ReleaseData(string repo, Dictionary<string, object> data)
         {
+            string htmlUrl = JsonUtil.GetString(data, "html_url", "");
+            string canonical = CanonicalReleaseRepo(repo, htmlUrl);
             List<object> rawAssets = JsonUtil.GetList(data, "assets") ?? new List<object>();
             List<object> assets = new List<object>();
             for (int i = 0; i < rawAssets.Count; i++)
@@ -597,7 +666,8 @@ namespace CpaManager
                 if (item == null) continue;
                 string name = JsonUtil.GetString(item, "name", "");
                 string url = JsonUtil.GetString(item, "browser_download_url", "");
-                if (!string.IsNullOrEmpty(name) && AssetUrlMatches(url, repo))
+                bool urlOk = AssetUrlMatches(url, repo) || (!string.IsNullOrEmpty(canonical) && AssetUrlMatches(url, canonical));
+                if (!string.IsNullOrEmpty(name) && urlOk)
                 {
                     Dictionary<string, object> a = new Dictionary<string, object>(StringComparer.Ordinal);
                     a["name"] = name;
@@ -619,6 +689,10 @@ namespace CpaManager
             }
             Dictionary<string, object> res = new Dictionary<string, object>(StringComparer.Ordinal);
             res["repository"] = repo;
+            if (!string.IsNullOrEmpty(canonical))
+            {
+                res["canonical_repository"] = canonical;
+            }
             res["tag"] = tagName;
             res["assets"] = assets;
             string body = JsonUtil.GetString(data, "body", "");

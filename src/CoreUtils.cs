@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Management;
 using System.Net;
 using System.Net.Sockets;
@@ -408,6 +409,28 @@ namespace CpaManager
                 throw new ArgumentException("GitHub 仓库地址无效。");
             }
             return "https://github.com/" + owner + "/" + repo;
+        }
+
+        public static string TryExtractGitHubRepo(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return null;
+            Uri uri;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri) ||
+                !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            string[] parts = uri.AbsolutePath.Trim('/').Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) return null;
+            try
+            {
+                return Normalize("https://github.com/" + parts[0] + "/" + parts[1]);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 
@@ -2144,6 +2167,268 @@ namespace CpaManager
                     return val;
                 }
                 return _lastVal;
+            }
+        }
+    }
+
+    public static class ZipExtractHelper
+    {
+        public static void ExtractZip(string archivePath, string stageDir, int maxEntries, long maxTotalBytes)
+        {
+            if (string.IsNullOrEmpty(archivePath) || !File.Exists(archivePath))
+            {
+                throw new FileNotFoundException("找不到安装包文件。", archivePath);
+            }
+            Directory.CreateDirectory(stageDir);
+
+            bool needTarFallback = false;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long total = 0;
+
+            using (ZipArchive archive = ZipFile.OpenRead(archivePath))
+            {
+                if (maxEntries > 0 && archive.Entries.Count > maxEntries)
+                {
+                    throw new InvalidOperationException("安装包文件数量超过限制。");
+                }
+
+                List<KeyValuePair<ZipArchiveEntry, KeyValuePair<string, bool>>> validated =
+                    new List<KeyValuePair<ZipArchiveEntry, KeyValuePair<string, bool>>>(archive.Entries.Count);
+
+                // Phase A1: validate all entries before writing anything
+                for (int i = 0; i < archive.Entries.Count; i++)
+                {
+                    ZipArchiveEntry entry = archive.Entries[i];
+                    string rawName = entry.FullName.Replace('\\', '/');
+                    bool isDir = rawName.EndsWith("/", StringComparison.Ordinal);
+                    string trimmed = rawName.TrimEnd('/');
+                    if (string.IsNullOrEmpty(trimmed)) continue;
+
+                    int unixType = (entry.ExternalAttributes >> 16) & 0xF000;
+                    if (unixType == 0xA000)
+                    {
+                        throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
+                    }
+
+                    string relative = FileSafety.SafeRelative(trimmed);
+                    string key = relative.ToLowerInvariant();
+                    total += entry.Length;
+                    if (!seen.Add(key) || (maxTotalBytes > 0 && total > maxTotalBytes))
+                    {
+                        throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
+                    }
+
+                    validated.Add(new KeyValuePair<ZipArchiveEntry, KeyValuePair<string, bool>>(
+                        entry, new KeyValuePair<string, bool>(relative, isDir)));
+                }
+
+                // Phase A2: try managed ZipArchive extraction
+                for (int i = 0; i < validated.Count; i++)
+                {
+                    ZipArchiveEntry entry = validated[i].Key;
+                    string relative = validated[i].Value.Key;
+                    bool isDir = validated[i].Value.Value;
+                    string target = FileSafety.RelativeToFullPath(stageDir, relative);
+                    if (isDir)
+                    {
+                        Directory.CreateDirectory(target);
+                    }
+                    else
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target));
+                        try
+                        {
+                            using (Stream src = entry.Open())
+                            using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
+                            {
+                                src.CopyTo(dst);
+                            }
+                        }
+                        catch (InvalidDataException)
+                        {
+                            needTarFallback = true;
+                            break;
+                        }
+                        catch (NotSupportedException)
+                        {
+                            needTarFallback = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (needTarFallback)
+            {
+                ExtractWithSystemTar(archivePath, stageDir, maxEntries, maxTotalBytes);
+            }
+        }
+
+        private static string ResolveTarExecutable()
+        {
+            string sysTar = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
+            if (File.Exists(sysTar)) return sysTar;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string[] dirs = pathEnv.Split(new char[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                try
+                {
+                    string cand = Path.Combine(dirs[i].Trim(), "tar.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static void RecreateEmptyDirectory(string dir)
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+            Directory.CreateDirectory(dir);
+        }
+
+        private static int RunTar(string tarExe, string arguments, int timeoutMs, out string stdout, out string stderr)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(tarExe, arguments);
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+
+            string outStr = "";
+            string errStr = "";
+            using (Process p = Process.Start(psi))
+            {
+                Thread errReader = new Thread(delegate()
+                {
+                    try { errStr = p.StandardError.ReadToEnd(); } catch { }
+                });
+                errReader.IsBackground = true;
+                errReader.Start();
+
+                outStr = p.StandardOutput.ReadToEnd();
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    errReader.Join(1000);
+                    throw new InvalidOperationException("解压压缩包超时。");
+                }
+                errReader.Join(1000);
+                stdout = outStr ?? "";
+                stderr = errStr ?? "";
+                return p.ExitCode;
+            }
+        }
+
+        private static void ExtractWithSystemTar(string archivePath, string stageDir, int maxEntries, long maxTotalBytes)
+        {
+            string tarExe = ResolveTarExecutable();
+            if (string.IsNullOrEmpty(tarExe))
+            {
+                throw new InvalidDataException("压缩包使用了不受支持的压缩算法，且系统未找到可用的 tar.exe。");
+            }
+
+            RecreateEmptyDirectory(stageDir);
+
+            string cleanArchive = Path.GetFullPath(archivePath);
+            string cleanStage = Path.GetFullPath(stageDir).TrimEnd('\\', '/');
+            if (cleanStage.Length == 2 && cleanStage[1] == ':')
+            {
+                cleanStage = cleanStage + "\\";
+            }
+
+            string listOut;
+            string listErr;
+            int listRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-tf \"{0}\"", cleanArchive), 60000, out listOut, out listErr);
+            if (listRc != 0)
+            {
+                string detail = string.IsNullOrWhiteSpace(listErr) ? listOut.Trim() : listErr.Trim();
+                throw new InvalidDataException("无法读取压缩包内容：" + detail);
+            }
+
+            string[] rawLines = listOut.Replace("\r\n", "\n").Split('\n');
+            int entryCount = 0;
+            for (int i = 0; i < rawLines.Length; i++)
+            {
+                string line = rawLines[i].Trim();
+                if (string.IsNullOrEmpty(line)) continue;
+                entryCount++;
+                if (maxEntries > 0 && entryCount > maxEntries)
+                {
+                    throw new InvalidOperationException("安装包文件数量超过限制。");
+                }
+                string norm = line.Replace('\\', '/');
+                if (norm.StartsWith("/", StringComparison.Ordinal) ||
+                    (norm.Length >= 2 && char.IsLetter(norm[0]) && norm[1] == ':'))
+                {
+                    throw new InvalidOperationException("压缩包包含不安全的路径：" + line);
+                }
+                string[] segs = norm.Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int s = 0; s < segs.Length; s++)
+                {
+                    if (segs[s] == "..")
+                    {
+                        throw new InvalidOperationException("压缩包包含不安全的路径：" + line);
+                    }
+                }
+            }
+
+            string exOut;
+            string exErr;
+            int exRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-xf \"{0}\" -C \"{1}\"", cleanArchive, cleanStage), 300000, out exOut, out exErr);
+            if (exRc != 0)
+            {
+                RecreateEmptyDirectory(stageDir);
+                string detail = string.IsNullOrWhiteSpace(exErr) ? exOut.Trim() : exErr.Trim();
+                throw new InvalidDataException("解压压缩包失败：" + detail);
+            }
+
+            // Post-extraction disk audit: verify no reparse points, no path escapes, valid filenames and within limits
+            string resolvedStage = FileSafety.GetFinalPath(stageDir);
+            string basePrefix = Path.GetFullPath(stageDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+            string[] dirs = Directory.GetDirectories(stageDir, "*", SearchOption.AllDirectories);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                string d = dirs[i];
+                if (FileSafety.IsReparsePoint(d) || !FileSafety.IsWithinRoot(resolvedStage, FileSafety.GetFinalPath(d)))
+                {
+                    RecreateEmptyDirectory(stageDir);
+                    throw new InvalidOperationException("压缩包包含不安全的链接或目录：" + d);
+                }
+                string rel = Path.GetFullPath(d).Substring(basePrefix.Length + 1).Replace('\\', '/');
+                FileSafety.SafeRelative(rel);
+            }
+
+            string[] files = Directory.GetFiles(stageDir, "*", SearchOption.AllDirectories);
+            if (maxEntries > 0 && files.Length > maxEntries)
+            {
+                RecreateEmptyDirectory(stageDir);
+                throw new InvalidOperationException("安装包文件数量超过限制。");
+            }
+            long extractedTotal = 0;
+            for (int i = 0; i < files.Length; i++)
+            {
+                string f = files[i];
+                if (FileSafety.IsReparsePoint(f) || !FileSafety.IsWithinRoot(resolvedStage, FileSafety.GetFinalPath(f)))
+                {
+                    RecreateEmptyDirectory(stageDir);
+                    throw new InvalidOperationException("压缩包包含不安全的链接或文件：" + f);
+                }
+                string rel = Path.GetFullPath(f).Substring(basePrefix.Length + 1).Replace('\\', '/');
+                FileSafety.SafeRelative(rel);
+                extractedTotal += new FileInfo(f).Length;
+                if (maxTotalBytes > 0 && extractedTotal > maxTotalBytes)
+                {
+                    RecreateEmptyDirectory(stageDir);
+                    throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
+                }
             }
         }
     }

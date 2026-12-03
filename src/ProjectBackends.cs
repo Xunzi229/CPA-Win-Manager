@@ -55,7 +55,7 @@ namespace CpaManager
             Key = "plus",
             DisplayName = "CPA-Manager-Plus",
             Executable = "cpa-manager-plus.exe",
-            Repo = "https://github.com/seakee/CPA-Manager-Plus",
+            Repo = "https://github.com/cpamp-hq/cpamp",
             UserAgent = "CPA-Manager-Plus-Updater/1.0",
             ConfigFilename = "config.json",
             DefaultPort = 18317,
@@ -124,12 +124,20 @@ namespace CpaManager
             }
         }
 
+        public static string ResolveEffectiveRepo(string configuredRepo, string finalUrl)
+        {
+            string redirected = RepositoryUtil.TryExtractGitHubRepo(finalUrl);
+            return !string.IsNullOrEmpty(redirected) ? redirected : configuredRepo;
+        }
+
         public static ProjectReleaseInfo LatestRelease(ProjectBackendConfig cfg, NetworkRoute route, bool includePrerelease)
         {
             string endpoint = cfg.Repo + (includePrerelease ? "/releases" : "/releases/latest");
-            string page = HttpEngine.ReadReleaseText(endpoint, route, cfg.UserAgent);
-            string ownerRepo = cfg.Repo.Substring("https://github.com/".Length);
-            MatchCollection matches = Regex.Matches(page, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)");
+            string finalUrl;
+            string page = HttpEngine.ReadReleaseText(endpoint, route, cfg.UserAgent, out finalUrl);
+            string effectiveRepo = ResolveEffectiveRepo(cfg.Repo, finalUrl);
+            string ownerRepo = effectiveRepo.Substring("https://github.com/".Length);
+            MatchCollection matches = Regex.Matches(page, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
             List<string> validTags = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < matches.Count; i++)
@@ -164,14 +172,17 @@ namespace CpaManager
             {
                 string tag = validTags[i];
                 lastTag = tag;
-                string assetsHtml = HttpEngine.ReadReleaseText(cfg.Repo + "/releases/expanded_assets/" + tag, route, cfg.UserAgent);
-                string prefix = "/" + ownerRepo + "/releases/download/" + tag + "/";
-                MatchCollection hrefs = Regex.Matches(assetsHtml, @"href=""(/" + Regex.Escape(ownerRepo) + @"/releases/download/[^""<>]+)""");
+                string assetsFinalUrl;
+                string assetsHtml = HttpEngine.ReadReleaseText(effectiveRepo + "/releases/expanded_assets/" + tag, route, cfg.UserAgent, out assetsFinalUrl);
+                string assetRepo = ResolveEffectiveRepo(effectiveRepo, assetsFinalUrl);
+                string assetOwnerRepo = assetRepo.Substring("https://github.com/".Length);
+                string prefix = "/" + assetOwnerRepo + "/releases/download/" + tag + "/";
+                MatchCollection hrefs = Regex.Matches(assetsHtml, @"href=""(/" + Regex.Escape(assetOwnerRepo) + @"/releases/download/[^""<>]+)""", RegexOptions.IgnoreCase);
                 HashSet<string> links = new HashSet<string>(StringComparer.Ordinal);
                 for (int j = 0; j < hrefs.Count; j++)
                 {
                     string link = WebUtility.HtmlDecode(hrefs[j].Groups[1].Value);
-                    if (link.StartsWith(prefix, StringComparison.Ordinal)) links.Add(link);
+                    if (link.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) links.Add(link);
                 }
                 List<string> packages = new List<string>();
                 List<string> sums = new List<string>();
@@ -200,48 +211,7 @@ namespace CpaManager
 
         public static string ExtractPackage(ProjectBackendConfig cfg, string archivePath, string stageDir)
         {
-            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (ZipArchive archive = ZipFile.OpenRead(archivePath))
-            {
-                for (int i = 0; i < archive.Entries.Count; i++)
-                {
-                    ZipArchiveEntry entry = archive.Entries[i];
-                    string rawName = entry.FullName.Replace('\\', '/');
-                    bool isDir = rawName.EndsWith("/", StringComparison.Ordinal);
-                    string trimmed = rawName.TrimEnd('/');
-                    if (string.IsNullOrEmpty(trimmed)) continue;
-                    // Reject symlinks stored in unix external attributes
-                    int unixType = (entry.ExternalAttributes >> 16) & 0xF000;
-                    if (unixType == 0xA000) throw new InvalidOperationException("压缩包包含不安全的路径：" + rawName);
-                    string safe;
-                    try
-                    {
-                        safe = FileSafety.SafeRelative(trimmed);
-                    }
-                    catch
-                    {
-                        throw new InvalidOperationException("压缩包包含不安全的路径：" + rawName);
-                    }
-                    if (!seen.Add(safe))
-                    {
-                        throw new InvalidOperationException("压缩包包含重复路径：" + rawName);
-                    }
-                    string target = FileSafety.RelativeToFullPath(stageDir, safe);
-                    if (isDir)
-                    {
-                        Directory.CreateDirectory(target);
-                    }
-                    else
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(target));
-                        using (Stream src = entry.Open())
-                        using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
-                        {
-                            src.CopyTo(dst);
-                        }
-                    }
-                }
-            }
+            ZipExtractHelper.ExtractZip(archivePath, stageDir, 20000, 2L * 1024L * 1024L * 1024L);
             string[] exes = Directory.GetFiles(stageDir, cfg.Executable, SearchOption.AllDirectories);
             if (exes.Length != 1)
             {

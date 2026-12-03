@@ -177,7 +177,9 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("PortableInstallBackupRollbackAndConflict", TestPortableInstallAndBackup),
                 new KeyValuePair<string, Action>("InstallerReuseAndClearHistory", TestInstallerBackend),
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
-                new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading)
+                new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
+                new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
+                new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing)
             };
 
             int passed = 0;
@@ -613,6 +615,181 @@ namespace CpaManager.Tests
             Assert.IsTrue(app.TryFindResource("ToastShadow") != null, "ToastShadow loaded");
             System.Windows.Media.SolidColorBrush paperBrush = app.TryFindResource("WindowBgBrush") as System.Windows.Media.SolidColorBrush;
             Assert.IsTrue(paperBrush != null && paperBrush.Color == AppTheme.WindowBgColor, "Dose WindowBgBrush token matches AppTheme");
+        }
+
+        private static void RunTarPack(string tarExe, string zipPath, string compOption, string baseDir, string entryName)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(tarExe,
+                string.Format(CultureInfo.InvariantCulture, "-a -cf \"{0}\" --options zip:compression={1} -C \"{2}\" \"{3}\"",
+                    zipPath, compOption, baseDir.TrimEnd('\\', '/'), entryName));
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardError = true;
+            using (Process p = Process.Start(psi))
+            {
+                string err = p.StandardError.ReadToEnd();
+                Assert.IsTrue(p.WaitForExit(30000), "tar pack timeout");
+                Assert.Equal(0, p.ExitCode, "tar pack exit 0 (" + compOption + "): " + err);
+            }
+        }
+
+        private static void TestZipFallbackAndSecurity()
+        {
+            string tarExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
+            Assert.IsTrue(File.Exists(tarExe), "system tar.exe present");
+
+            using (TempDir td = new TempDir())
+            {
+                string payloadSrc = Path.Combine(td.Path, "src");
+                string appRoot = Path.Combine(payloadSrc, "AppRoot");
+                Directory.CreateDirectory(appRoot);
+                File.WriteAllText(Path.Combine(appRoot, "app.exe"), "FAKE_EXE_PAYLOAD", Encoding.UTF8);
+                File.WriteAllText(Path.Combine(appRoot, "cpa-manager-plus.exe"), "PLUS_EXE_PAYLOAD", Encoding.UTF8);
+                File.WriteAllText(Path.Combine(appRoot, "data.txt"), new string('A', 4096), Encoding.UTF8);
+
+                string[] comps = new string[] { "lzma", "zstd" };
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    string comp = comps[i];
+                    string zipPath = Path.Combine(td.Path, "pkg-" + comp + ".zip");
+                    RunTarPack(tarExe, zipPath, comp, payloadSrc, "AppRoot");
+
+                    string stagePortable = Path.Combine(td.Path, "stage-p-" + comp);
+                    Directory.CreateDirectory(stagePortable);
+                    string extractedRoot = PortableBackend.Extract(zipPath, stagePortable);
+                    Assert.IsTrue(File.Exists(Path.Combine(extractedRoot, "app.exe")), comp + " portable app.exe extracted");
+                    Assert.Equal("FAKE_EXE_PAYLOAD", File.ReadAllText(Path.Combine(extractedRoot, "app.exe"), Encoding.UTF8), comp + " app.exe content");
+
+                    string stageProject = Path.Combine(td.Path, "stage-proj-" + comp);
+                    Directory.CreateDirectory(stageProject);
+                    string projDir = ProjectBackends.ExtractPackage(ProjectBackends.Plus, zipPath, stageProject);
+                    Assert.IsTrue(File.Exists(Path.Combine(projDir, "cpa-manager-plus.exe")), comp + " project exe extracted");
+                }
+
+                // Corrupt archive must still throw InvalidDataException
+                string corruptZip = Path.Combine(td.Path, "corrupt.zip");
+                File.WriteAllText(corruptZip, "NOT_A_ZIP_ARCHIVE", Encoding.UTF8);
+                string corruptStage = Path.Combine(td.Path, "stage-corrupt");
+                Directory.CreateDirectory(corruptStage);
+                Assert.Throws(typeof(InvalidDataException), delegate
+                {
+                    PortableBackend.Extract(corruptZip, corruptStage);
+                }, "corrupt zip throws InvalidDataException");
+
+                // Zip-slip traversal entry must be rejected
+                string evilZip = Path.Combine(td.Path, "evil.zip");
+                using (ZipArchive z = ZipFile.Open(evilZip, ZipArchiveMode.Create))
+                {
+                    ZipArchiveEntry e = z.CreateEntry("../evil.txt");
+                    using (StreamWriter sw = new StreamWriter(e.Open())) sw.Write("EVIL");
+                }
+                string evilStage = Path.Combine(td.Path, "stage-evil");
+                Directory.CreateDirectory(evilStage);
+                bool rejected = false;
+                try
+                {
+                    PortableBackend.Extract(evilZip, evilStage);
+                }
+                catch (ArgumentException) { rejected = true; }
+                catch (InvalidOperationException) { rejected = true; }
+                Assert.IsTrue(rejected, "traversal entry rejected");
+                Assert.IsFalse(File.Exists(Path.Combine(td.Path, "evil.txt")), "no file written outside stageDir");
+
+                // Optional check on real cached Ghost-Downloader package if present locally
+                string pkgCache = Path.GetFullPath(Path.Combine(".download-cache", "portable-packages"));
+                if (Directory.Exists(pkgCache))
+                {
+                    string[] dirs = Directory.GetDirectories(pkgCache);
+                    for (int i = 0; i < dirs.Length; i++)
+                    {
+                        string meta = Path.Combine(dirs[i], "metadata.json");
+                        string pkg = Path.Combine(dirs[i], "package");
+                        if (!File.Exists(meta) || !File.Exists(pkg)) continue;
+                        string metaText = File.ReadAllText(meta, Encoding.UTF8);
+                        if (metaText.IndexOf("Ghost-Downloader-v4.6.4", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            string ghostStage = Path.Combine(td.Path, "ghost-stage");
+                            Directory.CreateDirectory(ghostStage);
+                            string ghostContent = PortableBackend.Extract(pkg, ghostStage);
+                            Assert.IsTrue(Directory.GetFiles(ghostContent, "*", SearchOption.AllDirectories).Length > 10, "real ghost zip extracted");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void TestGitHubRepoRedirectParsing()
+        {
+            string effective = ProjectBackends.ResolveEffectiveRepo(
+                "https://github.com/seakee/CPA-Manager-Plus",
+                "https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.10");
+            Assert.Equal("https://github.com/cpamp-hq/cpamp", effective, "resolved redirected project repo");
+
+            string oldRepo = "https://github.com/chen08209/FlClash";
+            string newRepo = "https://github.com/concord-net/FlClash";
+            Dictionary<string, object> apiPayload = new Dictionary<string, object>
+            {
+                { "tag_name", "v0.9.5" },
+                { "html_url", newRepo + "/releases/tag/v0.9.5" },
+                { "body", "Redirected release notes" },
+                { "assets", new List<object>
+                    {
+                        new Dictionary<string, object>
+                        {
+                            { "name", "FlClash-0.9.5-windows-amd64-portable.zip" },
+                            { "browser_download_url", newRepo + "/releases/download/v0.9.5/FlClash-0.9.5-windows-amd64-portable.zip" },
+                            { "size", 69300000L },
+                            { "digest", "" }
+                        },
+                        new Dictionary<string, object>
+                        {
+                            { "name", "spoofed-evil.zip" },
+                            { "browser_download_url", "https://github.com/someone/other-repo/releases/download/v0.9.5/spoofed-evil.zip" },
+                            { "size", 100L },
+                            { "digest", "" }
+                        }
+                    }
+                }
+            };
+
+            Dictionary<string, object> rel = GitHubBackend.ReleaseData(oldRepo, apiPayload);
+            Assert.Equal(oldRepo, JsonUtil.GetString(rel, "repository", ""), "kept configured repo key");
+            Assert.Equal(newRepo, JsonUtil.GetString(rel, "canonical_repository", ""), "recorded canonical redirected repo");
+            List<object> parsedAssets = JsonUtil.GetList(rel, "assets");
+            Assert.Equal(1, parsedAssets.Count, "filtered redirected + rejected spoofed asset");
+            Assert.IsTrue(GitHubBackend.ValidRelease(rel, oldRepo), "ValidRelease accepts redirected canonical assets");
+
+            // Unrelated spoofed url without matching canonical_repository must still be rejected
+            Assert.Throws(typeof(InvalidOperationException), delegate
+            {
+                Dictionary<string, object> spoof = new Dictionary<string, object>
+                {
+                    { "tag_name", "v1.0.0" },
+                    { "html_url", oldRepo + "/releases/tag/v1.0.0" },
+                    { "assets", new List<object>
+                        {
+                            new Dictionary<string, object>
+                            {
+                                { "name", "evil.zip" },
+                                { "browser_download_url", "https://github.com/evil/repo/releases/download/v1.0.0/evil.zip" }
+                            }
+                        }
+                    }
+                };
+                GitHubBackend.ReleaseData(oldRepo, spoof);
+            }, "unrelated repo download url rejected");
+
+            using (TempDir td = new TempDir())
+            {
+                ReleaseCache cache = new ReleaseCache(td.Path);
+                List<Dictionary<string, object>> cat = new List<Dictionary<string, object>> { rel };
+                Assert.IsTrue(cache.Put(oldRepo, cat, false, null), "cache put redirected release");
+                cache.Flush();
+                ReleaseCache reloaded = new ReleaseCache(td.Path);
+                List<Dictionary<string, object>> got = reloaded.Get(oldRepo, false, 3600);
+                Assert.Equal(1, got.Count, "cache reload redirected release");
+            }
         }
     }
 }

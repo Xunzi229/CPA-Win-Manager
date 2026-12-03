@@ -19,45 +19,7 @@ namespace CpaManager
 
         public static string Extract(string archivePath, string stageDir)
         {
-            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            long total = 0;
-            using (ZipArchive archive = ZipFile.OpenRead(archivePath))
-            {
-                if (archive.Entries.Count > 20000)
-                {
-                    throw new InvalidOperationException("安装包文件数量超过限制。");
-                }
-                for (int i = 0; i < archive.Entries.Count; i++)
-                {
-                    ZipArchiveEntry entry = archive.Entries[i];
-                    string rawName = entry.FullName.Replace('\\', '/');
-                    bool isDir = rawName.EndsWith("/", StringComparison.Ordinal);
-                    string trimmed = rawName.TrimEnd('/');
-                    if (string.IsNullOrEmpty(trimmed)) continue;
-                    string relative = FileSafety.SafeRelative(trimmed);
-                    string key = relative.ToLowerInvariant();
-                    total += entry.Length;
-                    int unixType = (entry.ExternalAttributes >> 16) & 0xF000;
-                    if (!seen.Add(key) || total > 2L * 1024L * 1024L * 1024L || unixType == 0xA000)
-                    {
-                        throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
-                    }
-                    string target = FileSafety.RelativeToFullPath(stageDir, relative);
-                    if (isDir)
-                    {
-                        Directory.CreateDirectory(target);
-                    }
-                    else
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(target));
-                        using (Stream src = entry.Open())
-                        using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
-                        {
-                            src.CopyTo(dst);
-                        }
-                    }
-                }
-            }
+            ZipExtractHelper.ExtractZip(archivePath, stageDir, 20000, 2L * 1024L * 1024L * 1024L);
             string content = stageDir;
             while (true)
             {
