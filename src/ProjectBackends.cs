@@ -736,13 +736,20 @@ namespace CpaManager
 
         public static string Update(ProjectBackendConfig cfg, NetworkRoute route, Action<double?, string> report, bool checkOnly, string root, Action<string, string> versionsCallback, bool includePrerelease, int workers)
         {
+            return Update(cfg, route, report, checkOnly, root, versionsCallback, includePrerelease, workers, null);
+        }
+
+        public static string Update(ProjectBackendConfig cfg, NetworkRoute route, Action<double?, string> report, bool checkOnly, string root, Action<string, string> versionsCallback, bool includePrerelease, int workers, DownloadControl control)
+        {
             return GitHubMirrorUtil.DownloadFallback<string>(route, report, delegate(NetworkRoute activeRoute)
             {
+                if (control != null) control.CheckCancel();
                 string local = LocalVersion(cfg, root);
                 if (report != null) report(null, "本地版本：" + (local ?? "未安装或无法识别"));
                 if (versionsCallback != null) versionsCallback(local, null);
                 if (report != null) report(null, "正在检查 GitHub 最新版本…");
 
+                if (control != null) control.CheckCancel();
                 ProjectReleaseInfo rel = LatestRelease(cfg, activeRoute, includePrerelease);
                 if (versionsCallback != null) versionsCallback(local, rel.Tag);
                 if (report != null) report(5, "最新版：" + rel.Tag);
@@ -771,6 +778,7 @@ namespace CpaManager
                 {
                     using (new UpdateLock(root))
                     {
+                        if (control != null) control.CheckCancel();
                         local = LocalVersion(cfg, root);
                         if (VersionUtil.AlreadyCurrent(local, rel.Tag) && RuntimeInfo.ArchitectureCompatible(exePath))
                         {
@@ -779,6 +787,7 @@ namespace CpaManager
                             return rel.Tag;
                         }
                         string sums = HttpEngine.ReadText(rel.ChecksumUrl, activeRoute, cfg.UserAgent);
+                        if (control != null) control.CheckCancel();
                         int lastSlash = rel.PackageUrl.LastIndexOf('/');
                         string name = lastSlash >= 0 ? rel.PackageUrl.Substring(lastSlash + 1) : rel.PackageUrl;
                         Match m = Regex.Match(sums, @"^([a-fA-F0-9]{64})\s+\*?(?:\./)?" + Regex.Escape(name) + @"\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
@@ -786,7 +795,8 @@ namespace CpaManager
                         string expected = m.Groups[1].Value.ToLowerInvariant();
                         string archive = Path.Combine(tempDir, "package.zip");
                         if (report != null) report(null, string.Format(CultureInfo.InvariantCulture, "准备下载：{0} | 发布版本={1}", name, rel.Tag));
-                        string actual = DownloadEngine.Fetch(rel.PackageUrl, archive, report, activeRoute, null, null, expected, workers);
+                        string actual = DownloadEngine.Fetch(rel.PackageUrl, archive, report, activeRoute, control, null, expected, workers);
+                        if (control != null) control.CheckCancel();
                         if (report != null) report(72, "正在校验 SHA256…");
                         if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
                         {
@@ -795,7 +805,9 @@ namespace CpaManager
                         }
                         if (report != null) report(75, "正在解压安装包…");
                         string stage = ExtractPackage(cfg, archive, Path.Combine(tempDir, "extracted"));
+                        if (control != null) control.BeginCommit();
                         string backup = Install(cfg, stage, root, report);
+                        if (control != null) control.Finish();
                         if (versionsCallback != null) versionsCallback(LocalVersion(cfg, root), rel.Tag);
                         if (report != null) report(100, string.Format(CultureInfo.InvariantCulture, "更新完成：{0}；配置已保留。备份：{1}", rel.Tag, backup));
                     }

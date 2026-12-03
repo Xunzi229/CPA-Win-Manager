@@ -78,6 +78,9 @@ namespace CpaManager
         public bool Busy { get { return _busy; } }
         public bool Checking { get { return _tasks.HasPage(PageKey, "check"); } }
         public bool PendingDownloads { get { return _tasks.HasPage(PageKey, "download"); } }
+        public bool CanPause { get { return _downloading && _pauseBtn.Visibility == Visibility.Visible && _cancelEvent.Phase != "committing"; } }
+        public bool IsPaused { get { return _cancelEvent.IsPaused; } }
+        public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _rootPanel; } }
 
         public string TargetDirectory()
@@ -1461,9 +1464,9 @@ namespace CpaManager
                 : "此版本没有支持的 ZIP / EXE 附件。");
         }
 
-        private void TogglePause()
+        public void TogglePause()
         {
-            if (!_downloading) return;
+            if (!CanPause) return;
             if (_cancelEvent.IsPaused)
             {
                 _cancelEvent.Resume();
@@ -1477,6 +1480,7 @@ namespace CpaManager
                 _pauseBtn.Content = "▶";
                 SetStatus("已暂停下载，点击 ▶ 继续。");
             }
+            _app.RefreshLogTaskControls();
         }
 
         public void RequestStop()
@@ -1487,6 +1491,7 @@ namespace CpaManager
                 bool cancelled = _cancelEvent.RequestCancel();
                 SetStatus(cancelled ? "正在取消任务，保留下载缓存…" : "正在写入安装文件，完成后即可退出。");
             }
+            _app.RefreshLogTaskControls();
         }
 
         private void SetWidgetStates(bool downloading)

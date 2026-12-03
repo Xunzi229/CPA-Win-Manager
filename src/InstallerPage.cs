@@ -50,6 +50,9 @@ namespace CpaManager
         public bool Busy { get { return false; } }
         public bool Checking { get { return _tasks.HasPage(PageKey, "check"); } }
         public bool PendingDownloads { get { return _tasks.HasPage(PageKey, "download"); } }
+        public bool CanPause { get { return _pauseBtn.Visibility == Visibility.Visible && _control.Phase != "committing"; } }
+        public bool IsPaused { get { return _control.IsPaused; } }
+        public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _rootPanel; } }
 
         public string TargetDirectory()
@@ -848,8 +851,9 @@ namespace CpaManager
             Persist(false);
         }
 
-        private void TogglePause()
+        public void TogglePause()
         {
+            if (!CanPause) return;
             if (_control.IsPaused)
             {
                 _control.Resume();
@@ -863,6 +867,7 @@ namespace CpaManager
                 _progressBar.IsIndeterminate = false;
                 _statusText.Text = "已暂停下载，点击 ▶ 继续。";
             }
+            _app.RefreshLogTaskControls();
         }
 
         private void Run(string action, bool allRows)
@@ -1130,6 +1135,7 @@ namespace CpaManager
         public void RequestStop()
         {
             _tasks.CancelPage(PageKey);
+            _app.RefreshLogTaskControls();
         }
 
         private void Clear(bool allRows)

@@ -49,6 +49,7 @@ namespace CpaManager
         private readonly LogPanelControl _logPanel;
         private readonly Dictionary<string, TabItem> _tabItems = new Dictionary<string, TabItem>(StringComparer.Ordinal);
         private readonly Dictionary<string, TabHeaderPair> _tabHeaders = new Dictionary<string, TabHeaderPair>(StringComparer.Ordinal);
+        private readonly Dictionary<TabItem, IManagerPage> _tabPages = new Dictionary<TabItem, IManagerPage>();
         private readonly List<IManagerPage> _pages = new List<IManagerPage>();
         private readonly ProjectPage _cliPage;
         private readonly ProjectPage _plusPage;
@@ -340,12 +341,14 @@ namespace CpaManager
 
             // Bottom log panel
             _logPanel = new LogPanelControl(SetLogHeight, LogHeight, AppConfig.DefaultLogLines);
+            _logPanel.SetTaskActionHandlers(ToggleActiveTaskPause, StopActiveTask);
             _logPanel.Margin = new Thickness(16, 0, 16, 14);
             Grid.SetRow(_logPanel, 2);
             mainGrid.Children.Add(_logPanel);
 
             // Notebook
             _notebook = new TabControl { Margin = new Thickness(16, 0, 16, 8) };
+            _notebook.SelectionChanged += delegate { RefreshLogTaskControls(); };
             Grid.SetRow(_notebook, 1);
             mainGrid.Children.Add(_notebook);
 
@@ -459,6 +462,7 @@ namespace CpaManager
             };
             _tabItems[key] = item;
             _tabHeaders[key] = new TabHeaderPair { TitleText = tb, Dot = dot };
+            _tabPages[item] = page;
             _notebook.Items.Add(item);
         }
 
@@ -924,8 +928,62 @@ namespace CpaManager
             t.Start();
         }
 
+        private IManagerPage ActiveTaskControlPage()
+        {
+            TabItem selected = _notebook != null ? (_notebook.SelectedItem as TabItem) : null;
+            IManagerPage currentPage;
+            if (selected != null && _tabPages.TryGetValue(selected, out currentPage) &&
+                currentPage != null && (currentPage.CanCancel || currentPage.CanPause))
+            {
+                return currentPage;
+            }
+            for (int i = 0; i < _pages.Count; i++)
+            {
+                if (_pages[i].CanCancel || _pages[i].CanPause)
+                {
+                    return _pages[i];
+                }
+            }
+            return null;
+        }
+
+        public void RefreshLogTaskControls()
+        {
+            if (_logPanel == null) return;
+            IManagerPage page = ActiveTaskControlPage();
+            if (page == null)
+            {
+                _logPanel.UpdateTaskControls(false, false, false);
+            }
+            else
+            {
+                _logPanel.UpdateTaskControls(page.CanPause, page.IsPaused, page.CanCancel);
+            }
+        }
+
+        private void ToggleActiveTaskPause()
+        {
+            IManagerPage page = ActiveTaskControlPage();
+            if (page != null && page.CanPause)
+            {
+                page.TogglePause();
+                RefreshLogTaskControls();
+            }
+        }
+
+        private void StopActiveTask()
+        {
+            IManagerPage page = ActiveTaskControlPage();
+            if (page != null && page.CanCancel)
+            {
+                page.RequestStop();
+                RefreshLogTaskControls();
+            }
+        }
+
         private void PollManagerUpdate()
         {
+            RefreshLogTaskControls();
             ManagerEvent ev;
             while (_managerEvents.TryDequeue(out ev))
             {

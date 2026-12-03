@@ -22,9 +22,13 @@ namespace CpaManager
         bool Busy { get; }
         bool Checking { get; }
         bool PendingDownloads { get; }
+        bool CanPause { get; }
+        bool IsPaused { get; }
+        bool CanCancel { get; }
         UIElement RootElement { get; }
         string TargetDirectory();
         bool Persist(bool quiet);
+        void TogglePause();
         void RequestStop();
     }
 
@@ -77,10 +81,14 @@ namespace CpaManager
         private readonly StackPanel _updateIndicator;
         private readonly TextBlock _statusText;
         private readonly ProgressBar _progressBar;
+        private readonly Button _pauseBtn;
+        private readonly Button _cancelBtn;
 
         private bool _busy;
+        private bool _downloading;
         private bool _checking;
         private int _generation;
+        private DownloadControl _control = new DownloadControl();
         private bool? _running;
         private bool _directoryEditing;
         private string _localVersion;
@@ -94,6 +102,9 @@ namespace CpaManager
         public bool Busy { get { return _busy; } }
         public bool Checking { get { return _checking; } }
         public bool PendingDownloads { get { return false; } }
+        public bool CanPause { get { return _busy && _downloading && _pauseBtn.Visibility == Visibility.Visible && _control.Phase != "committing"; } }
+        public bool IsPaused { get { return _control.IsPaused; } }
+        public bool CanCancel { get { return _busy && _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _root; } }
 
         public event Action<bool> UpdateBadgeChanged;
@@ -302,8 +313,25 @@ namespace CpaManager
             };
             stack.Children.Add(_statusText);
 
-            _progressBar = new ProgressBar { Maximum = 100, Minimum = 0, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 6) };
-            stack.Children.Add(_progressBar);
+            Grid progRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _progressBar = new ProgressBar { Maximum = 100, Minimum = 0, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(_progressBar, 0);
+            progRow.Children.Add(_progressBar);
+
+            _pauseBtn = new Button { Content = "⏸", Width = 34, Padding = new Thickness(4, 2, 4, 2), Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
+            _pauseBtn.Click += delegate { TogglePause(); };
+            Grid.SetColumn(_pauseBtn, 1);
+            progRow.Children.Add(_pauseBtn);
+
+            _cancelBtn = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
+            _cancelBtn.Click += delegate { RequestStop(); };
+            Grid.SetColumn(_cancelBtn, 2);
+            progRow.Children.Add(_cancelBtn);
+            stack.Children.Add(progRow);
 
             UpdateButtonStates();
 
@@ -690,10 +718,17 @@ namespace CpaManager
                 }
             }
             _busy = true;
+            _downloading = false;
             _generation++;
             int generation = _generation;
+            _control = new DownloadControl();
+            DownloadControl control = _control;
             UpdateButtonStates();
             _progressBar.Value = 0;
+            _pauseBtn.Content = "⏸";
+            _pauseBtn.Visibility = Visibility.Collapsed;
+            _cancelBtn.Visibility = (action == "install" || action == "check") ? Visibility.Visible : Visibility.Collapsed;
+            _app.RefreshLogTaskControls();
 
             bool prerelease = _app.IncludePrerelease;
             int workers = _app.DownloadWorkers;
@@ -735,10 +770,15 @@ namespace CpaManager
                                     Local = local,
                                     Latest = latest
                                 });
-                            }, prerelease, workers);
+                            }, prerelease, workers, control);
                     }
                     _events.Enqueue(CaptureSnapshot(target, generation));
                     _events.Enqueue(new PageEvent { Kind = "done" });
+                }
+                catch (DownloadCancelled cex)
+                {
+                    try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
+                    _events.Enqueue(new PageEvent { Kind = "cancelled", Text = cex.Message });
                 }
                 catch (Exception ex)
                 {
@@ -830,7 +870,23 @@ namespace CpaManager
                 }
                 if (ev.Kind == "progress")
                 {
-                    _statusText.Text = ev.Text ?? "";
+                    string msg = ev.Text ?? "";
+                    if (_control.IsCancelled || _control.IsPaused) continue;
+                    bool isTransferMsg = msg.StartsWith("准备下载", StringComparison.Ordinal) ||
+                                         msg.StartsWith("正在下载", StringComparison.Ordinal) ||
+                                         msg.StartsWith("下载：", StringComparison.Ordinal) ||
+                                         msg.StartsWith("使用 ", StringComparison.Ordinal);
+                    if (isTransferMsg && (!ev.Progress.HasValue || ev.Progress.Value < 72.0))
+                    {
+                        _downloading = true;
+                        _pauseBtn.Visibility = Visibility.Visible;
+                    }
+                    else if (ev.Progress.HasValue && ev.Progress.Value >= 72.0)
+                    {
+                        _downloading = false;
+                        _pauseBtn.Visibility = Visibility.Collapsed;
+                    }
+                    _statusText.Text = msg;
                     _progressBar.Visibility = Visibility.Visible;
                     if (!ev.Progress.HasValue)
                     {
@@ -841,7 +897,6 @@ namespace CpaManager
                         _progressBar.IsIndeterminate = false;
                         _progressBar.Value = ev.Progress.Value;
                     }
-                    string msg = ev.Text ?? "";
                     if (msg.StartsWith("正在下载", StringComparison.Ordinal) || msg.StartsWith("下载：", StringComparison.Ordinal))
                     {
                         double now = _mono.Elapsed.TotalSeconds;
@@ -852,10 +907,18 @@ namespace CpaManager
                 else
                 {
                     _busy = false;
+                    _downloading = false;
+                    _pauseBtn.Visibility = Visibility.Collapsed;
+                    _cancelBtn.Visibility = Visibility.Collapsed;
                     _progressBar.IsIndeterminate = false;
                     _progressBar.Visibility = Visibility.Collapsed;
                     UpdateButtonStates();
-                    if (ev.Kind == "error")
+                    _app.RefreshLogTaskControls();
+                    if (ev.Kind == "cancelled")
+                    {
+                        _statusText.Text = ev.Text ?? "任务已取消。";
+                    }
+                    else if (ev.Kind == "error")
                     {
                         _statusText.Text = "操作失败，请查看日志。";
                         PromptHelper.Error(_app, _backend.DisplayName + " 操作失败", ev.Text ?? "");
@@ -871,9 +934,33 @@ namespace CpaManager
             }
         }
 
+        public void TogglePause()
+        {
+            if (!CanPause) return;
+            if (_control.IsPaused)
+            {
+                _control.Resume();
+                _pauseBtn.Content = "⏸";
+                _statusText.Text = "正在继续下载…";
+            }
+            else
+            {
+                _control.Pause();
+                _progressBar.IsIndeterminate = false;
+                _pauseBtn.Content = "▶";
+                _statusText.Text = "已暂停下载，点击 ▶ 继续。";
+            }
+            _app.RefreshLogTaskControls();
+        }
+
         public void RequestStop()
         {
-            // ProjectPage operations complete quickly or wait until done
+            if (_busy)
+            {
+                bool cancelled = _control.RequestCancel();
+                _statusText.Text = cancelled ? "正在取消任务，保留下载缓存…" : "正在写入安装文件，完成后即可退出。";
+                _app.RefreshLogTaskControls();
+            }
         }
 
         public void Write(string text)

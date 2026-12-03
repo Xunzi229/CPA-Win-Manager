@@ -42,11 +42,19 @@ namespace CpaManager
         private readonly TextBox _logBox;
         private readonly Border _dragBar;
         private readonly Border _handle;
+        private readonly Button _pauseTaskButton;
+        private readonly Button _stopTaskButton;
         private readonly Button _clearButton;
+        private Action _onTogglePause;
+        private Action _onStopTask;
         private int _currentLines;
         private bool _dragging;
         private double _dragStartScreenY;
         private int _dragStartLines;
+
+        public bool PauseButtonVisible { get { return _pauseTaskButton.Visibility == Visibility.Visible; } }
+        public string PauseButtonText { get { return _pauseTaskButton.Content != null ? _pauseTaskButton.Content.ToString() : ""; } }
+        public bool StopButtonVisible { get { return _stopTaskButton.Visibility == Visibility.Visible; } }
 
         public LogPanelControl(Action<int> saveHeight, int initialLines, int defaultLines)
         {
@@ -62,6 +70,7 @@ namespace CpaManager
             header.Margin = new Thickness(0, 2, 0, 4);
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock title = new TextBlock();
@@ -88,12 +97,39 @@ namespace CpaManager
             Grid.SetColumn(_dragBar, 1);
             header.Children.Add(_dragBar);
 
+            StackPanel taskActions = new StackPanel();
+            taskActions.Orientation = Orientation.Horizontal;
+            taskActions.VerticalAlignment = VerticalAlignment.Center;
+
+            _pauseTaskButton = new Button();
+            _pauseTaskButton.Content = "⏸ 暂停";
+            _pauseTaskButton.Padding = new Thickness(10, 2, 10, 2);
+            _pauseTaskButton.MinHeight = 24;
+            _pauseTaskButton.Visibility = Visibility.Collapsed;
+            ApplyButtonStyle(_pauseTaskButton, "SoftAccentButton");
+            _pauseTaskButton.Click += delegate { if (_onTogglePause != null) _onTogglePause(); };
+            taskActions.Children.Add(_pauseTaskButton);
+
+            _stopTaskButton = new Button();
+            _stopTaskButton.Content = "停止任务";
+            _stopTaskButton.Padding = new Thickness(10, 2, 10, 2);
+            _stopTaskButton.MinHeight = 24;
+            _stopTaskButton.Margin = new Thickness(6, 0, 0, 0);
+            _stopTaskButton.Visibility = Visibility.Collapsed;
+            ApplyButtonStyle(_stopTaskButton, "DangerButton");
+            _stopTaskButton.Click += delegate { if (_onStopTask != null) _onStopTask(); };
+            taskActions.Children.Add(_stopTaskButton);
+
+            Grid.SetColumn(taskActions, 2);
+            header.Children.Add(taskActions);
+
             _clearButton = new Button();
             _clearButton.Content = "清空日志";
             _clearButton.Padding = new Thickness(10, 2, 10, 2);
             _clearButton.MinHeight = 24;
+            _clearButton.Margin = new Thickness(8, 0, 0, 0);
             _clearButton.Click += delegate { Clear(); };
-            Grid.SetColumn(_clearButton, 2);
+            Grid.SetColumn(_clearButton, 3);
             header.Children.Add(_clearButton);
 
             Grid.SetRow(header, 0);
@@ -120,6 +156,8 @@ namespace CpaManager
             ApplyHeight(_currentLines);
 
             HelpHintHelper.Attach(_dragBar, "上下拖动调整日志框高度，双击切换展开/默认高度；右键可查看更多选项。");
+            HelpHintHelper.Attach(_pauseTaskButton, "暂停或继续当前下载任务。");
+            HelpHintHelper.Attach(_stopTaskButton, "停止或取消当前进行中的任务（已下载的分段缓存会保留）。");
             HelpHintHelper.Attach(_clearButton, "清空当前运行日志内容。");
 
             _dragBar.MouseEnter += delegate { if (!_dragging) _handle.Background = AppTheme.Brush(AppTheme.PrimaryColor); };
@@ -131,6 +169,31 @@ namespace CpaManager
             _logBox.ContextMenu = BuildContextMenu();
             _dragBar.ContextMenu = BuildContextMenu();
             title.ContextMenu = BuildContextMenu();
+        }
+
+        private static void ApplyButtonStyle(Button btn, string key)
+        {
+            object style = Application.Current != null ? Application.Current.TryFindResource(key) : null;
+            if (style is Style) btn.Style = (Style)style;
+        }
+
+        public void SetTaskActionHandlers(Action onTogglePause, Action onStopTask)
+        {
+            _onTogglePause = onTogglePause;
+            _onStopTask = onStopTask;
+        }
+
+        public void UpdateTaskControls(bool canPause, bool isPaused, bool canCancel)
+        {
+            Visibility pauseVis = canPause ? Visibility.Visible : Visibility.Collapsed;
+            if (_pauseTaskButton.Visibility != pauseVis) _pauseTaskButton.Visibility = pauseVis;
+            string pauseText = isPaused ? "▶ 继续" : "⏸ 暂停";
+            if (!string.Equals(_pauseTaskButton.Content as string, pauseText, StringComparison.Ordinal))
+            {
+                _pauseTaskButton.Content = pauseText;
+            }
+            Visibility stopVis = canCancel ? Visibility.Visible : Visibility.Collapsed;
+            if (_stopTaskButton.Visibility != stopVis) _stopTaskButton.Visibility = stopVis;
         }
 
         private int MaxDragLines()

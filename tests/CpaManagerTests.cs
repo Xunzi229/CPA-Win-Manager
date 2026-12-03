@@ -179,7 +179,8 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
-                new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing)
+                new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
+                new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel)
             };
 
             int passed = 0;
@@ -789,6 +790,44 @@ namespace CpaManager.Tests
                 ReleaseCache reloaded = new ReleaseCache(td.Path);
                 List<Dictionary<string, object>> got = reloaded.Get(oldRepo, false, 3600);
                 Assert.Equal(1, got.Count, "cache reload redirected release");
+            }
+        }
+
+        private static void TestLogPanelTaskControlsAndCancel()
+        {
+            Application app = Application.Current ?? new Application();
+            AppTheme.ApplyToApplication(app);
+
+            LogPanelControl panel = new LogPanelControl(null, AppConfig.DefaultLogLines, AppConfig.DefaultLogLines);
+            Assert.IsFalse(panel.PauseButtonVisible, "pause button hidden initially");
+            Assert.IsFalse(panel.StopButtonVisible, "stop button hidden initially");
+
+            panel.UpdateTaskControls(true, false, true);
+            Assert.IsTrue(panel.PauseButtonVisible, "pause button visible during download");
+            Assert.IsTrue(panel.StopButtonVisible, "stop button visible during task");
+            Assert.Equal("⏸ 暂停", panel.PauseButtonText, "pause button label");
+
+            panel.UpdateTaskControls(true, true, true);
+            Assert.Equal("▶ 继续", panel.PauseButtonText, "resume button label when paused");
+
+            panel.UpdateTaskControls(false, false, false);
+            Assert.IsFalse(panel.PauseButtonVisible, "pause button hidden after done");
+            Assert.IsFalse(panel.StopButtonVisible, "stop button hidden after done");
+
+            using (DownloadControl ctrl = new DownloadControl())
+            {
+                ctrl.Pause();
+                Assert.IsTrue(ctrl.IsPaused, "download control paused");
+                ctrl.Resume();
+                Assert.IsFalse(ctrl.IsPaused, "download control resumed");
+                Assert.IsTrue(ctrl.RequestCancel(), "cancel allowed before commit");
+                Assert.Throws(typeof(DownloadCancelled), delegate { ctrl.CheckCancel(); }, "CheckCancel throws DownloadCancelled");
+            }
+
+            using (DownloadControl commitCtrl = new DownloadControl())
+            {
+                commitCtrl.BeginCommit();
+                Assert.IsFalse(commitCtrl.RequestCancel(), "cancel blocked during commit");
             }
         }
     }
