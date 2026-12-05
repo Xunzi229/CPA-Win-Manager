@@ -1312,18 +1312,40 @@ async function refreshAdminKey(manual = false) {
 }
 
 let activePollCount = 0;
-let hideProgressTimer = null;
+
+let downloadMeterJob = null;
+
+function updateDownloadMeter(jobId, transfer) {
+  const container = document.getElementById("progress-container");
+  if (!transfer || transfer.complete) {
+    if (downloadMeterJob === jobId) {
+      container.classList.add("hidden");
+      downloadMeterJob = null;
+    }
+    return;
+  }
+  downloadMeterJob = jobId;
+  const rows = transfer.mode === "portable" ? state?.portable : state?.packages;
+  const row = transfer.mode === "project" ? state?.projects?.[transfer.id] : rows?.find(item => item.id === transfer.id);
+  const name = row?.asset || row?.name || row?.title || row?.directory || "";
+  document.getElementById("download-title").textContent = name ? "正在下载 · " + name : "正在下载";
+  const bar = document.getElementById("progress-bar");
+  const amount = document.getElementById("progress-amount");
+  const received = (transfer.received / 1048576).toFixed(2) + " MB";
+  if (transfer.total > 0) {
+    bar.value = Math.min(100, Math.floor(100 * transfer.received / transfer.total));
+    amount.textContent = received + " / " + (transfer.total / 1048576).toFixed(2) + " MB · " + bar.value + "%";
+  } else {
+    bar.removeAttribute("value");
+    amount.textContent = "已下载 " + received;
+  }
+  container.classList.remove("hidden");
+}
 
 async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
-  const container = document.getElementById("progress-container");
-  const bar = document.getElementById("progress-bar");
   const statusEl = document.getElementById("status-text");
   const cancelBtn = document.getElementById("cancel");
 
-  if (hideProgressTimer && typeof clearTimeout === "function") {
-    clearTimeout(hideProgressTimer);
-  }
-  hideProgressTimer = null;
   const hasRunningPoll = activePollCount > 0;
   activePollCount += 1;
   let counted = true;
@@ -1334,10 +1356,8 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
     }
   };
 
-  container.classList.remove("hidden");
   cancelBtn.classList.remove("hidden");
   if (!hasRunningPoll) {
-    bar.style.width = "0%";
     statusEl.textContent = "正在处理…";
   }
   let displayedLines = 0;
@@ -1349,9 +1369,7 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
         const job = await api(`/api/job/${jobId}`);
         onProgress?.(job);
         const isWaitingInQueue = Boolean(job.queued) && !job.done && activePollCount > 1;
-        if (!isWaitingInQueue && job.progress !== undefined) {
-          bar.style.width = `${job.progress}%`;
-        }
+        updateDownloadMeter(jobId, (job.done || job.queued) ? null : job.transfer);
         if (job.lines && job.lines.length) {
           if (!isWaitingInQueue) {
             statusEl.textContent = job.lines[job.lines.length - 1];
@@ -1365,17 +1383,8 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
             if (activePollCount === 0) statusEl.textContent = "任务失败：" + job.error;
             if (job.error === "排队检查已取消。") logLine(job.error);
             else showMessage(job.error);
-          } else if (activePollCount === 0) {
-            bar.style.width = "100%";
           }
-          if (activePollCount === 0) {
-            cancelBtn.classList.add("hidden");
-            if (!job.error) {
-              hideProgressTimer = setTimeout(() => {
-                if (activePollCount === 0) container.classList.add("hidden");
-              }, 1800);
-            }
-          }
+          if (activePollCount === 0) cancelBtn.classList.add("hidden");
           if (typeof onBeforeRefresh === "function") onBeforeRefresh();
           await refresh();
           if (!job.error && lastJobAction === "install") {
@@ -1394,6 +1403,7 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
       }
     }
   } finally {
+    updateDownloadMeter(jobId, null);
     releasePoll();
   }
 }

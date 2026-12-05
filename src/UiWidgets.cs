@@ -42,6 +42,11 @@ namespace CpaManager
         private readonly TextBox _logBox;
         private readonly Border _dragBar;
         private readonly Border _handle;
+        private readonly ProgressBar _downloadBar;
+        private readonly TextBlock _downloadTitle;
+        private readonly TextBlock _downloadAmount;
+        private SoftwareJob _downloadJob;
+        private readonly Grid _downloadMeter;
         private readonly Button _pauseTaskButton;
         private readonly Button _stopTaskButton;
         private readonly Button _clearButton;
@@ -64,7 +69,26 @@ namespace CpaManager
 
             Grid root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            _downloadMeter = new Grid { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 2, 0, 6) };
+            _downloadMeter.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _downloadMeter.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _downloadMeter.ColumnDefinitions.Add(new ColumnDefinition());
+            _downloadMeter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _downloadTitle = new TextBlock { FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 8, 3) };
+            _downloadAmount = new TextBlock { FontWeight = FontWeights.SemiBold };
+            Grid.SetColumn(_downloadAmount, 1);
+            _downloadBar = new ProgressBar { Height = 14, Maximum = 100 };
+            System.Windows.Automation.AutomationProperties.SetName(_downloadBar, "下载进度");
+            Grid.SetRow(_downloadBar, 1);
+            Grid.SetColumnSpan(_downloadBar, 2);
+            _downloadMeter.Children.Add(_downloadTitle);
+            _downloadMeter.Children.Add(_downloadAmount);
+            _downloadMeter.Children.Add(_downloadBar);
+            root.Children.Add(_downloadMeter);
 
             Grid header = new Grid();
             header.Margin = new Thickness(0, 2, 0, 4);
@@ -132,7 +156,7 @@ namespace CpaManager
             Grid.SetColumn(_clearButton, 3);
             header.Children.Add(_clearButton);
 
-            Grid.SetRow(header, 0);
+            Grid.SetRow(header, 1);
             root.Children.Add(header);
 
             _logBox = new TextBox();
@@ -149,7 +173,7 @@ namespace CpaManager
             _logBox.Foreground = AppTheme.Brush(AppTheme.TextBodyColor);
             _logBox.BorderBrush = AppTheme.Brush(AppTheme.BorderLightColor);
             _logBox.FontSize = 12;
-            Grid.SetRow(_logBox, 1);
+            Grid.SetRow(_logBox, 2);
             root.Children.Add(_logBox);
 
             Content = root;
@@ -175,6 +199,28 @@ namespace CpaManager
         {
             object style = Application.Current != null ? Application.Current.TryFindResource(key) : null;
             if (style is Style) btn.Style = (Style)style;
+        }
+
+        public void UpdateDownload(SoftwareJob job, string ev, object value, string name)
+        {
+            if (ev == "transfer_progress" && value != null)
+            {
+                DownloadProgress progress = (DownloadProgress)value;
+                _downloadJob = job;
+                _downloadTitle.Text = "正在下载 · " + name;
+                string received = DownloadEngine.SizeText(progress.Received);
+                _downloadAmount.Text = progress.Indeterminate ? "已下载 " + received :
+                    received + " / " + DownloadEngine.SizeText(progress.Total) + "    " + progress.Label;
+                _downloadBar.IsIndeterminate = progress.Indeterminate;
+                _downloadBar.Value = progress.Percent;
+                _downloadMeter.Visibility = Visibility.Visible;
+            }
+            else if (job == _downloadJob && (ev == "transfer_progress" || ev == "cancelled" || ev == "error" || ev == "done"))
+            {
+                _downloadMeter.Visibility = Visibility.Collapsed;
+                _downloadBar.IsIndeterminate = false;
+                _downloadJob = null;
+            }
         }
 
         public void SetTaskActionHandlers(Action onTogglePause, Action onStopTask)
@@ -338,6 +384,7 @@ namespace CpaManager
         public double MinWidth;
         public bool Stretch;
         public bool HasUpdateBadge;
+        public bool HasPreviewBadge;
 
         public TableColumnDef(string key, string title, double width, bool stretch)
         {
@@ -371,13 +418,13 @@ namespace CpaManager
         private bool _pinned;
         private bool _installed;
         private bool _hasUpdate;
+        private bool _isPreview;
         private string _col0 = "";
         private string _col1 = "";
         private string _col2 = "";
         private string _col3 = "";
         private string _col4 = "";
         private string _col5 = "";
-
         public string Id { get { return _id; } set { _id = value; } }
 
         public bool Pinned
@@ -419,6 +466,25 @@ namespace CpaManager
         public Visibility UpdateBadgeVisibility
         {
             get { return _hasUpdate ? Visibility.Visible : Visibility.Collapsed; }
+        }
+
+        public bool IsPreview
+        {
+            get { return _isPreview; }
+            set
+            {
+                if (_isPreview != value)
+                {
+                    _isPreview = value;
+                    Notify("IsPreview");
+                    Notify("PreviewBadgeVisibility");
+                }
+            }
+        }
+
+        public Visibility PreviewBadgeVisibility
+        {
+            get { return _isPreview ? Visibility.Visible : Visibility.Collapsed; }
         }
 
         public Brush FirstColBrush
@@ -768,6 +834,44 @@ namespace CpaManager
 
                     rootFactory.AppendChild(sp);
                 }
+                else if (def.HasPreviewBadge)
+                {
+                    FrameworkElementFactory dp = new FrameworkElementFactory(typeof(DockPanel));
+                    dp.SetValue(DockPanel.LastChildFillProperty, true);
+                    dp.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                    dp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+                    FrameworkElementFactory pill = new FrameworkElementFactory(typeof(Border));
+                    pill.SetValue(DockPanel.DockProperty, Dock.Right);
+                    pill.SetValue(Border.BackgroundProperty, AppTheme.Brush(AppTheme.WarningBgColor));
+                    pill.SetValue(Border.BorderBrushProperty, AppTheme.Brush(AppTheme.WarningBorderColor));
+                    pill.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+                    pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+                    pill.SetValue(Border.PaddingProperty, new Thickness(4, 0, 4, 0));
+                    pill.SetValue(FrameworkElement.MarginProperty, new Thickness(5, 0, 0, 0));
+                    pill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+                    pill.SetBinding(UIElement.VisibilityProperty, new Binding("PreviewBadgeVisibility"));
+                    pill.SetValue(FrameworkElement.ToolTipProperty, "预发布版本（Pre-release / Preview）");
+
+                    FrameworkElementFactory pillText = new FrameworkElementFactory(typeof(TextBlock));
+                    pillText.SetValue(TextBlock.TextProperty, "PRE");
+                    pillText.SetValue(TextBlock.FontSizeProperty, 9.5);
+                    pillText.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
+                    pillText.SetValue(TextBlock.ForegroundProperty, AppTheme.Brush(AppTheme.WarningColor));
+                    pillText.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+                    pill.AppendChild(pillText);
+
+                    dp.AppendChild(pill);
+
+                    FrameworkElementFactory tb = new FrameworkElementFactory(typeof(TextBlock));
+                    tb.SetBinding(TextBlock.TextProperty, new Binding("Col" + colIdx));
+                    tb.SetBinding(TextBlock.ForegroundProperty, new Binding("RowTextBrush"));
+                    tb.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+                    tb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+                    dp.AppendChild(tb);
+
+                    rootFactory.AppendChild(dp);
+                }
                 else
                 {
                     FrameworkElementFactory tb = new FrameworkElementFactory(typeof(TextBlock));
@@ -954,6 +1058,11 @@ namespace CpaManager
 
         public void UpsertRow(string id, string[] values, bool installed, bool pinned, bool hasUpdate)
         {
+            UpsertRow(id, values, installed, pinned, hasUpdate, false);
+        }
+
+        public void UpsertRow(string id, string[] values, bool installed, bool pinned, bool hasUpdate, bool isPreview)
+        {
             SoftwareTableRow row = null;
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -972,6 +1081,7 @@ namespace CpaManager
             row.Pinned = pinned;
             row.Installed = installed;
             row.HasUpdate = hasUpdate;
+            row.IsPreview = isPreview;
             if (values != null)
             {
                 if (values.Length > 0) row.Col0 = values[0];

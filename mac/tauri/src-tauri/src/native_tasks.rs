@@ -104,10 +104,13 @@ async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Va
                     apply_event(&mut cfg, &event)?;
                     save_config(&cfg);
                 }
-                if matches!(event["type"].as_str(), Some("progress" | "check_finished")) {
+                if matches!(event["type"].as_str(), Some("progress" | "check_finished" | "transfer")) {
                     if let Some(id) = job_id {
                         let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
                         if let Some(job) = jobs.get_mut(id).filter(|job| !job.done) {
+                            if event["type"] == "transfer" {
+                                job.transfer = serde_json::from_value(event["transfer"].clone()).map_err(|e| e.to_string())?;
+                            }
                             if let Some(progress) = event["progress"].as_f64() { job.progress = progress.clamp(0.0, 100.0) as u32; }
                             if let Some(line) = event["line"].as_str() { job.lines.push(line.into()); }
                             if let Some(row_id) = event["id"].as_str() { job.checked_ids.push(row_id.into()); }
@@ -156,6 +159,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
             queued: true,
             error: String::new(),
             progress: 0,
+            transfer: None,
             lines: vec!["已加入检查队列，等待当前任务完成…".into()],
             checked_ids: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -169,6 +173,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
         queued: false,
         error: String::new(),
         progress: 0,
+        transfer: None,
         lines: vec!["任务已开始。".into()],
         checked_ids: Vec::new(),
         cancelled: Arc::new(AtomicBool::new(false)),

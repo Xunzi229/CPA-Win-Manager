@@ -145,6 +145,13 @@ def execute(request, output=emit, cancel=None):
     if action in ("check", "install", "update", "upgrade_all", "manager_update"):
         proxy = logged_route(proxy, report)
 
+    def transfer_reporter(mode, identity):
+        def update(received, total):
+            transfer = None if received is None else {
+                "id": identity, "mode": mode, "received": received, "total": total}
+            output({"type": "transfer", "transfer": transfer})
+        return update
+
     def downloaded(path):
         output({"type": "download", "path": str(path), "sha256": github.file_sha256(path)})
 
@@ -206,7 +213,7 @@ def execute(request, output=emit, cancel=None):
                 output({"type": "project", "key": key, "directory": cli_dir, "value": value})
             elif action == "update":
                 service.update_cliproxyapi_github(spec, proxy, host_architecture(), report, cancel,
-                                                  include_prerelease=prerelease, workers=workers)
+                                                  include_prerelease=prerelease, workers=workers, on_transfer=transfer_reporter("project", key))
                 local = service.cliproxyapi_local_version() or ""
                 latest = github.fetch_latest(spec["repo"], proxy, force=False)
                 status, is_running = service.cliproxyapi_service_status()
@@ -254,7 +261,7 @@ def execute(request, output=emit, cancel=None):
         if action in ("check", "install"):
             if action == "install":
                 service.install(spec, root, proxy, host_architecture(), report, source, cancel,
-                                include_prerelease=prerelease, workers=workers)
+                                include_prerelease=prerelease, workers=workers, on_transfer=transfer_reporter("project", key))
             local, release, asset = service.check(spec, root, proxy, host_architecture(), report,
                                                   include_prerelease=prerelease, force=body.get("force", False))
             value = {"local": local or "", "latest": release["tag"], "asset": asset["name"],
@@ -375,17 +382,18 @@ def execute(request, output=emit, cancel=None):
                     continue
                 if cancel.is_set():
                     raise RuntimeError("任务已取消。")
+                transfer = transfer_reporter(mode, record["id"])
                 if mode == "portable":
                     root = safe_root(record["directory"], source)
                     value["local"] = software.install_portable(release, asset, root, proxy, report, source,
-                                                               record["preserve"], cancel, workers)
+                                                               record["preserve"], cancel, workers, on_transfer=transfer)
                     value["update"] = False
                     output({"type": "record", "mode": mode, "id": record["id"], "repository": record["repository"], "value": value})
                 else:
                     asset_path(config["download_directory"], asset["name"])
                     software.install_package(release, asset, config["download_directory"], proxy, report,
                                              cancel, workers, open_installer=action == "install", downloaded=downloaded,
-                                             installed_dir=record.get("installed_dir") or "")
+                                             installed_dir=record.get("installed_dir") or "", on_transfer=transfer)
             elif action == "clear_backups":
                 root = safe_root(record["directory"], source)
                 deleted = 0

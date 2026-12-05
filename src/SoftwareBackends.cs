@@ -757,6 +757,10 @@ namespace CpaManager
                 source.TryGetValue("release", out relObj);
                 item["release"] = GitHubBackend.ValidRelease(relObj, repo) ? JsonUtil.DeepClone(relObj) : null;
 
+                item["preferred_asset"] = JsonUtil.GetString(source, "preferred_asset", JsonUtil.GetString(item, "selected_asset", ""));
+                item["preferred_asset_tag"] = JsonUtil.GetString(source, "preferred_asset_tag",
+                    JsonUtil.GetString(JsonUtil.GetDict(item, "release"), "tag", ""));
+
                 object catObj;
                 source.TryGetValue("release_catalog", out catObj);
                 item["release_catalog"] = GitHubBackend.ValidCatalog(catObj, repo) ? JsonUtil.DeepClone(catObj) : new List<object>();
@@ -783,19 +787,9 @@ namespace CpaManager
             Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
             List<Dictionary<string, object>> catalog = GitHubBackend.ReleaseCatalog(
                 JsonUtil.GetString(copy, "repository", ""), route, includePrerelease, GitHubBackend.CatalogCacheTtlSeconds, force);
-            Dictionary<string, object> release = catalog[0];
+            Dictionary<string, object> release = GitHubBackend.SelectPreferredRelease(catalog, "安装器", copy) ?? catalog[0];
             List<Dictionary<string, object>> assets = GitHubBackend.Candidates(release, "安装器");
-            string prevAsset = JsonUtil.GetString(copy, "selected_asset", "");
-            Dictionary<string, object> selected = null;
-            for (int i = 0; i < assets.Count; i++)
-            {
-                if (JsonUtil.GetString(assets[i], "name", "") == prevAsset)
-                {
-                    selected = assets[i];
-                    break;
-                }
-            }
-            if (selected == null) selected = GitHubBackend.RecommendedAsset(assets, "安装器");
+            Dictionary<string, object> selected = GitHubBackend.SelectAsset(copy, release, assets, "安装器");
             copy["release"] = JsonUtil.DeepClone(release);
             List<object> catList = new List<object>(catalog.Count);
             for (int i = 0; i < catalog.Count; i++) catList.Add(JsonUtil.DeepClone(catalog[i]));

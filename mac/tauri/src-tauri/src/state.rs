@@ -72,11 +72,20 @@ pub struct CatalogItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RowTransfer {
+    pub id: String,
+    pub mode: String,
+    pub received: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
     pub id: String,
     pub done: bool,
     pub error: String,
     pub progress: u32,
+    pub transfer: Option<RowTransfer>,
     pub lines: Vec<String>,
     pub checked_ids: Vec<String>,
     #[serde(default)]
@@ -174,6 +183,7 @@ pub struct ActiveJob {
     pub queued: bool,
     pub error: String,
     pub progress: u32,
+    pub transfer: Option<RowTransfer>,
     pub lines: Vec<String>,
     pub checked_ids: Vec<String>,
     pub cancelled: Arc<AtomicBool>,
@@ -187,6 +197,7 @@ impl ActiveJob {
             done: self.done,
             error: self.error.clone(),
             progress: self.progress,
+            transfer: self.transfer.clone(),
             lines: self.lines.clone(),
             checked_ids: self.checked_ids.clone(),
             queued: self.queued,

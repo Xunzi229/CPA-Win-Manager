@@ -515,7 +515,7 @@ def _write_executable(path: Path, write) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_prerelease=False, workers=4) -> str:
+def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_prerelease=False, workers=4, on_transfer=None) -> str:
     """Download the latest GitHub release and replace the Homebrew-managed cliproxyapi binary."""
     if not find_brew_executable():
         raise ValueError("未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：https://brew.sh")
@@ -536,7 +536,7 @@ def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_pr
     with tempfile.TemporaryDirectory(prefix="cpa-mac-") as temporary:
         work = Path(temporary)
         archive = work / "package.tar.gz"
-        github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers)
+        github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
         report(75, "正在解压安装包…")
         stage = extract_archive(archive, work / "stage", asset["name"])
         source = _payload_root(stage, spec["binary"]) / spec["binary"]
@@ -858,7 +858,7 @@ def check(spec, root, proxy, arch, report, include_prerelease=False, force=False
     return local, release, asset
 
 
-def install(spec, root, proxy, arch, report, source_root, cancel=None, include_prerelease=False, workers=4):
+def install(spec, root, proxy, arch, report, source_root, cancel=None, include_prerelease=False, workers=4, on_transfer=None):
     root = assert_install_directory(root, source_root)
     local, release, asset = check(spec, root, proxy, arch, report, include_prerelease=include_prerelease, force=True)
     if already_current(local, release["tag"]):
@@ -867,7 +867,7 @@ def install(spec, root, proxy, arch, report, source_root, cancel=None, include_p
     with file_lock(root / "update.lock"), tempfile.TemporaryDirectory(prefix="cpa-mac-") as temporary:
         work = Path(temporary)
         archive = work / "package.tar.gz"
-        github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers)
+        github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
         report(75, "正在解压安装包…")
         stage = extract_archive(archive, work / "stage", asset["name"])
         processes = running_processes(root, spec["binary"])

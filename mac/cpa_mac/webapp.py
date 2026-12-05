@@ -31,6 +31,7 @@ class Job:
         self.queued = queued
         self.error = ""
         self.progress = 0
+        self.transfer = None
         self.lines = []
         self.checked_ids = []
         self.cancel = threading.Event()
@@ -44,6 +45,13 @@ class Job:
                 self.lines.append(time.strftime("%H:%M:%S ") + message)
                 del self.lines[:-200]
 
+    def row_transfer(self, mode, row_id):
+        def update(received, total):
+            with self.lock:
+                self.transfer = None if received is None else {
+                    "id": row_id, "mode": mode, "received": received, "total": total}
+        return update
+
     def finish(self, error=""):
         with self.lock:
             self.done = True
@@ -53,7 +61,8 @@ class Job:
     def snapshot(self):
         with self.lock:
             return {"id": self.id, "done": self.done, "queued": self.queued, "error": self.error,
-                    "progress": self.progress, "lines": list(self.lines), "checked_ids": list(self.checked_ids)}
+                    "progress": self.progress, "transfer": self.transfer,
+                    "lines": list(self.lines), "checked_ids": list(self.checked_ids)}
 
 
 class Store:
@@ -363,7 +372,7 @@ def install_project(store, key, report):
     tag, asset_name = service.install(spec, store.data[key]["directory"], proxy, host_architecture(),
                                       report, MAC_ROOT, cancel,
                                       include_prerelease=store.prerelease(),
-                                      workers=store.download_workers())
+                                      workers=store.download_workers(), on_transfer=store.job.row_transfer("project", key))
     store.data[key]["latest"] = tag
     store.data[key]["asset"] = asset_name
     store.save()
@@ -526,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/search":
             query = body.get("query") if isinstance(body.get("query"), str) else ""
             entries, total = github.search_repositories(query, store.proxy())
-            return {"results": entries, "total": total}
+            return {"results": entries, "total": total, "complete": complete}
         if path == "/api/choose-directory":
             return {"path": choose_directory()}
         if path == "/api/manager/check-update":
@@ -613,7 +622,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == "update" and key == "cli":
             return {"job_id": store.start(lambda report: service.update_cliproxyapi_github(
                 PROJECTS["cli"], store.proxy(report), host_architecture(), report, store.job.cancel if store.job else None,
-                include_prerelease=store.prerelease(), workers=store.download_workers()))}
+                include_prerelease=store.prerelease(), workers=store.download_workers(),
+                on_transfer=store.job.row_transfer("project", key)))}
         if action in ("start", "stop", "restart"):
             if key == "cli":
                 return {"job_id": store.start(lambda report: service.control_cliproxyapi_brew(action, report))}
@@ -813,14 +823,15 @@ class Handler(BaseHTTPRequestHandler):
 
             def work(report):
                 release, asset = check_record(store, mode, record, report)
+                transfer = store.job.row_transfer(mode, record["id"])
                 cancel = store.job.cancel if store.job else None
                 if mode == "portable":
                     software.install_portable(release, asset, record["directory"], store.proxy(report), report,
                                               MAC_ROOT, record.get("preserve") or "", cancel,
-                                              workers=store.download_workers())
+                                              workers=store.download_workers(), on_transfer=transfer)
                 else:
                     software.install_package(release, asset, store.data["download_directory"], store.proxy(report), report, cancel,
-                                            workers=store.download_workers(), installed_dir=record.get("installed_dir") or "")
+                                            workers=store.download_workers(), installed_dir=record.get("installed_dir") or "", on_transfer=transfer)
 
             return {"job_id": store.start(work)}
         if action == "launch":
@@ -899,13 +910,14 @@ class Handler(BaseHTTPRequestHandler):
                     if local and not has_update(local, release["tag"]):
                         continue
                     cancel = store.job.cancel if store.job else None
+                    transfer = store.job.row_transfer(mode, item["id"])
                     if mode == "portable":
                         software.install_portable(release, asset, item["directory"], store.proxy(report), report,
                                                   MAC_ROOT, item.get("preserve") or "", cancel,
-                                                  workers=store.download_workers())
+                                                  workers=store.download_workers(), on_transfer=transfer)
                     else:
                         software.install_package(release, asset, store.data["download_directory"], store.proxy(report), report, cancel,
-                                                workers=store.download_workers(), open_installer=False)
+                                                workers=store.download_workers(), open_installer=False, on_transfer=transfer)
                 report(100, f"所有软件升级完成，共 {total} 个。")
 
             return {"job_id": store.start(work)}

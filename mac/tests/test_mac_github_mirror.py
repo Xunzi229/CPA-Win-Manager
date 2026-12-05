@@ -21,7 +21,7 @@ class MacGitHubMirrorTests(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         calls = []
 
-        def stream(route, url, destination, report, cancel):
+        def stream(route, url, destination, report, cancel, on_transfer=None):
             calls.append(route)
             if route.github_mirror:
                 raise urllib.error.HTTPError(route.github_mirror + url, 403, "Forbidden", {}, None)

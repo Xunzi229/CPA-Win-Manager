@@ -1021,6 +1021,7 @@ label.checkbox-label input[type="checkbox"] {
 
 .log-header {
   display: flex;
+  gap: 10px;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 8px;
@@ -1050,35 +1051,49 @@ label.checkbox-label input[type="checkbox"] {
 
 /* ========================================================================== */
 /* 任务进度条 */
-/* ========================================================================== */
-
 .progress-wrap {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  padding: 5px 0;
+  background: var(--bg-app);
 }
-
 .progress-info {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  font-size: 12px;
-  color: var(--text-secondary);
+  gap: 10px;
+  font-weight: 600;
 }
-
-.bar {
-  height: 8px;
-  background: var(--border-light);
-  border-radius: var(--radius-pill);
+#download-title, #status-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
-
-.bar > div {
-  height: 100%;
-  width: 0;
-  background: var(--primary);
+#progress-amount {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#progress-bar {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 14px;
+  overflow: hidden;
+  border: 0;
   border-radius: var(--radius-pill);
-  transition: opacity 0.15s ease;
+  background: var(--border-light);
+  accent-color: var(--primary);
+}
+#progress-bar::-webkit-progress-bar { background: var(--border-light); }
+#progress-bar::-webkit-progress-value { background: var(--primary); }
+#progress-bar::-moz-progress-bar { background: var(--primary); }
+#progress-bar:indeterminate {
+  appearance: auto;
 }
 
 /* ========================================================================== */

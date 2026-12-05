@@ -485,8 +485,27 @@ namespace CpaManager
         public DownloadCancelled(string message) : base(message) { }
     }
 
+    public sealed class DownloadProgress
+    {
+        public long Received { get; private set; }
+        public long Total { get; private set; }
+        public bool Indeterminate { get { return Total <= 0; } }
+        public double Percent { get { return Indeterminate ? 0 : Math.Min(100, 100.0 * Received / Total); } }
+        public string Label
+        {
+            get { return Indeterminate ? DownloadEngine.SizeText(Received) : Math.Floor(Percent).ToString(CultureInfo.InvariantCulture) + "%"; }
+        }
+
+        public DownloadProgress(long received, long total)
+        {
+            Received = received;
+            Total = total;
+        }
+    }
+
     public sealed class DownloadControl : IDisposable
     {
+        public Action<DownloadProgress> TransferProgress;
         private readonly ManualResetEventSlim _cancelled = new ManualResetEventSlim(false);
         private readonly ManualResetEventSlim _paused = new ManualResetEventSlim(false);
         private readonly object _phaseLock = new object();
@@ -776,6 +795,8 @@ namespace CpaManager
                         if (total > 0) msg += " / " + SizeText(total);
                         msg += string.Format(CultureInfo.InvariantCulture, " · {0}/s · {1} 线程", SizeText((long)speed), count);
                         double? pct = total > 0 ? (double?)(10.0 + 60.0 * received / total) : null;
+                        if (cancel != null && cancel.TransferProgress != null)
+                            cancel.TransferProgress(new DownloadProgress(received, total));
                         if (report != null) report(pct, msg);
                     }
                 };
@@ -789,6 +810,7 @@ namespace CpaManager
 
                 if (ranged)
                 {
+                    reportProgress(0, amounts[0], true);
                     Task[] tasks = new Task[count];
                     Exception[] errors = new Exception[count];
                     for (int i = 0; i < count; i++)
@@ -924,6 +946,7 @@ namespace CpaManager
                         long cl;
                         total = long.TryParse(resp.Headers["Content-Length"] ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out cl) ? cl : 0;
                         long received = 0;
+                        reportProgress(0, received, true);
                         byte[] buf = new byte[64 * 1024];
                         int read;
                         while (true)
@@ -939,6 +962,7 @@ namespace CpaManager
                         {
                             throw new InvalidOperationException("下载不完整，请重试。");
                         }
+                        reportProgress(0, received, true);
                     }
                     partFiles.Add(singlePart);
                 }
@@ -951,6 +975,7 @@ namespace CpaManager
                 }
 
                 CheckCancel(cancel);
+                if (cancel != null && cancel.TransferProgress != null) cancel.TransferProgress(null);
                 string destDir = Path.GetDirectoryName(Path.GetFullPath(destination));
                 if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
                 using (SHA256 sha = SHA256.Create())

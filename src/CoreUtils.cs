@@ -586,6 +586,12 @@ namespace CpaManager
 
         public static bool InstalledUpdateAvailable(string local, string latest)
         {
+            VersionKey lkSem = ParseSemVer(local);
+            VersionKey rkSem = ParseSemVer(latest);
+            if (lkSem != null && rkSem != null && !lkSem.IsRelease && !rkSem.IsRelease)
+            {
+                return rkSem.CompareTo(lkSem) > 0;
+            }
             VersionKey lk = ParseLooseVer(local);
             VersionKey rk = ParseLooseVer(latest);
             return lk != null && rk != null && rk.CompareTo(lk) > 0;
@@ -593,6 +599,12 @@ namespace CpaManager
 
         public static bool InstalledVersionGe(string local, string latest)
         {
+            VersionKey lkSem = ParseSemVer(local);
+            VersionKey rkSem = ParseSemVer(latest);
+            if (lkSem != null && rkSem != null && !lkSem.IsRelease && !rkSem.IsRelease)
+            {
+                return lkSem.CompareTo(rkSem) >= 0;
+            }
             VersionKey lk = ParseLooseVer(local);
             VersionKey rk = ParseLooseVer(latest);
             if (lk != null && rk != null)

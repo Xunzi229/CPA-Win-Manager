@@ -413,14 +413,50 @@ namespace CpaManager
             return result;
         }
 
-        private static void PromoteBestPrerelease(List<Dictionary<string, object>> result, bool includePrerelease)
+        private static readonly Regex PreviewTagRegex = new Regex(
+            @"(?<![a-z0-9])(?:pre|preview|alpha|beta|rc|nightly|canary|rolling|dev|snapshot)(?![a-z0-9])",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        public static bool IsReleasePreview(Dictionary<string, object> release, string fallbackTag)
         {
-            if (!includePrerelease || result.Count <= 1) return;
+            if (release != null)
+            {
+                bool explicitPre;
+                if (JsonUtil.TryGetExactBool(release, "prerelease", out explicitPre))
+                {
+                    return explicitPre;
+                }
+            }
+            string tag = release != null ? JsonUtil.GetString(release, "tag", "") : "";
+            if (string.IsNullOrWhiteSpace(tag)) tag = fallbackTag ?? "";
+            if (string.IsNullOrWhiteSpace(tag)) return false;
+
+            VersionKey vk = VersionUtil.ParseSemVer(tag);
+            if (vk != null && !vk.IsRelease) return true;
+            return PreviewTagRegex.IsMatch(tag);
+        }
+
+        private static VersionKey ParseComparableReleaseTag(string tag)
+        {
+            VersionKey k = VersionUtil.ParseSemVer(tag);
+            if (k != null) return k;
+            return VersionUtil.ParseLooseVer(tag);
+        }
+
+        public static void PromoteBestPrerelease(List<Dictionary<string, object>> result, bool includePrerelease)
+        {
+            if (!includePrerelease || result == null || result.Count <= 1) return;
+            VersionKey firstKey = ParseComparableReleaseTag(JsonUtil.GetString(result[0], "tag", ""));
+            if (firstKey == null && JsonUtil.GetBool(result[0], "prerelease", false))
+            {
+                // Preserve newest rolling/unnumbered prerelease published at index 0
+                return;
+            }
             int bestIndex = 0;
-            VersionKey bestKey = VersionUtil.ParseSemVer(JsonUtil.GetString(result[0], "tag", ""));
+            VersionKey bestKey = firstKey;
             for (int i = 1; i < result.Count; i++)
             {
-                VersionKey k = VersionUtil.ParseSemVer(JsonUtil.GetString(result[i], "tag", ""));
+                VersionKey k = ParseComparableReleaseTag(JsonUtil.GetString(result[i], "tag", ""));
                 if (k != null && (bestKey == null || k.CompareTo(bestKey) > 0))
                 {
                     bestKey = k;
@@ -474,24 +510,27 @@ namespace CpaManager
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
             bool latestFailed403 = false;
-            try
+            if (!includePrerelease)
             {
-                Dictionary<string, object> latest = Releases(value, route);
-                result.Add(latest);
-                seen.Add(JsonUtil.GetString(latest, "tag", ""));
-            }
-            catch (Exception ex)
-            {
-                if (IsRateLimited(ex))
+                try
                 {
-                    latestFailed403 = true;
+                    Dictionary<string, object> latest = Releases(value, route);
+                    result.Add(latest);
+                    seen.Add(JsonUtil.GetString(latest, "tag", ""));
                 }
-                else if (!includePrerelease)
+                catch (Exception ex)
                 {
-                    throw;
+                    if (IsRateLimited(ex))
+                    {
+                        latestFailed403 = true;
+                    }
+                    else
+                    {
+                        throw;
+                    }
+                    result.Clear();
+                    seen.Clear();
                 }
-                result.Clear();
-                seen.Clear();
             }
 
             if (latestFailed403)
@@ -525,12 +564,14 @@ namespace CpaManager
                 Dictionary<string, object> item = data[i] as Dictionary<string, object>;
                 if (item == null) continue;
                 if (JsonUtil.GetBool(item, "draft", false)) continue;
+                bool isPre = JsonUtil.GetBool(item, "prerelease", false);
+                if (!includePrerelease && isPre) continue;
                 string tagName = JsonUtil.GetString(item, "tag_name", "");
                 if (seen.Contains(tagName)) continue;
                 try
                 {
                     Dictionary<string, object> rel = ReleaseData(repo, item);
-                    rel["prerelease"] = JsonUtil.GetBool(item, "prerelease", false);
+                    rel["prerelease"] = isPre;
                     result.Add(rel);
                     seen.Add(tagName);
                 }
@@ -813,6 +854,75 @@ namespace CpaManager
                 }
             }
             return bestScore.Mismatch == 0 ? best : null;
+        }
+
+        private static string AssetFamily(string name, string tag)
+        {
+            // Only replace the release version. Architecture, format and build flavour stay in the key.
+            const string suffix = @"(?:[-.]?(?:alpha|beta|rc|preview|pre|nightly)[.-]?\d*(?:[.-]\d+)*)?";
+            Match version = Regex.Match(tag, @"(?<core>\d+(?:[._-]\d+)+)" + suffix + @"(?:\+[a-z0-9.-]+)?", RegexOptions.IgnoreCase);
+            if (!version.Success) version = Regex.Match(tag, @"^v?(?<core>\d+)$", RegexOptions.IgnoreCase);
+            if (!version.Success)
+                return Regex.Replace(name, @"(?<![a-z0-9])v?\d+(?:\.\d+)+" + suffix + @"(?![a-z0-9])", "{version}", RegexOptions.IgnoreCase);
+            string core = version.Groups["core"].Value;
+            string full = version.Value.TrimStart('v', 'V');
+            string prefix = core.IndexOfAny(new char[] { '.', '-', '_' }) >= 0 ? @"(?<!\d)" : @"(?<![a-z0-9])";
+            return Regex.Replace(name, prefix + "v?(?:" + Regex.Escape(full) + "|" + Regex.Escape(core) + @")(?!\d|[.]\d)",
+                "{version}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        public static void RememberAsset(Dictionary<string, object> profile, string name, string tag)
+        {
+            profile["preferred_asset"] = name;
+            profile["preferred_asset_tag"] = tag;
+            profile["selected_asset"] = name;
+        }
+
+        public static Dictionary<string, object> SelectAsset(Dictionary<string, object> profile, Dictionary<string, object> release,
+            List<Dictionary<string, object>> assets, string mode)
+        {
+            string preferred = JsonUtil.GetString(profile, "preferred_asset", "");
+            string name = string.IsNullOrEmpty(preferred) ? JsonUtil.GetString(profile, "selected_asset", "") : preferred;
+            if (!string.IsNullOrEmpty(name))
+            {
+                foreach (var asset in assets)
+                    if (string.Equals(JsonUtil.GetString(asset, "name", ""), name, StringComparison.OrdinalIgnoreCase)) return asset;
+                string oldTag = string.IsNullOrEmpty(preferred)
+                    ? JsonUtil.GetString(profile, "selected_version", JsonUtil.GetString(JsonUtil.GetDict(profile, "release"), "tag", ""))
+                    : JsonUtil.GetString(profile, "preferred_asset_tag", "");
+                string family = AssetFamily(name, oldTag);
+                string tag = JsonUtil.GetString(release, "tag", "");
+                foreach (var asset in assets)
+                    if (string.Equals(AssetFamily(JsonUtil.GetString(asset, "name", ""), tag), family, StringComparison.OrdinalIgnoreCase)) return asset;
+            }
+            return string.IsNullOrEmpty(preferred) ? RecommendedAsset(assets, mode) : null;
+        }
+
+        public static Dictionary<string, object> SelectPreferredRelease(List<Dictionary<string, object>> catalog, string mode,
+            Dictionary<string, object> profile = null)
+        {
+            if (catalog == null || catalog.Count == 0) return null;
+            if (!string.IsNullOrEmpty(JsonUtil.GetString(profile, "preferred_asset", "")))
+            {
+                foreach (var release in catalog)
+                    if (SelectAsset(profile, release, Candidates(release, mode), mode) != null) return release;
+            }
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                List<Dictionary<string, object>> cands = Candidates(catalog[i], mode);
+                if (RecommendedAsset(cands, mode) != null)
+                {
+                    return catalog[i];
+                }
+            }
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                if (Candidates(catalog[i], mode).Count > 0)
+                {
+                    return catalog[i];
+                }
+            }
+            return catalog[0];
         }
 
         public static string AssetIdentity(Dictionary<string, object> asset)

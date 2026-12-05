@@ -383,11 +383,13 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def _download_stream(opener, url, destination, report, cancel):
+def _download_stream(opener, url, destination, report, cancel, on_transfer=None):
     digest = hashlib.sha256()
     with opener.open(url, timeout=60) as response, destination.open("wb") as output:
         total = int(response.headers.get("Content-Length") or 0)
         received, last = 0, 0.0
+        if on_transfer:
+            on_transfer(0, total)
         while chunk := response.read(256 * 1024):
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("任务已取消。")
@@ -395,18 +397,20 @@ def _download_stream(opener, url, destination, report, cancel):
             digest.update(chunk)
             received += len(chunk)
             now = time.monotonic()
-            if now - last >= 0.1:
+            if now - last >= 0.1 or received == total:
                 size = f"{received / 1048576:.1f} MB"
                 if total:
                     size += f" / {total / 1048576:.1f} MB"
                 report(10 + 60 * received / total if total else None, "正在下载：" + size)
+                if on_transfer:
+                    on_transfer(received, total)
                 last = now
         if total and received != total:
             raise RuntimeError("下载不完整，请重试。")
     return digest.hexdigest()
 
 
-def _download_chunked(opener, url, destination, total_size, workers, report, cancel):
+def _download_chunked(opener, url, destination, total_size, workers, report, cancel, on_transfer=None):
     chunk_size = (total_size + workers - 1) // workers
     parts = []
     for i in range(workers):
@@ -422,6 +426,8 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
     lock = threading.Lock()
     received = 0
     last_report = 0.0
+    if on_transfer:
+        on_transfer(0, total_size)
 
     def download_range(start, end):
         nonlocal received, last_report
@@ -435,9 +441,11 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
                 with lock:
                     received += len(chunk)
                     now = time.monotonic()
-                    if now - last_report >= 0.1:
+                    if now - last_report >= 0.1 or received == total_size:
                         size = f"{received / 1048576:.1f} MB / {total_size / 1048576:.1f} MB"
                         report(10 + 60 * received / total_size, f"正在并发下载（{len(parts)} 分块）：" + size)
+                        if on_transfer:
+                            on_transfer(received, total_size)
                         last_report = now
 
     with ThreadPoolExecutor(max_workers=len(parts)) as pool:
@@ -448,7 +456,7 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
     return file_sha256(destination)
 
 
-def download(url, destination, report, proxy="", cancel=None, workers=4):
+def download(url, destination, report, proxy="", cancel=None, workers=4, on_transfer=None):
     opener = network(proxy, accept="*/*")
     failure = None
     workers = max(1, min(16, int(workers) if workers else 4))
@@ -465,12 +473,12 @@ def download(url, destination, report, proxy="", cancel=None, workers=4):
                         if probe_resp.status == 206 and total_m:
                             total = int(total_m.group(1))
                             if total >= 2 * 1024 * 1024:
-                                return _download_chunked(opener, url, destination, total, workers, report, cancel)
+                                return _download_chunked(opener, url, destination, total, workers, report, cancel, on_transfer)
                 except urllib.error.HTTPError:
                     raise
                 except Exception:
                     pass
-            return _download_stream(opener, url, destination, report, cancel)
+            return _download_stream(opener, url, destination, report, cancel, on_transfer)
         except urllib.error.URLError as error:
             if isinstance(error, urllib.error.HTTPError):
                 raise
@@ -480,11 +488,15 @@ def download(url, destination, report, proxy="", cancel=None, workers=4):
 
 
 @download_fallback
-def download_verified(release, asset, destination, proxy, report, cancel=None, workers=4):
+def download_verified(release, asset, destination, proxy, report, cancel=None, workers=4, on_transfer=None):
     report(None, f"准备下载：{asset['name']} | 发布版本={release.get('tag', '未知')} | 目标={destination}")
     opener = network(proxy, accept="*/*")
     expected = expected_sha256(release, asset, opener)
-    actual = download(asset["url"], destination, report, proxy, cancel, workers=workers)
+    try:
+        actual = download(asset["url"], destination, report, proxy, cancel, workers=workers, on_transfer=on_transfer)
+    finally:
+        if on_transfer:
+            on_transfer(None, None)
     report(None, f"SHA256：实际={actual}；发布者预期={expected or '未提供'}")
     if expected and actual.lower() != expected.lower():
         destination.unlink(missing_ok=True)

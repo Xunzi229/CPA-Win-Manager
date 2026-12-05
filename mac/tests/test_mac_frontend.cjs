@@ -110,6 +110,30 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
 }
 
 for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
+  test(`${relative}: 下载时显示长条，传输结束后立即收起`, async () => {
+    const transfer = {mode: "portable", id: "a", received: 3 * 1048576, total: 4 * 1048576};
+    const jobs = [
+      {progress: 55, transfer},
+      {progress: 60, transfer: {...transfer, total: 0}},
+      {progress: 80, transfer: null},
+      {done: true, progress: 100}
+    ];
+    const observed = [];
+    const hidden = [];
+    const app = await loadFrontend(directory, true, {invoke(command) {
+      if (command !== "get_job") return;
+      observed.push(app.nodes["progress-amount"].textContent);
+      hidden.push(app.nodes["progress-container"].classList.contains("hidden"));
+      return jobs.shift();
+    }});
+    app.nodes["progress-bar"].removeAttribute = function(name) { delete this[name]; };
+    await app.context.poll("download");
+    assert.match(observed[1], /3.00 MB \/ 4.00 MB · 75%/);
+    assert.match(observed[2], /已下载 3.00 MB/);
+    assert.deepEqual(hidden, [true, false, false, true]);
+    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), true);
+  });
+
   test(`${relative}: 打开应用时若距上次检查超过12小时则自动触发检查最新版本并记录时间`, async () => {
     const thirteenHoursAgo = (Date.now() - 13 * 3600 * 1000) / 1000;
     const app = await loadFrontend(directory, true, {
@@ -651,9 +675,8 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     });
     await assert.rejects(app.context.api("/api/software/package/check", {id: "test"}), /仓库不存在/);
     await app.context.poll("failed-job");
-    assert.equal(app.nodes["progress-bar"].style.width, "25%");
+    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), true);
     assert.match(app.nodes["status-text"].textContent, /任务失败：网络不可用/);
-    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), false);
   });
 
   test(`${relative}: 获取附件及编辑免安装配置有实际处理器`, async () => {
@@ -990,12 +1013,12 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.equal(button.disabled, true);
   });
 
-  test(`${relative}: 任务轮询使用 IPC 且更新进度`, async () => {
+  test(`${relative}: 任务轮询使用 IPC 并记录任务完成`, async () => {
     const app = await loadFrontend(directory);
     await app.context.poll("test-job");
     const call = app.calls.find(call => call.command === "get_job");
     assert.equal(call.args.jobId, "test-job");
-    assert.equal(app.nodes["progress-bar"].style.width, "100%");
+    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), true);
     assert.match(app.nodes["log"].textContent, /管理页面就绪/);
     assert.match(app.nodes["log"].textContent, /安装完成/);
     assert.equal(app.requests.length, 0);
@@ -1485,9 +1508,9 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.equal(app.calls.slice(before).filter(call => call.command === "save_settings").length, 0);
   });
 
-  test(`${relative}: 连续点击多个检查时加入队列依次完成，不覆盖运行中进度且不提前隐藏进度栏`, async () => {
+  test(`${relative}: 多个检查依次完成，排队时保留取消按钮并隐藏下载条`, async () => {
     const jobPolls = {"job-1": 0, "job-2": 0, "job-3": 0};
-    const observedWidths = [];
+    const cancelVisibility = [];
     const observedHiddenBeforeAllDone = [];
     let created = 0;
     const app = await loadFrontend(directory, true, {
@@ -1513,7 +1536,7 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
           }
           if (id === "job-2") {
             if (step <= 2) {
-              observedWidths.push(app.nodes["progress-bar"].style.width);
+              cancelVisibility.push(!app.nodes.cancel.classList.contains("hidden"));
               return { id, done: false, queued: true, progress: 0, lines: ["已加入检查队列，等待当前任务完成…"] };
             }
             observedHiddenBeforeAllDone.push(app.nodes["progress-container"].classList.contains("hidden"));
@@ -1542,9 +1565,9 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.equal(btn1.disabled, false);
     assert.equal(btn2.disabled, false);
     assert.equal(btn3.disabled, false);
-    assert.ok(observedWidths.includes("55%"), "排队任务轮询不应将运行中任务的进度条重置为 0%");
-    assert.ok(observedHiddenBeforeAllDone.length > 0 && observedHiddenBeforeAllDone.every(v => v === false), "前序任务完成但队列未空时不应提前隐藏进度栏");
-    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), true, "队列全部完成后应正常收起进度栏");
+    assert.ok(cancelVisibility.length > 0 && cancelVisibility.every(Boolean), "排队时仍可取消任务");
+    assert.ok(observedHiddenBeforeAllDone.length > 0 && observedHiddenBeforeAllDone.every(Boolean), "检查时隐藏下载条");
+    assert.equal(app.nodes["progress-container"].classList.contains("hidden"), true, "队列完成后隐藏下载条");
     assert.match(app.nodes.log.textContent, /已加入检查队列/);
     assert.doesNotMatch(app.nodes.log.textContent, /已有任务正在执行/);
   });

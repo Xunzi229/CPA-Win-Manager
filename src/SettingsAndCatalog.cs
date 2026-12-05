@@ -1038,6 +1038,8 @@ namespace CpaManager
                     };
                     try
                     {
+                        if (job.Kind == "download")
+                            job.Control.TransferProgress = delegate(DownloadProgress progress) { emit("transfer_progress", progress); };
                         job.Task(emit, job.Control);
                     }
                     catch (DownloadCancelled dc)

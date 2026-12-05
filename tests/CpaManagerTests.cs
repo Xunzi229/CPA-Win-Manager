@@ -180,7 +180,8 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
                 new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
-                new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel)
+                new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
+                new KeyValuePair<string, Action>("PrereleaseSelectionAndComparison", TestPrereleaseSelectionAndComparison)
             };
 
             int passed = 0;
@@ -405,10 +406,17 @@ namespace CpaManager.Tests
                 List<string> msgs = new List<string>();
                 using (DownloadControl ctrl = new DownloadControl())
                 {
+                    List<DownloadProgress> transfers = new List<DownloadProgress>();
+                    ctrl.TransferProgress = transfers.Add;
                     string actualSha = DownloadEngine.Fetch(url, dest, delegate(double? p, string m) { msgs.Add(m); },
                         new NetworkRoute("", "", false, null), ctrl, cacheRoot, "id1", 2);
                     Assert.Equal(expectedSha, actualSha, "multithread sha256 match");
                     Assert.Equal(payload.Length, (int)new FileInfo(dest).Length, "downloaded length");
+                    Assert.Equal("0%", transfers[0].Label, "download starts at zero");
+                    Assert.Equal((long)payload.Length, transfers[transfers.Count - 2].Received, "all ranges counted");
+                    Assert.Equal("100%", transfers[transfers.Count - 2].Label, "transfer completes before verification");
+                    Assert.IsTrue(transfers[transfers.Count - 1] == null, "clear transfer after download");
+                    Assert.IsTrue(new DownloadProgress(123, 0).Indeterminate, "unknown length has no percentage");
                 }
             }
         }
@@ -806,6 +814,28 @@ namespace CpaManager.Tests
             AppTheme.ApplyToApplication(app);
 
             LogPanelControl panel = new LogPanelControl(null, AppConfig.DefaultLogLines, AppConfig.DefaultLogLines);
+            SoftwareJob job = new SoftwareJob { Kind = "download" };
+            var root = (System.Windows.Controls.Grid)panel.Content;
+            var meter = (System.Windows.Controls.Grid)root.Children[0];
+            var bar = (System.Windows.Controls.ProgressBar)meter.Children[2];
+            Assert.Equal(Visibility.Collapsed, meter.Visibility, "no space reserved when idle");
+            panel.UpdateDownload(job, "started", null, "示例软件");
+            Assert.Equal(Visibility.Collapsed, meter.Visibility, "cache lookup does not show a download");
+            panel.UpdateDownload(job, "transfer_progress", new DownloadProgress(3, 4), "示例软件");
+            Assert.Equal(Visibility.Visible, meter.Visibility, "active transfer shows the meter");
+            panel.Measure(new Size(1000, 480));
+            panel.Arrange(new Rect(0, 0, 1000, 480));
+            panel.UpdateLayout();
+            Assert.IsTrue(bar.ActualWidth >= 990 && bar.ActualHeight >= 12, "download meter spans the log panel");
+            var fill = (FrameworkElement)bar.Template.FindName("PART_Indicator", bar);
+            Assert.IsTrue(Math.Abs(fill.ActualWidth - bar.ActualWidth * 0.75) <= 2, "visible fill matches received bytes");
+            panel.UpdateDownload(job, "transfer_progress", null, "示例软件");
+            panel.UpdateDownload(job, "done", null, "示例软件");
+            Assert.Equal(Visibility.Collapsed, meter.Visibility, "meter hidden after transfer");
+            panel.UpdateDownload(job, "transfer_progress", new DownloadProgress(3, 0), "示例软件");
+            Assert.IsTrue(bar.IsIndeterminate, "unknown size uses an indeterminate meter");
+            panel.UpdateDownload(job, "cancelled", null, "示例软件");
+            Assert.Equal(Visibility.Collapsed, meter.Visibility, "cancelled download hides the whole meter");
             Assert.IsFalse(panel.PauseButtonVisible, "pause button hidden initially");
             Assert.IsFalse(panel.StopButtonVisible, "stop button hidden initially");
 
@@ -836,6 +866,101 @@ namespace CpaManager.Tests
                 commitCtrl.BeginCommit();
                 Assert.IsFalse(commitCtrl.RequestCancel(), "cancel blocked during commit");
             }
+        }
+
+        private static Dictionary<string, object> MakeDummyRelease(string tag, bool prerelease, params string[] assetNames)
+        {
+            List<object> assets = new List<object>();
+            for (int i = 0; i < assetNames.Length; i++)
+            {
+                assets.Add(new Dictionary<string, object>
+                {
+                    { "name", assetNames[i] },
+                    { "url", "https://github.com/owner/tool/releases/download/" + tag + "/" + assetNames[i] },
+                    { "digest", "" },
+                    { "size", 1024L }
+                });
+            }
+            return new Dictionary<string, object>
+            {
+                { "repository", "https://github.com/owner/tool" },
+                { "tag", tag },
+                { "notes", "n" },
+                { "prerelease", prerelease },
+                { "assets", assets }
+            };
+        }
+
+        private static void TestPrereleaseSelectionAndComparison()
+        {
+            // Dated beta comparison between prereleases vs release
+            Assert.IsTrue(VersionUtil.InstalledUpdateAvailable("v0.6.78-beta.20261203.1", "v0.6.78-beta.20261203.2"), "newer dated beta detected");
+            Assert.IsFalse(VersionUtil.InstalledUpdateAvailable("0.6.68-beta.20261107.4", "v0.6.68"), "dated beta vs release unchanged");
+            Assert.IsTrue(VersionUtil.InstalledVersionGe("v0.6.78-beta.20261203.2", "v0.6.78-beta.20261203.1"), "dated beta >= earlier beta");
+
+            // PromoteBestPrerelease: 7.25.6 stable at index 0 followed by 8.0.2 prerelease
+            List<Dictionary<string, object>> list1 = new List<Dictionary<string, object>>
+            {
+                MakeDummyRelease("7.25.6", false, "v2rayN-windows-64-desktop.zip"),
+                MakeDummyRelease("8.0.2", true, "v2rayN-windows-64-desktop.zip")
+            };
+            GitHubBackend.PromoteBestPrerelease(list1, false);
+            Assert.Equal("7.25.6", JsonUtil.GetString(list1[0], "tag", ""), "no promotion when prerelease disabled");
+            GitHubBackend.PromoteBestPrerelease(list1, true);
+            Assert.Equal("8.0.2", JsonUtil.GetString(list1[0], "tag", ""), "higher prerelease promoted");
+
+            // Non-3-segment version tag (v1.0-beta.1 > v0.9)
+            List<Dictionary<string, object>> list2 = new List<Dictionary<string, object>>
+            {
+                MakeDummyRelease("v0.9", false, "app-windows-amd64.zip"),
+                MakeDummyRelease("v1.0-beta.1", true, "app-windows-amd64.zip")
+            };
+            GitHubBackend.PromoteBestPrerelease(list2, true);
+            Assert.Equal("v1.0-beta.1", JsonUtil.GetString(list2[0], "tag", ""), "loose 2-part prerelease promoted");
+
+            // Unnumbered rolling prerelease at index 0 stays at index 0
+            List<Dictionary<string, object>> listRolling = new List<Dictionary<string, object>>
+            {
+                MakeDummyRelease("rolling", true, "app-windows-amd64-setup.exe"),
+                MakeDummyRelease("1.26.11", false, "app-windows-amd64-setup.exe")
+            };
+            GitHubBackend.PromoteBestPrerelease(listRolling, true);
+            Assert.Equal("rolling", JsonUtil.GetString(listRolling[0], "tag", ""), "rolling prerelease preserved at top");
+
+            // SelectPreferredRelease skips Linux-only prerelease and picks compatible Windows release
+            List<Dictionary<string, object>> linuxFirst = new List<Dictionary<string, object>>
+            {
+                MakeDummyRelease("v0.6.78-beta.20261203.2", true, "tool-linux-amd64.tar.gz", "tool-darwin-arm64.tar.gz"),
+                MakeDummyRelease("v0.6.77", false, "tool-windows-amd64.zip")
+            };
+            Dictionary<string, object> preferred = GitHubBackend.SelectPreferredRelease(linuxFirst, "便携安装");
+            Assert.Equal("v0.6.77", JsonUtil.GetString(preferred, "tag", ""), "skips prerelease with no compatible windows assets");
+
+            var dbx = new Dictionary<string, object>();
+            GitHubBackend.RememberAsset(dbx, "DBX_0.6.77_x64-portable.zip", "v0.6.77");
+            var toolsOnly = MakeDummyRelease("packages-v0.4.148", false, "dbx-cli-win32-x64.zip");
+            var desktop = MakeDummyRelease("v0.6.78-beta.20261204.1", true,
+                "dbx-web_0.6.78_x86_64-browser-static.zip", "DBX_0.6.78_arm64-portable.zip", "DBX_0.6.78_x64-portable.zip");
+            var catalog = new List<Dictionary<string, object>> { toolsOnly, desktop };
+            var saved = JsonUtil.ParseDict(JsonUtil.Stringify(dbx, false));
+            Assert.IsTrue(GitHubBackend.SelectPreferredRelease(catalog, "便携安装", saved) == desktop, "skip releases for a different DBX component");
+            var match = GitHubBackend.SelectAsset(saved, desktop, GitHubBackend.Candidates(desktop, "便携安装"), "便携安装");
+            Assert.Equal("DBX_0.6.78_x64-portable.zip", JsonUtil.GetString(match, "name", ""), "match package variant across versions and restarts");
+            Assert.IsTrue(GitHubBackend.SelectAsset(saved, toolsOnly, GitHubBackend.Candidates(toolsOnly, "便携安装"), "便携安装") == null,
+                "missing portable build never selects CLI or web");
+
+            // IsReleasePreview detects explicit flag and tag fallback
+            Assert.IsTrue(GitHubBackend.IsReleasePreview(MakeDummyRelease("8.0.2", true, "v2rayN-windows-64-desktop.zip"), "8.0.2"), "explicit prerelease true");
+            Assert.IsFalse(GitHubBackend.IsReleasePreview(MakeDummyRelease("7.25.6", false, "v2rayN-windows-64-desktop.zip"), "7.25.6"), "explicit prerelease false");
+            Assert.IsTrue(GitHubBackend.IsReleasePreview(null, "v0.6.78-beta.20261203.2"), "fallback beta tag");
+            Assert.IsTrue(GitHubBackend.IsReleasePreview(null, "rolling"), "fallback rolling tag");
+            Assert.IsTrue(GitHubBackend.IsReleasePreview(null, "v1.5.24-preview.1"), "fallback preview tag");
+            Assert.IsFalse(GitHubBackend.IsReleasePreview(null, "v1.2.3"), "stable semver not preview");
+
+            SoftwareTableRow row = new SoftwareTableRow();
+            Assert.Equal(Visibility.Collapsed, row.PreviewBadgeVisibility, "preview badge hidden initially");
+            row.IsPreview = true;
+            Assert.Equal(Visibility.Visible, row.PreviewBadgeVisibility, "preview badge visible when IsPreview=true");
         }
     }
 }

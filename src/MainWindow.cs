@@ -89,6 +89,11 @@ namespace CpaManager
         public bool IsClosing { get { return _closingInProgress; } }
 
         public ReleaseCache SharedReleaseCache { get { return _releaseCache; } }
+        public void UpdateSoftwareDownload(SoftwareJob job, string ev, object value, string name)
+        {
+            _logPanel.UpdateDownload(job, ev, value, name);
+        }
+
         public SoftwareTasks SharedTasks { get { return _softwareTasks; } }
         public bool ProxyEnabled { get { return JsonUtil.GetBool(ProxySettings, "enabled", false); } }
         public string ProxyUrl { get { return JsonUtil.GetString(ProxySettings, "url", ""); } }
@@ -722,12 +727,27 @@ namespace CpaManager
             InstallerDownloadDirectory = resolvedDir;
             DownloadWorkers = workers;
 
-            if (includePrerelease != oldPre)
+            bool preChanged = includePrerelease != oldPre;
+            Dictionary<string, Dictionary<string, object>> oldProjectChecks = null;
+            string[] oldManagerRelease = ManagerRelease;
+            double? oldManagerCheck = ManagerLastCheck;
+            if (preChanged)
             {
                 _releaseCache.Clear();
+                GitHubBackend.ClearCatalogCache(null);
                 ManagerRelease = null;
                 ManagerLastCheck = null;
                 _portablePage.ClearRowCatalogs();
+                oldProjectChecks = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, Dictionary<string, object>> kv in ProjectProfiles)
+                {
+                    Dictionary<string, object> checksMap = JsonUtil.GetDict(kv.Value, "checks");
+                    if (checksMap != null)
+                    {
+                        oldProjectChecks[kv.Key] = (Dictionary<string, object>)JsonUtil.DeepClone(checksMap);
+                        kv.Value.Remove("checks");
+                    }
+                }
             }
             IncludePrerelease = includePrerelease;
 
@@ -741,9 +761,26 @@ namespace CpaManager
                 InstallerDownloadDirectory = oldDir;
                 DownloadWorkers = oldWorkers;
                 IncludePrerelease = oldPre;
+                if (preChanged)
+                {
+                    ManagerRelease = oldManagerRelease;
+                    ManagerLastCheck = oldManagerCheck;
+                    if (oldProjectChecks != null)
+                    {
+                        foreach (KeyValuePair<string, Dictionary<string, object>> kv in oldProjectChecks)
+                        {
+                            ProjectProfiles[kv.Key]["checks"] = kv.Value;
+                        }
+                    }
+                }
                 throw;
             }
             UpdateProxyPillStyle();
+            if (preChanged)
+            {
+                SetManagerStatus("管理器版本：v" + ManagerVersion);
+                ScheduleNextManagerAutoCheck();
+            }
         }
 
         public void Save()

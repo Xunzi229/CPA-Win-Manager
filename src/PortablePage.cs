@@ -110,6 +110,8 @@ namespace CpaManager
                 if (!prof.ContainsKey("directory") || !(prof["directory"] is string)) prof["directory"] = "";
                 if (!prof.ContainsKey("repository") || !(prof["repository"] is string)) prof["repository"] = "";
                 if (!prof.ContainsKey("preserve") || !(prof["preserve"] is string)) prof["preserve"] = "";
+                if (!prof.ContainsKey("preferred_asset"))
+                    GitHubBackend.RememberAsset(prof, JsonUtil.GetString(prof, "selected_asset", ""), JsonUtil.GetString(prof, "selected_version", ""));
                 object cachedObj;
                 if (prof.TryGetValue("release_catalog", out cachedObj) && GitHubBackend.ValidCatalog(cachedObj, JsonUtil.GetString(prof, "repository", "")))
                 {
@@ -126,7 +128,7 @@ namespace CpaManager
                 if (cached.Count > 0)
                 {
                     _rowCatalogs[JsonUtil.GetString(prof, "id", "")] = cached;
-                    prof["latest_version"] = JsonUtil.GetString(cached[0], "tag", "");
+                    prof["latest_version"] = JsonUtil.GetString(GitHubBackend.SelectPreferredRelease(cached, "便携安装", prof), "tag", "");
                 }
             }
             _savedProfilesSnapshot = CloneProfiles(app.CustomProfiles);
@@ -194,7 +196,7 @@ namespace CpaManager
                 new TableColumnDef("directory", "软件安装目录", 210, true),
                 new TableColumnDef("repository", "GitHub 地址", 230, true),
                 new TableColumnDef("local", "本地版本", 92, false) { HasUpdateBadge = true },
-                new TableColumnDef("version", "选择安装版本 ▾", 112, false),
+                new TableColumnDef("version", "选择安装版本 ▾", 136, false) { HasPreviewBadge = true },
                 new TableColumnDef("package", "对应包 ▾", 200, true),
                 new TableColumnDef("size", "包大小", 86, false)
             };
@@ -533,7 +535,8 @@ namespace CpaManager
                     repo,
                     string.IsNullOrEmpty(local) ? "尚无记录" : local,
                     NonEmpty(JsonUtil.GetString(prof, "selected_version", ""), "—"),
-                    NonEmpty(JsonUtil.GetString(prof, "selected_asset", ""), "—"),
+                    NonEmpty(JsonUtil.GetString(prof, "selected_asset", ""),
+                        string.IsNullOrEmpty(JsonUtil.GetString(prof, "preferred_asset", "")) ? "—" : "未找到同类型附件"),
                     PackageSize(prof)
                 };
 
@@ -542,8 +545,8 @@ namespace CpaManager
                 {
                     cat = _cache.Get(repo, _app.IncludePrerelease, null);
                 }
-                string latest = (cat != null && cat.Count > 0 ? JsonUtil.GetString(cat[0], "tag", null) : null)
-                                ?? JsonUtil.GetString(prof, "latest_version", null)
+                string latest = JsonUtil.GetString(prof, "latest_version", null)
+                                ?? (cat != null && cat.Count > 0 ? JsonUtil.GetString(cat[0], "tag", null) : null)
                                 ?? JsonUtil.GetString(prof, "selected_version", null);
                 string selVer = JsonUtil.GetString(prof, "selected_version", "");
                 bool hasNewer = !string.IsNullOrEmpty(local) &&
@@ -551,7 +554,33 @@ namespace CpaManager
                                  (!string.IsNullOrEmpty(selVer) && VersionUtil.InstalledUpdateAvailable(local, selVer)));
                 bool pinned;
                 bool isPinned = JsonUtil.TryGetExactBool(prof, "pinned", out pinned) && pinned;
-                _grid.UpsertRow(id, values, !string.IsNullOrEmpty(local), isPinned, hasNewer);
+                bool isPreview = false;
+                if (!string.IsNullOrEmpty(selVer))
+                {
+                    Dictionary<string, object> matchedRel = null;
+                    if (cat != null)
+                    {
+                        for (int c = 0; c < cat.Count; c++)
+                        {
+                            if (JsonUtil.GetString(cat[c], "tag", "") == selVer)
+                            {
+                                matchedRel = cat[c];
+                                break;
+                            }
+                        }
+                    }
+                    if (matchedRel != null)
+                    {
+                        isPreview = GitHubBackend.IsReleasePreview(matchedRel, selVer);
+                    }
+                    else
+                    {
+                        bool savedPre;
+                        isPreview = (JsonUtil.TryGetExactBool(prof, "selected_prerelease", out savedPre) && savedPre) ||
+                                    GitHubBackend.IsReleasePreview(null, selVer);
+                    }
+                }
+                _grid.UpsertRow(id, values, !string.IsNullOrEmpty(local), isPinned, hasNewer, isPreview);
             }
             _grid.ApplyOrder();
             RefreshClearAllButton();
@@ -885,7 +914,7 @@ namespace CpaManager
         {
             if (_catalog.Count > 0)
             {
-                _selectedVersionTag = JsonUtil.GetString(_catalog[0], "tag", "");
+                _selectedVersionTag = JsonUtil.GetString(GitHubBackend.SelectPreferredRelease(_catalog, "便携安装", _profile), "tag", "");
                 VersionChanged();
             }
         }
@@ -968,12 +997,12 @@ namespace CpaManager
                     _versionChoices = new List<string>(_catalog.Count);
                     for (int i = 0; i < _catalog.Count; i++) _versionChoices.Add(JsonUtil.GetString(_catalog[i], "tag", ""));
                     string selVer = JsonUtil.GetString(_profile, "selected_version", "");
-                    Dictionary<string, object> selected = _catalog[0];
+                    Dictionary<string, object> selected = null;
                     for (int i = 0; i < _catalog.Count; i++)
                     {
                         if (JsonUtil.GetString(_catalog[i], "tag", "") == selVer) { selected = _catalog[i]; break; }
                     }
-                    DisplayRelease(selected);
+                    DisplayRelease(selected ?? GitHubBackend.SelectPreferredRelease(_catalog, "便携安装", _profile));
                     SetStatus("");
                 }
             }
@@ -996,8 +1025,9 @@ namespace CpaManager
             prof["repository"] = repo;
             prof["directory"] = resolved;
             prof["preserve"] = "";
+            prof["preferred_asset"] = "";
             if (!string.IsNullOrEmpty(version)) prof["local_version"] = version;
-            if (!string.IsNullOrEmpty(asset)) prof["selected_asset"] = asset;
+            if (!string.IsNullOrEmpty(asset)) GitHubBackend.RememberAsset(prof, asset, version);
             AddProfile(prof);
 
             if (meta != null && (!string.IsNullOrEmpty(repo) || !string.IsNullOrEmpty(version)))
@@ -1059,6 +1089,7 @@ namespace CpaManager
             profile["repository"] = RepositoryUtil.Normalize(entry.Repository);
             profile["directory"] = Path.GetFullPath(directory);
             profile["preserve"] = "";
+            profile["preferred_asset"] = "";
 
             _app.CustomProfiles.Add(profile);
             AppConfig.EnsureIds(_app.CustomProfiles);
@@ -1157,6 +1188,8 @@ namespace CpaManager
                     _profile.Remove("latest_version");
                     _profile.Remove("selected_version");
                     _profile.Remove("selected_asset");
+                    _profile["preferred_asset"] = "";
+                    _profile.Remove("preferred_asset_tag");
                     _profile.Remove("release_catalog");
                 }
                 _profile["repository"] = repo;
@@ -1408,7 +1441,7 @@ namespace CpaManager
             int idx = _assetCombo.SelectedIndex;
             if (_profile != null && idx >= 0 && idx < _assets.Count)
             {
-                _profile["selected_asset"] = JsonUtil.GetString(_assets[idx], "name", "");
+                GitHubBackend.RememberAsset(_profile, JsonUtil.GetString(_assets[idx], "name", ""), _selectedVersionTag);
                 Persist(true);
             }
             SetStatus("已切换附件，可安装所选包。");
@@ -1443,19 +1476,14 @@ namespace CpaManager
             _suppressAssetChanged = true;
             _assetCombo.Items.Clear();
             for (int i = 0; i < _assets.Count; i++) _assetCombo.Items.Add(JsonUtil.GetString(_assets[i], "name", ""));
-            string prevName = _profile != null ? JsonUtil.GetString(_profile, "selected_asset", "") : "";
-            Dictionary<string, object> selected = null;
-            for (int i = 0; i < _assets.Count; i++)
-            {
-                if (JsonUtil.GetString(_assets[i], "name", "") == prevName) { selected = _assets[i]; break; }
-            }
-            if (selected == null) selected = GitHubBackend.RecommendedAsset(_assets, "便携安装");
+            Dictionary<string, object> selected = GitHubBackend.SelectAsset(_profile, release, _assets, "便携安装");
             _assetCombo.SelectedIndex = selected != null ? _assets.IndexOf(selected) : -1;
             _suppressAssetChanged = false;
 
             if (_profile != null)
             {
                 _profile["selected_version"] = tag;
+                _profile["selected_prerelease"] = GitHubBackend.IsReleasePreview(release, tag);
                 _profile["selected_asset"] = selected != null ? JsonUtil.GetString(selected, "name", "") : "";
                 UpdateLabels(_profile);
             }
@@ -1641,8 +1669,8 @@ namespace CpaManager
             _rowCatalogs[id] = catalog;
             _cache.Put(repo, catalog, _app.IncludePrerelease, null);
             _localVersions.Remove(id);
-            prof["latest_version"] = JsonUtil.GetString(catalog[0], "tag", "");
-            Dictionary<string, object> selected = catalog[0];
+            Dictionary<string, object> selected = GitHubBackend.SelectPreferredRelease(catalog, "便携安装", prof) ?? catalog[0];
+            prof["latest_version"] = JsonUtil.GetString(selected, "tag", "");
 
             if (ReferenceEquals(prof, _profile))
             {
@@ -1654,14 +1682,10 @@ namespace CpaManager
             else
             {
                 List<Dictionary<string, object>> assets = GitHubBackend.Candidates(selected, "便携安装");
-                string curAsset = JsonUtil.GetString(prof, "selected_asset", "");
-                Dictionary<string, object> asset = null;
-                for (int i = 0; i < assets.Count; i++)
-                {
-                    if (JsonUtil.GetString(assets[i], "name", "") == curAsset) { asset = assets[i]; break; }
-                }
-                if (asset == null) asset = GitHubBackend.RecommendedAsset(assets, "便携安装");
-                prof["selected_version"] = JsonUtil.GetString(selected, "tag", "");
+                Dictionary<string, object> asset = GitHubBackend.SelectAsset(prof, selected, assets, "便携安装");
+                string selectedTag = JsonUtil.GetString(selected, "tag", "");
+                prof["selected_version"] = selectedTag;
+                prof["selected_prerelease"] = GitHubBackend.IsReleasePreview(selected, selectedTag);
                 prof["selected_asset"] = asset != null ? JsonUtil.GetString(asset, "name", "") : "";
                 UpdateLabels(prof);
             }
@@ -1729,6 +1753,8 @@ namespace CpaManager
             Dictionary<string, object> prof = null;
             Dictionary<string, object> found = FindProfileById(identity);
             if (found != null && JsonUtil.GetString(found, "repository", "") == repository) prof = found;
+
+            _app.UpdateSoftwareDownload(job, ev, val, prof == null ? identity : ProfileLabel(prof));
 
             if (ev == "done")
             {

@@ -50,19 +50,21 @@
 
   <button id="row-remove-menu" type="button" class="context-menu-item context-menu-danger hidden">移除记录</button>
 
-  <!-- 全局进度条 (仅任务进行时显示) -->
+  <!-- 全局下载与任务进度 -->
   <div id="progress-container" class="progress-wrap hidden">
     <div class="progress-info">
-      <span id="status-text" class="status-tip">就绪</span>
-      <button id="cancel" type="button" class="btn-danger btn-xs hidden">取消</button>
+      <span id="download-title">正在下载</span>
+      <strong id="progress-amount">0%</strong>
     </div>
-    <div class="bar"><div id="progress-bar"></div></div>
+    <progress id="progress-bar" aria-label="下载进度" max="100" value="0"></progress>
   </div>
 
   <!-- 底部日志输出框 -->
   <div class="log-section">
     <div class="log-header">
       <span class="log-title">运行日志</span>
+      <span id="status-text" class="status-tip"></span>
+      <button id="cancel" type="button" class="btn-danger btn-xs hidden">取消</button>
       <button id="clear-log-btn" type="button" class="btn-default btn-xs">清空日志</button>
     </div>
     <div id="log" class="log-console"></div>

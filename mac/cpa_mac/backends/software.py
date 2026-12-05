@@ -72,14 +72,14 @@ def _copy_tree(content, root, preserve):
     mark_executables(root)
 
 
-def install_portable(release, asset, directory, proxy, report, source_root, preserve="", cancel=None, workers=4):
+def install_portable(release, asset, directory, proxy, report, source_root, preserve="", cancel=None, workers=4, on_transfer=None):
     root = assert_install_directory(directory, source_root)
     protected = parse_preserve(preserve)
     root.mkdir(parents=True, exist_ok=True)
     with file_lock(root / "update.lock"), tempfile.TemporaryDirectory(prefix="cpa-mac-app-") as temporary:
         work = Path(temporary)
         blob = work / "download"
-        github.download_verified(release, asset, blob, proxy, report, cancel, workers=workers)
+        github.download_verified(release, asset, blob, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
         report(80, "下载完成，正在准备安装。")
         stopped = stop_directory_processes(root)
         if stopped:
@@ -116,7 +116,7 @@ def _reusable(path, expected):
     return path.stat().st_size > 0
 
 
-def install_package(release, asset, download_dir, proxy, report, cancel=None, workers=4, open_installer=True, downloaded=None, installed_dir=""):
+def install_package(release, asset, download_dir, proxy, report, cancel=None, workers=4, open_installer=True, downloaded=None, installed_dir="", on_transfer=None):
     filename = Path(asset["name"]).name
     if filename != asset["name"] or filename in ("", ".", ".."):
         raise ValueError("安装包名称不能包含目录。")
@@ -132,7 +132,7 @@ def install_package(release, asset, download_dir, proxy, report, cancel=None, wo
         temporary = Path(handle.name)
         handle.close()
         try:
-            github.download_verified(release, asset, temporary, proxy, report, cancel, workers=workers)
+            github.download_verified(release, asset, temporary, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
             os.replace(temporary, destination)
             if downloaded:
                 downloaded(destination)

@@ -979,8 +979,11 @@ namespace CpaManager
         public static string[] LatestRelease(NetworkRoute route, bool includePrerelease)
         {
             string endpoint = Repository + (includePrerelease ? "/releases" : "/releases/latest");
-            string page = HttpEngine.ReadText(endpoint, route, "CLIProxyAPI-Updater/1.0");
-            MatchCollection matches = Regex.Matches(page, @"/Xunzi229/CPA-Win-Manager/releases/expanded_assets/([^""\s<>]+)");
+            string finalUrl;
+            string page = HttpEngine.ReadText(endpoint, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
+            string effectiveRepo = ProjectBackends.ResolveEffectiveRepo(Repository, finalUrl);
+            string ownerRepo = effectiveRepo.Substring("https://github.com/".Length);
+            MatchCollection matches = Regex.Matches(page, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
             List<string> validTags = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < matches.Count; i++)
@@ -1004,11 +1007,14 @@ namespace CpaManager
             for (int i = 0; i < validTags.Count; i++)
             {
                 string tag = validTags[i];
-                string assetsHtml = HttpEngine.ReadText(Repository + "/releases/expanded_assets/" + tag, route, "CLIProxyAPI-Updater/1.0");
-                MatchCollection hrefs = Regex.Matches(assetsHtml, @"href=""(/Xunzi229/CPA-Win-Manager/releases/download/[^""<>]+)""");
-                HashSet<string> links = new HashSet<string>(StringComparer.Ordinal);
+                string assetsFinalUrl;
+                string assetsHtml = HttpEngine.ReadText(effectiveRepo + "/releases/expanded_assets/" + tag, route, "CLIProxyAPI-Updater/1.0", out assetsFinalUrl);
+                string assetRepo = ProjectBackends.ResolveEffectiveRepo(effectiveRepo, assetsFinalUrl);
+                string assetOwnerRepo = assetRepo.Substring("https://github.com/".Length);
+                MatchCollection hrefs = Regex.Matches(assetsHtml, @"href=""(/" + Regex.Escape(assetOwnerRepo) + @"/releases/download/[^""<>]+)""", RegexOptions.IgnoreCase);
+                HashSet<string> links = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int j = 0; j < hrefs.Count; j++) links.Add(WebUtility.HtmlDecode(hrefs[j].Groups[1].Value));
-                string prefix = "/Xunzi229/CPA-Win-Manager/releases/download/" + tag + "/";
+                string prefix = "/" + assetOwnerRepo + "/releases/download/" + tag + "/";
                 string filename = string.Format(CultureInfo.InvariantCulture, "CPA-Unified-Manager-{0}-windows-{1}.zip", tag, arch);
                 if (links.Contains(prefix + filename) && links.Contains(prefix + "SHA256SUMS.txt"))
                 {
