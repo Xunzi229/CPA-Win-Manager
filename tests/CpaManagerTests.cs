@@ -174,6 +174,7 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("GitHubMirrorUrlAndFallback", TestGitHubMirror),
                 new KeyValuePair<string, Action>("MultiThreadedDownloadResumeAndSha256", TestMultiThreadedDownload),
                 new KeyValuePair<string, Action>("ReleaseCacheAndAssetScoring", TestReleaseCacheAndScoring),
+                new KeyValuePair<string, Action>("PortableSkipsBrowserBundle", TestPortableSkipsBrowserBundle),
                 new KeyValuePair<string, Action>("PortableInstallBackupRollbackAndConflict", TestPortableInstallAndBackup),
                 new KeyValuePair<string, Action>("InstallerReuseAndClearHistory", TestInstallerBackend),
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
@@ -458,6 +459,68 @@ namespace CpaManager.Tests
                 Assert.Equal(1, cands.Count, "only zip/exe portable candidate");
                 Assert.Equal("tool-windows-amd64-portable.zip", JsonUtil.GetString(cands[0], "name", ""), "selected portable zip");
             }
+        }
+
+        private static List<Dictionary<string, object>> NamedAssets(string[] names)
+        {
+            List<Dictionary<string, object>> assets = new List<Dictionary<string, object>>();
+            for (int i = 0; i < names.Length; i++)
+            {
+                Dictionary<string, object> asset = new Dictionary<string, object>(StringComparer.Ordinal);
+                asset["name"] = names[i];
+                assets.Add(asset);
+            }
+            return assets;
+        }
+
+        private static string BestPortableName(List<Dictionary<string, object>> assets, string native)
+        {
+            List<Dictionary<string, object>> matched = new List<Dictionary<string, object>>();
+            for (int i = 0; i < assets.Count; i++)
+            {
+                string lower = JsonUtil.GetString(assets[i], "name", "").ToLowerInvariant();
+                if (lower.EndsWith(".zip", StringComparison.Ordinal) || lower.EndsWith(".exe", StringComparison.Ordinal))
+                {
+                    matched.Add(assets[i]);
+                }
+            }
+            matched.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+            {
+                return GitHubBackend.AssetScore(a, "便携安装", native).CompareTo(GitHubBackend.AssetScore(b, "便携安装", native));
+            });
+            if (matched.Count == 0) return "";
+            GitHubBackend.AssetScoreKey best = GitHubBackend.AssetScore(matched[0], "便携安装", native);
+            if (best.Mismatch != 0) return "";
+            return JsonUtil.GetString(matched[0], "name", "");
+        }
+
+        private static void TestPortableSkipsBrowserBundle()
+        {
+            string[] names = new string[]
+            {
+                "dbx-jdbc-plugin-0.1.57.zip",
+                "dbx-jdbc-plugin-latest.zip",
+                "dbx-web_0.6.77_x86_64-browser-static.zip",
+                "DBX_0.6.77_arm64-portable.zip",
+                "DBX_0.6.77_x64-offline-setup.exe",
+                "DBX_0.6.77_x64-portable.zip",
+                "DBX_0.6.77_x64-setup.exe",
+                "DBX_0.6.77_arm64-setup.exe"
+            };
+            List<Dictionary<string, object>> assets = NamedAssets(names);
+            Assert.Equal("DBX_0.6.77_x64-portable.zip", BestPortableName(assets, "amd64"), "amd64 prefers portable zip over browser bundle");
+            Assert.Equal("DBX_0.6.77_arm64-portable.zip", BestPortableName(assets, "arm64"), "arm64 prefers matching portable zip");
+
+            List<Dictionary<string, object>> bundleOnly = NamedAssets(new string[]
+            {
+                "dbx-web_0.6.77_x86_64-browser-static.zip",
+                "DBX_0.6.77_x64-setup.exe"
+            });
+            Assert.Equal("DBX_0.6.77_x64-setup.exe", BestPortableName(bundleOnly, "amd64"), "browser bundle falls back to setup");
+
+            GitHubBackend.AssetScoreKey browserZip = GitHubBackend.AssetScore(bundleOnly[0], "安装器", "amd64");
+            GitHubBackend.AssetScoreKey setupExe = GitHubBackend.AssetScore(bundleOnly[1], "安装器", "amd64");
+            Assert.IsTrue(setupExe.CompareTo(browserZip) < 0, "installer mode still prefers setup exe");
         }
 
         private static void TestPortableInstallAndBackup()
