@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::state::{expand_tilde, SoftwareRecord};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct InstalledApp {
     pub id: String,
     pub name: String,

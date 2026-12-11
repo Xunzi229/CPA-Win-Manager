@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -35,6 +36,7 @@ class ReleaseCache:
             self.directory = support_dir() / ".release-cache"
         self.items = {}
         self.dirty = set()
+        self._lock = threading.RLock()
 
     def key(self, repo, include_prerelease=False):
         suffix = ":prerelease" if include_prerelease else ""
@@ -48,64 +50,68 @@ class ReleaseCache:
             key = self.key(repo, include_prerelease=include_prerelease)
         except ValueError:
             return []
-        if key not in self.items:
-            try:
-                raw = json.loads(self.path(key).read_text(encoding="utf-8")) if self.directory else []
-            except (OSError, ValueError):
-                raw = []
-            if isinstance(raw, dict) and "catalog" in raw:
-                data = raw.get("catalog", [])
-                ts = raw.get("timestamp", 0)
-            else:
-                data = raw if isinstance(raw, list) else []
-                ts = 0
-            if valid_catalog(data, repo):
-                self.items[key] = (ts, data)
-            else:
-                self.items[key] = (0, [])
-        ts, data = self.items[key]
-        if max_age is not None and (time.time() - ts > max_age):
-            return []
-        return data
+        with self._lock:
+            if key not in self.items:
+                try:
+                    raw = json.loads(self.path(key).read_text(encoding="utf-8")) if self.directory else []
+                except (OSError, ValueError):
+                    raw = []
+                if isinstance(raw, dict) and "catalog" in raw:
+                    data = raw.get("catalog", [])
+                    ts = raw.get("timestamp", 0)
+                else:
+                    data = raw if isinstance(raw, list) else []
+                    ts = 0
+                if valid_catalog(data, repo):
+                    self.items[key] = (ts, data)
+                else:
+                    self.items[key] = (0, [])
+            ts, data = self.items[key]
+            if max_age is not None and (time.time() - ts > max_age):
+                return []
+            return data
 
     def put(self, repo, catalog, include_prerelease=False, timestamp=None):
         if not valid_catalog(catalog, repo):
             return False
         key = self.key(repo, include_prerelease=include_prerelease)
         ts = timestamp if timestamp is not None else time.time()
-        old_data = self.get(repo, include_prerelease=include_prerelease)
-        if old_data != catalog:
+        with self._lock:
+            self.get(repo, include_prerelease=include_prerelease)
             self.dirty.add(key)
-        self.items[key] = (ts, catalog)
-        return True
+            self.items[key] = (ts, catalog)
+            return True
 
     def clear(self):
-        self.items.clear()
-        self.dirty.clear()
-        if self.directory and self.directory.exists():
-            for child in self.directory.glob("*.json"):
-                try:
-                    child.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        with self._lock:
+            self.items.clear()
+            self.dirty.clear()
+            if self.directory and self.directory.exists():
+                for child in self.directory.glob("*.json"):
+                    try:
+                        child.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def flush(self):
         if not self.directory:
             return
-        self.directory.mkdir(parents=True, exist_ok=True)
-        for key in list(self.dirty):
-            target = self.path(key)
-            temporary = target.with_suffix("." + uuid.uuid4().hex + ".tmp")
-            try:
-                entry = self.items.get(key)
-                if not entry:
-                    continue
-                ts, catalog = entry
-                temporary.write_text(json.dumps({"timestamp": ts, "catalog": catalog}, ensure_ascii=False), encoding="utf-8")
-                os.replace(temporary, target)
-                self.dirty.remove(key)
-            finally:
-                temporary.unlink(missing_ok=True)
+        with self._lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            for key in list(self.dirty):
+                target = self.path(key)
+                temporary = target.with_suffix("." + uuid.uuid4().hex + ".tmp")
+                try:
+                    entry = self.items.get(key)
+                    if not entry:
+                        self.dirty.discard(key)
+                        continue
+                    ts, catalog = entry
+                    temporary.write_text(json.dumps({"timestamp": ts, "catalog": catalog}, ensure_ascii=False), encoding="utf-8")
+                    os.replace(temporary, target)
+                    self.dirty.discard(key)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
 
 _GLOBAL_CACHE = None

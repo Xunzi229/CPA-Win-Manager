@@ -20,6 +20,7 @@ namespace CpaManager
         private sealed class ManagerEvent
         {
             public string Kind;
+            public int Generation;
             public double? Progress;
             public string Text;
             public string[] Release;
@@ -64,6 +65,8 @@ namespace CpaManager
         private Dictionary<string, object> _windowPreferences;
         private string _savedPayload;
         private SettingsWindow _settingsWindow;
+        private int _managerGeneration;
+        private DownloadControl _managerControl;
         private bool _closingInProgress;
         private bool _forceCloseNow;
 
@@ -594,11 +597,6 @@ namespace CpaManager
             Close();
         }
 
-        private string BuildProxyStatusText()
-        {
-            return (ProxyEnabled ? "代理：已启用" : "代理：直连") + (!string.IsNullOrEmpty(GitHubMirror) ? " · GitHub 镜像" : "");
-        }
-
         private void UpdateProxyPillStyle()
         {
             _proxyStatusLabel.Text = ProxyEnabled ? "代理：已启用" : "代理：直连";
@@ -733,11 +731,8 @@ namespace CpaManager
             double? oldManagerCheck = ManagerLastCheck;
             if (preChanged)
             {
-                _releaseCache.Clear();
-                GitHubBackend.ClearCatalogCache(null);
                 ManagerRelease = null;
                 ManagerLastCheck = null;
-                _portablePage.ClearRowCatalogs();
                 oldProjectChecks = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
                 foreach (KeyValuePair<string, Dictionary<string, object>> kv in ProjectProfiles)
                 {
@@ -774,6 +769,12 @@ namespace CpaManager
                     }
                 }
                 throw;
+            }
+            if (preChanged)
+            {
+                _releaseCache.Clear();
+                GitHubBackend.ClearCatalogCache(null);
+                _portablePage.ClearRowCatalogs();
             }
             UpdateProxyPillStyle();
             if (preChanged)
@@ -901,17 +902,18 @@ namespace CpaManager
             SetManagerStatus("管理器 v" + ManagerVersion + "：正在检查更新…");
             NetworkRoute route = BuildNetworkRoute();
             bool prerelease = IncludePrerelease;
+            int gen = ++_managerGeneration;
 
             Thread t = new Thread(delegate()
             {
                 try
                 {
                     string[] rel = ManagerUpdateBackend.LatestRelease(route, prerelease);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "release", Release = rel });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = "release", Generation = gen, Release = rel });
                 }
                 catch (Exception ex)
                 {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Text = ex.Message });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Generation = gen, Text = ex.Message });
                 }
             });
             t.IsBackground = true;
@@ -944,6 +946,11 @@ namespace CpaManager
             string[] rel = ManagerRelease;
             NetworkRoute route = BuildNetworkRoute();
             int workers = DownloadWorkers;
+            int gen = ++_managerGeneration;
+            DownloadControl oldControl = _managerControl;
+            if (oldControl != null) { try { oldControl.Dispose(); } catch { } }
+            DownloadControl control = new DownloadControl();
+            _managerControl = control;
 
             Thread t = new Thread(delegate()
             {
@@ -952,13 +959,17 @@ namespace CpaManager
                     string stage = ManagerUpdateBackend.PrepareUpdate(AppPaths.Root, rel, route,
                         delegate(double? p, string txt)
                         {
-                            _managerEvents.Enqueue(new ManagerEvent { Kind = "progress", Progress = p, Text = txt });
-                        }, workers);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "ready", Stage = stage });
+                            _managerEvents.Enqueue(new ManagerEvent { Kind = "progress", Generation = gen, Progress = p, Text = txt });
+                        }, workers, control);
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = "ready", Generation = gen, Stage = stage });
+                }
+                catch (DownloadCancelled)
+                {
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = "cancelled", Generation = gen });
                 }
                 catch (Exception ex)
                 {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Text = ex.Message });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Generation = gen, Text = ex.Message });
                 }
             });
             t.IsBackground = true;
@@ -1020,10 +1031,12 @@ namespace CpaManager
 
         private void PollManagerUpdate()
         {
+            _softwareTasks.Drain();
             RefreshLogTaskControls();
             ManagerEvent ev;
             while (_managerEvents.TryDequeue(out ev))
             {
+                if (ev.Generation != _managerGeneration) continue;
                 if (ev.Kind == "progress")
                 {
                     ManagerProgressValue = ev.Progress;
@@ -1031,6 +1044,11 @@ namespace CpaManager
                     continue;
                 }
                 ManagerBusy = false;
+                if (_managerControl != null)
+                {
+                    try { _managerControl.Dispose(); } catch { }
+                    _managerControl = null;
+                }
                 if (ev.Kind == "release")
                 {
                     ManagerRelease = ev.Release;
@@ -1040,6 +1058,11 @@ namespace CpaManager
                     SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release[0]) : ""));
                     try { Save(); } catch { }
                     ScheduleNextManagerAutoCheck();
+                }
+                else if (ev.Kind == "cancelled")
+                {
+                    ManagerProgressValue = 0;
+                    SetManagerStatus("管理器更新已取消。");
                 }
                 else if (ev.Kind == "error")
                 {
@@ -1107,6 +1130,7 @@ namespace CpaManager
                 if (!_closingInProgress)
                 {
                     _closingInProgress = true;
+                    if (_managerControl != null) { try { _managerControl.RequestCancel(); } catch { } }
                     for (int i = 0; i < _pages.Count; i++) _pages[i].RequestStop();
                     SetManagerStatus("正在停止下载；文件写入完成后自动退出…");
                 }
@@ -1120,6 +1144,7 @@ namespace CpaManager
             if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
             {
                 e.Cancel = true;
+                ScheduleNextManagerAutoCheck();
                 return;
             }
             for (int i = 0; i < _pages.Count; i++)
@@ -1127,6 +1152,7 @@ namespace CpaManager
                 if (!_pages[i].Persist(false))
                 {
                     e.Cancel = true;
+                    ScheduleNextManagerAutoCheck();
                     return;
                 }
             }
@@ -1138,6 +1164,12 @@ namespace CpaManager
             try { _managerPollTimer.Stop(); } catch { }
             try { _managerAutoCheckTimer.Stop(); } catch { }
             try { _closeWaitTimer.Stop(); } catch { }
+            if (_managerControl != null) { try { _managerControl.Dispose(); } catch { } _managerControl = null; }
+            for (int i = 0; i < _pages.Count; i++)
+            {
+                try { _pages[i].DisposeResources(); } catch { }
+            }
+            ToastService.Detach();
             try { _releaseCache.Flush(); } catch { }
         }
     }

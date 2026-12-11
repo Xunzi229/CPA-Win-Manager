@@ -26,6 +26,8 @@ namespace CpaManager
             public int Token;
             public double? Progress;
             public string Text;
+            public Dictionary<string, string> BackupLabels;
+            public bool AnyBackup;
         }
 
         private readonly MainWindow _app;
@@ -35,6 +37,11 @@ namespace CpaManager
         private readonly ConcurrentQueue<PageEvent> _events = new ConcurrentQueue<PageEvent>();
         private readonly Dictionary<string, List<Dictionary<string, object>>> _rowCatalogs = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.Ordinal);
         private readonly Dictionary<string, LocalCacheItem> _localVersions = new Dictionary<string, LocalCacheItem>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _rowBackupLabels = new Dictionary<string, string>(StringComparer.Ordinal);
+        private bool _anyBackupAvailable;
+        private int _backupScanGen;
+        private readonly Stopwatch _mono = Stopwatch.StartNew();
+        private double _lastDownloadLogSec = -10.0;
         private List<Dictionary<string, object>> _savedProfilesSnapshot;
         private readonly DispatcherTimer _saveTimer;
         private readonly DispatcherTimer _pollTimer;
@@ -72,6 +79,7 @@ namespace CpaManager
         private bool _suppressAssetChanged;
         private int _generation;
         private DownloadControl _cancelEvent = new DownloadControl();
+        private bool _ownsCancelEvent = true;
         private SoftwareLibraryWindow _libraryWindow;
 
         public string PageKey { get { return "custom"; } }
@@ -233,6 +241,7 @@ namespace CpaManager
                 delegate { return _app.CustomProfiles; },
                 delegate { return Persist(true); });
 
+            _grid.SetRowPendingCheck(RowPending);
             _grid.SelectionChanged += OnTableSelected;
             _grid.RowRightClicked += OnContextMenu;
             _rootPanel.Children.Add(_grid);
@@ -330,6 +339,7 @@ namespace CpaManager
             _rootPanel.Children.Add(progRow);
 
             RefreshNames();
+            RefreshBackupCacheAsync();
             Write("[免安装软件] 管理页面已就绪。");
             _loadingProfile = false;
 
@@ -366,8 +376,7 @@ namespace CpaManager
 
         private static void ApplyStyle(Button btn, string key)
         {
-            object st = Application.Current != null ? Application.Current.TryFindResource(key) : null;
-            if (st is Style) btn.Style = (Style)st;
+            AppTheme.ApplyStyle(btn, key);
         }
 
         private bool RowPending(string rowId)
@@ -404,23 +413,8 @@ namespace CpaManager
         {
             if (action == "clear")
             {
-                Dictionary<string, object> prof = FindProfileById(rowId);
-                string dir = prof != null ? JsonUtil.GetString(prof, "directory", "") : "";
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    try
-                    {
-                        bool legacy;
-                        List<string> backups = RowBackups(dir, JsonUtil.GetString(prof, "repository", ""), null, out legacy);
-                        if (backups.Count > 0)
-                        {
-                            string lbl = legacy ? "清理旧版共用备份" : "清空安装备份";
-                            return string.Format(CultureInfo.InvariantCulture, "{0} ({1})", lbl, backups.Count);
-                        }
-                    }
-                    catch { }
-                }
-                return "清空安装备份";
+                string cachedLabel;
+                return _rowBackupLabels.TryGetValue(rowId, out cachedLabel) ? cachedLabel : "清空安装备份";
             }
             SoftwareJob job = _tasks.GetJob(PageKey, rowId);
             if (job != null && action == (job.Kind == "check" ? "check" : "install"))
@@ -580,10 +574,64 @@ namespace CpaManager
                                     GitHubBackend.IsReleasePreview(null, selVer);
                     }
                 }
-                _grid.UpsertRow(id, values, !string.IsNullOrEmpty(local), isPinned, hasNewer, isPreview);
+                _grid.UpsertRow(id, values, !string.IsNullOrEmpty(local), isPinned, hasNewer, isPreview, true);
             }
             _grid.ApplyOrder();
             RefreshClearAllButton();
+        }
+
+        private void RefreshBackupCacheAsync()
+        {
+            int gen = ++_backupScanGen;
+            List<KeyValuePair<string, KeyValuePair<string, string>>> snapshot = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
+            for (int i = 0; i < _app.CustomProfiles.Count; i++)
+            {
+                Dictionary<string, object> prof = _app.CustomProfiles[i];
+                string id = JsonUtil.GetString(prof, "id", "");
+                string dir = JsonUtil.GetString(prof, "directory", "");
+                string repo = JsonUtil.GetString(prof, "repository", "");
+                snapshot.Add(new KeyValuePair<string, KeyValuePair<string, string>>(id, new KeyValuePair<string, string>(dir, repo)));
+            }
+            Thread t = new Thread(delegate()
+            {
+                Dictionary<string, string> labels = new Dictionary<string, string>(StringComparer.Ordinal);
+                bool any = false;
+                HashSet<string> scannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    string id = snapshot[i].Key;
+                    string dir = snapshot[i].Value.Key;
+                    string repo = snapshot[i].Value.Value;
+                    string text = "清空安装备份";
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        try
+                        {
+                            bool legacy;
+                            List<string> backups = RowBackups(dir, repo, null, out legacy);
+                            if (backups.Count > 0)
+                            {
+                                string lbl = legacy ? "清理旧版共用备份" : "清空安装备份";
+                                text = string.Format(CultureInfo.InvariantCulture, "{0} ({1})", lbl, backups.Count);
+                                any = true;
+                            }
+                            else if (!any)
+                            {
+                                string full = Path.GetFullPath(dir);
+                                if (scannedDirs.Add(full) && BackupManager.BackupDirectories(full, "portable", null, false).Count > 0)
+                                {
+                                    any = true;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    labels[id] = text;
+                }
+                _events.Enqueue(new PageEvent { Kind = "backups", Token = gen, BackupLabels = labels, AnyBackup = any });
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         private static string NonEmpty(string a, string fallback)
@@ -924,7 +972,7 @@ namespace CpaManager
             try
             {
                 string url = RepositoryUtil.Normalize(_repoEntry.Text) + "/releases";
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                AppTheme.SafeShellOpen(url);
             }
             catch (Exception ex)
             {
@@ -1220,7 +1268,7 @@ namespace CpaManager
             string t = TargetDirectory();
             if (Directory.Exists(t))
             {
-                try { Process.Start(new ProcessStartInfo(t) { UseShellExecute = true }); } catch { }
+                AppTheme.SafeShellOpen(t);
             }
             else
             {
@@ -1311,13 +1359,7 @@ namespace CpaManager
 
         public void RefreshClearAllButton()
         {
-            bool available = false;
-            if (!_busy && !PendingDownloads)
-            {
-                try { available = CollectAllBackups().Count > 0; }
-                catch { }
-            }
-            _clearAllBtn.IsEnabled = available;
+            _clearAllBtn.IsEnabled = !_busy && !PendingDownloads && _anyBackupAvailable;
         }
 
         private void ClearAllBackups()
@@ -1549,7 +1591,9 @@ namespace CpaManager
                 return;
             }
             _busy = true;
+            if (_ownsCancelEvent && _cancelEvent != null) { try { _cancelEvent.Dispose(); } catch { } }
             _cancelEvent = new DownloadControl();
+            _ownsCancelEvent = true;
             _downloading = false;
             _cancelBtn.Visibility = Visibility.Visible;
             int token = _generation;
@@ -1631,15 +1675,14 @@ namespace CpaManager
                     skipped++;
                     continue;
                 }
-                pending++;
                 bool forceRefresh = !allRows;
-                _tasks.Submit(PageKey, id, "check",
+                if (_tasks.Submit(PageKey, id, "check",
                     delegate(Action<string, object> emit, DownloadControl ctrl)
                     {
                         NetworkRoute logged = GitHubMirrorUtil.LoggedRoute(route, delegate(double? p, string txt) { emit("log", txt); });
                         List<Dictionary<string, object>> cat = GitHubBackend.ReleaseCatalog(repo, logged, prerelease, GitHubBackend.CatalogCacheTtlSeconds, forceRefresh);
                         if (ctrl.IsCancelled) throw new DownloadCancelled("版本检查已取消。");
-                        emit("catalog", cat);
+                        emit("catalog", new KeyValuePair<bool, List<Dictionary<string, object>>>(prerelease, cat));
                     },
                     delegate(SoftwareJob job, string ev, object val)
                     {
@@ -1658,16 +1701,23 @@ namespace CpaManager
                                 Write(text);
                             }
                         }
-                    });
+                    }))
+                {
+                    pending++;
+                }
+                else
+                {
+                    skipped++;
+                }
             }
         }
 
-        private void ApplyCatalog(Dictionary<string, object> prof, List<Dictionary<string, object>> catalog)
+        private void ApplyCatalog(Dictionary<string, object> prof, List<Dictionary<string, object>> catalog, bool prerelease)
         {
             string id = JsonUtil.GetString(prof, "id", "");
             string repo = JsonUtil.GetString(prof, "repository", "");
             _rowCatalogs[id] = catalog;
-            _cache.Put(repo, catalog, _app.IncludePrerelease, null);
+            _cache.Put(repo, catalog, prerelease, null);
             _localVersions.Remove(id);
             Dictionary<string, object> selected = GitHubBackend.SelectPreferredRelease(catalog, "便携安装", prof) ?? catalog[0];
             prof["latest_version"] = JsonUtil.GetString(selected, "tag", "");
@@ -1689,7 +1739,7 @@ namespace CpaManager
                 prof["selected_asset"] = asset != null ? JsonUtil.GetString(asset, "name", "") : "";
                 UpdateLabels(prof);
             }
-            Persist(true);
+            ScheduleSave();
         }
 
         private void Install()
@@ -1769,6 +1819,8 @@ namespace CpaManager
                     _pauseBtn.Visibility = Visibility.Collapsed;
                     _downloading = false;
                     _progressBar.IsIndeterminate = false;
+                    _cancelEvent = new DownloadControl();
+                    _ownsCancelEvent = true;
                 }
                 return;
             }
@@ -1783,7 +1835,9 @@ namespace CpaManager
                 SetStatus(label + "：" + (job.Kind == "check" ? "检查中" : (job.Started ? "下载中" : "排队中")));
                 if (ev == "started" && job.Kind == "download")
                 {
+                    if (_ownsCancelEvent && _cancelEvent != null) { try { _cancelEvent.Dispose(); } catch { } }
                     _cancelEvent = job.Control;
+                    _ownsCancelEvent = false;
                     _downloading = true;
                     _progressBar.IsIndeterminate = false;
                     _progressBar.Value = 0;
@@ -1793,12 +1847,25 @@ namespace CpaManager
             }
             else if (ev == "catalog")
             {
-                List<Dictionary<string, object>> cat = val as List<Dictionary<string, object>>;
-                if (cat != null)
+                if (val is KeyValuePair<bool, List<Dictionary<string, object>>>)
                 {
-                    ApplyCatalog(prof, cat);
-                    SetStatus(label + "：检查完成。");
-                    Write(label + "：检查完成。");
+                    KeyValuePair<bool, List<Dictionary<string, object>>> pair = (KeyValuePair<bool, List<Dictionary<string, object>>>)val;
+                    if (pair.Value != null)
+                    {
+                        ApplyCatalog(prof, pair.Value, pair.Key);
+                        SetStatus(label + "：检查完成。");
+                        Write(label + "：检查完成。");
+                    }
+                }
+                else
+                {
+                    List<Dictionary<string, object>> cat = val as List<Dictionary<string, object>>;
+                    if (cat != null)
+                    {
+                        ApplyCatalog(prof, cat, _app.IncludePrerelease);
+                        SetStatus(label + "：检查完成。");
+                        Write(label + "：检查完成。");
+                    }
                 }
             }
             else if (ev == "progress")
@@ -1806,7 +1873,8 @@ namespace CpaManager
                 KeyValuePair<double?, string> p = (KeyValuePair<double?, string>)val;
                 if (!job.Control.IsPaused)
                 {
-                    SetStatus(label + "：" + p.Value);
+                    string pText = p.Value ?? "";
+                    SetStatus(label + "：" + pText);
                     if (!p.Key.HasValue)
                     {
                         _progressBar.IsIndeterminate = true;
@@ -1815,15 +1883,25 @@ namespace CpaManager
                     {
                         _progressBar.IsIndeterminate = false;
                         _progressBar.Value = p.Key.Value;
-                        if (p.Key.Value >= 75.0) _pauseBtn.Visibility = Visibility.Collapsed;
+                        if (job.Control.Phase == "committing" || p.Key.Value >= 75.0) _pauseBtn.Visibility = Visibility.Collapsed;
                     }
-                    Write(label + "：" + p.Value);
+                    bool throttle = (job.Control.Phase != "committing") &&
+                                    (!p.Key.HasValue || p.Key.Value < 75.0) &&
+                                    (pText.StartsWith("正在下载", StringComparison.Ordinal) || pText.StartsWith("下载：", StringComparison.Ordinal));
+                    if (throttle)
+                    {
+                        double now = _mono.Elapsed.TotalSeconds;
+                        if (now - _lastDownloadLogSec < 1.5) return;
+                        _lastDownloadLogSec = now;
+                    }
+                    Write(label + "：" + pText);
                 }
             }
             else if (ev == "installed")
             {
                 _localVersions.Remove(identity);
                 UpdateLabels(prof);
+                RefreshBackupCacheAsync();
                 Persist(true);
                 SetStatus(label + "：安装完成。");
             }
@@ -1841,10 +1919,21 @@ namespace CpaManager
 
         private void Poll()
         {
-            _tasks.Drain();
             PageEvent ev;
             while (_events.TryDequeue(out ev))
             {
+                if (ev.Kind == "backups")
+                {
+                    if (ev.Token == _backupScanGen && ev.BackupLabels != null)
+                    {
+                        _rowBackupLabels.Clear();
+                        foreach (KeyValuePair<string, string> kv in ev.BackupLabels) _rowBackupLabels[kv.Key] = kv.Value;
+                        _anyBackupAvailable = ev.AnyBackup;
+                        _grid.RefreshAllActions();
+                        RefreshClearAllButton();
+                    }
+                    continue;
+                }
                 if (ev.Kind == "done")
                 {
                     _busy = false;
@@ -1854,6 +1943,7 @@ namespace CpaManager
                     _progressBar.IsIndeterminate = false;
                     SetWidgetStates(false);
                     UpdateLabels(null);
+                    RefreshBackupCacheAsync();
                 }
                 else if (ev.Token != _generation)
                 {
@@ -1862,7 +1952,7 @@ namespace CpaManager
                 else if (ev.Kind == "progress")
                 {
                     if (_cancelEvent.IsCancelled || _cancelEvent.IsPaused) continue;
-                    if (ev.Progress.HasValue && ev.Progress.Value >= 75.0)
+                    if (_cancelEvent.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 75.0))
                     {
                         _downloading = false;
                         _pauseBtn.Visibility = Visibility.Collapsed;
@@ -1878,13 +1968,33 @@ namespace CpaManager
                         _progressBar.IsIndeterminate = false;
                         _progressBar.Value = ev.Progress.Value;
                     }
-                    Write(ev.Text);
+                    string txt = ev.Text ?? "";
+                    bool throttle = (_cancelEvent.Phase != "committing") &&
+                                    (!ev.Progress.HasValue || ev.Progress.Value < 75.0) &&
+                                    (txt.StartsWith("正在下载", StringComparison.Ordinal) || txt.StartsWith("下载：", StringComparison.Ordinal));
+                    if (throttle)
+                    {
+                        double now = _mono.Elapsed.TotalSeconds;
+                        if (now - _lastDownloadLogSec < 1.5) continue;
+                        _lastDownloadLogSec = now;
+                    }
+                    Write(txt);
                 }
                 else if (ev.Kind == "error" || ev.Kind == "cancelled")
                 {
                     SetStatus(ev.Text);
                     Write(ev.Text);
                 }
+            }
+        }
+
+        public void DisposeResources()
+        {
+            try { _saveTimer.Stop(); } catch { }
+            try { _pollTimer.Stop(); } catch { }
+            if (_ownsCancelEvent && _cancelEvent != null)
+            {
+                try { _cancelEvent.Dispose(); } catch { }
             }
         }
 

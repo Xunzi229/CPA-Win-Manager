@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::{Client, StatusCode};
@@ -9,20 +10,33 @@ pub struct SearchResults {
     pub total: u64,
 }
 
+static CLIENT_CACHE: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
+
 fn client(proxy: &str) -> Result<Client, String> {
+    let key = proxy.trim().to_string();
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
     let mut builder = Client::builder()
-        .user_agent("CPA-Mac-Manager/1.5.14")
+        .user_agent(concat!("CPA-Mac-Manager/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .no_proxy();
-    if !proxy.trim().is_empty() {
-        let configured = reqwest::Proxy::all(proxy.trim())
+    if !key.is_empty() {
+        let configured = reqwest::Proxy::all(&key)
             .map_err(|_| "代理地址无效，请检查设置中的代理配置。".to_string())?;
         builder = builder.proxy(configured);
     }
-    builder
+    let built = builder
         .build()
-        .map_err(|_| "无法初始化 GitHub 搜索连接。".to_string())
+        .map_err(|_| "无法初始化 GitHub 搜索连接。".to_string())?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, built.clone());
+    }
+    Ok(built)
 }
 
 fn parse_results(payload: Value) -> Result<SearchResults, String> {
@@ -68,10 +82,14 @@ fn parse_results(payload: Value) -> Result<SearchResults, String> {
 }
 
 fn parse_web_results(page: &str) -> Result<SearchResults, String> {
-    let script = regex::Regex::new(
-        r#"(?s)<script\b[^>]*\bdata-target=["']react-app\.embeddedData["'][^>]*>(.*?)</script>"#,
-    )
-    .unwrap();
+    static SCRIPT_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static TAGS_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let script = SCRIPT_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?s)<script\b[^>]*\bdata-target=["']react-app\.embeddedData["'][^>]*>(.*?)</script>"#,
+        )
+        .unwrap()
+    });
     let embedded = script
         .captures(page)
         .and_then(|captures| captures.get(1))
@@ -94,7 +112,7 @@ fn parse_web_results(page: &str) -> Result<SearchResults, String> {
         .get("results")
         .and_then(Value::as_array)
         .ok_or("GitHub 网页搜索返回的数据格式无效。")?;
-    let tags = regex::Regex::new(r"<[^>]*>").unwrap();
+    let tags = TAGS_RE.get_or_init(|| regex::Regex::new(r"<[^>]*>").unwrap());
     let entries: Vec<_> = results
         .iter()
         .filter_map(|entry| {
@@ -267,7 +285,8 @@ mod tests {
         let request = server.join().unwrap().to_lowercase();
         assert!(request.contains("q=v2rayn+in%3aname"));
         assert!(request.contains("per_page=30"));
-        assert!(request.contains("user-agent: cpa-mac-manager/1.5.14"));
+        let expected_ua = concat!("user-agent: cpa-mac-manager/", env!("CARGO_PKG_VERSION"));
+        assert!(request.contains(expected_ua));
         assert!(request.contains("accept: application/vnd.github+json"));
         assert_eq!(results.items[0]["name"], "v2rayN");
         assert_eq!(results.total, 42);

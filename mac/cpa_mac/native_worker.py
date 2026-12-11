@@ -70,14 +70,21 @@ def trash_app(record, source):
         raise ValueError("只允许将用户 Applications 中的应用移至废纸篓。")
     if path == Path(source).resolve() or Path(source).resolve().is_relative_to(path):
         raise ValueError("不能卸载正在使用的管理器。")
-    for process in psutil.process_iter():
+    for process in psutil.process_iter(["pid", "name", "exe"]):
         try:
-            if Path(process.exe()).is_relative_to(path):
+            exe = process.info.get("exe") or process.exe()
+            if not exe:
+                continue
+            if Path(exe).resolve().is_relative_to(path):
                 raise ValueError("软件仍在运行，请正常退出后再卸载。")
         except (psutil.Error, OSError):
             continue
-    script = 'tell application "Finder" to delete POSIX file ' + json.dumps(str(path), ensure_ascii=False)
-    subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=True)
+    script = (
+        "on run argv\n"
+        '  tell application "Finder" to delete (POSIX file (item 1 of argv))\n'
+        "end run"
+    )
+    subprocess.run(["osascript", "-e", script, "--", str(path)], capture_output=True, text=True, check=True, timeout=30)
     return {"installed_id": "", "installed_name": "", "installed_version": "", "installed_dir": "",
             "local": "", "installed_auto_disabled": True, "update": bool(record.get("latest"))}
 
@@ -101,7 +108,7 @@ def project_status(config):
             cfg_path = home_conf if home_conf.exists() else brew_conf
             if cfg_path.is_file():
                 try:
-                    host, port = service.read_endpoint(cfg_path.parent, spec)
+                    host, port = service.read_endpoint(cfg_path.parent, {"key": "cli", "config": cfg_path.name})
                     value["endpoint"] = f"http://{host}:{port}/management.html"
                 except Exception:
                     value["endpoint"] = "http://127.0.0.1:8317/management.html"
@@ -152,8 +159,10 @@ def execute(request, output=emit, cancel=None):
             output({"type": "transfer", "transfer": transfer})
         return update
 
-    def downloaded(path):
-        output({"type": "download", "path": str(path), "sha256": github.file_sha256(path)})
+    def downloaded(path, sha256=None):
+        output({"type": "download", "path": str(path), "sha256": sha256 or github.file_sha256(path)})
+
+    downloaded._accepts_sha256 = True
 
     if scope == "system":
         if action == "version":
@@ -195,7 +204,7 @@ def execute(request, output=emit, cancel=None):
                 if action == "install":
                     service.install_cliproxyapi_brew(report, cancel)
                 local = service.cliproxyapi_local_version() or ""
-                latest = github.fetch_latest(spec["repo"], proxy, force=body.get("force", False))
+                latest = github.fetch_latest(spec["repo"], proxy, include_prerelease=prerelease, force=body.get("force", False))
                 status, is_running = service.cliproxyapi_service_status()
                 port_info = service.cliproxyapi_port_conflict()
                 value = {
@@ -215,7 +224,7 @@ def execute(request, output=emit, cancel=None):
                 service.update_cliproxyapi_github(spec, proxy, host_architecture(), report, cancel,
                                                   include_prerelease=prerelease, workers=workers, on_transfer=transfer_reporter("project", key))
                 local = service.cliproxyapi_local_version() or ""
-                latest = github.fetch_latest(spec["repo"], proxy, force=False)
+                latest = github.fetch_latest(spec["repo"], proxy, include_prerelease=prerelease, force=False)
                 status, is_running = service.cliproxyapi_service_status()
                 port_info = service.cliproxyapi_port_conflict()
                 value = {
@@ -352,20 +361,19 @@ def execute(request, output=emit, cancel=None):
             raise RuntimeError("任务已取消。")
         try:
             if action in ("check", "install", "upgrade_all"):
-                latest = github.fetch_latest(record["repository"], proxy, include_prerelease=prerelease,
-                                             force=body.get("force", False)) if action == "check" else None
+                latest = None
                 if action == "check":
                     try:
-                        if hasattr(github.fetch_latest, "mock_calls"):
-                            if latest:
-                                release_selection.get_release_cache().put(record["repository"], [latest], include_prerelease=prerelease)
-                                release_selection.get_release_cache().flush()
-                        else:
-                            release_selection.fetch_catalog(
-                                record["repository"], proxy, include_prerelease=prerelease,
-                                force=body.get("force", False))
+                        catalog = release_selection.fetch_catalog(
+                            record["repository"], proxy, include_prerelease=prerelease,
+                            force=body.get("force", False))
+                        if catalog:
+                            latest = catalog[0]
                     except Exception as error:
-                        report(None, f"{record['name']}：拉取历史版本提示：{error}")
+                        report(None, f"{record['name']}：拉取历史版本提示：{error}，尝试仅查询最新版本…")
+                        latest = github.fetch_latest(
+                            record["repository"], proxy, include_prerelease=prerelease,
+                            force=body.get("force", False))
                 selection = release_selection.latest_selection(record) if action == "check" else {}
                 release, asset = release_selection.resolve({**record, **selection}, mode, host_architecture(), proxy, prerelease,
                                                             force=body.get("force", False), latest=latest)
@@ -426,7 +434,23 @@ def main():
     if getattr(sys, "frozen", False):
         import certifi
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-    request = json.loads(sys.stdin.readline())
+
+    if "--persistent" in sys.argv[1:]:
+        while True:
+            raw = sys.stdin.readline()
+            if not raw:
+                break
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                request = json.loads(text)
+                result = execute(request, cancel=threading.Event())
+                emit({"type": "done", "result": result})
+            except Exception as error:
+                emit({"type": "done", "error": str(error)})
+        return
+
     cancelled = threading.Event()
 
     def read_cancel():
@@ -434,8 +458,12 @@ def main():
             if line.strip() == "cancel":
                 cancelled.set()
 
-    threading.Thread(target=read_cancel, daemon=True).start()
     try:
+        raw = sys.stdin.readline()
+        if not raw.strip():
+            raise ValueError("未收到有效的请求数据。")
+        request = json.loads(raw)
+        threading.Thread(target=read_cancel, daemon=True).start()
         result = execute(request, cancel=cancelled)
         emit({"type": "done", "result": result})
     except Exception as error:

@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build Windows ${{ matrix.arch }}
@@ -127,12 +131,12 @@ jobs:
         run: |
           set -euo pipefail
           ls -la dist/
-          test -f "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-amd64.zip"
-          test -f "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-arm64.zip"
-          test -f "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.dmg"
-          test -f "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.zip"
-          test -f "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.dmg"
-          test -f "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.zip"
+          test -s "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-amd64.zip"
+          test -s "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-arm64.zip"
+          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.dmg"
+          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.zip"
+          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.dmg"
+          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.zip"
           (cd dist && sha256sum ./*.zip ./*.dmg > SHA256SUMS.txt)
       - name: Publish release
         shell: bash

@@ -109,7 +109,7 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
   return {context, calls, requests, nodes, tabs, pills, intervals, body: context.document.body, documentListeners, windowListeners};
 }
 
-for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
+for (const relative of ["cpa_mac/ui/web"]) {
   test(`${relative}: 下载时显示长条，传输结束后立即收起`, async () => {
     const transfer = {mode: "portable", id: "a", received: 3 * 1048576, total: 4 * 1048576};
     const jobs = [
@@ -1056,7 +1056,7 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
       ]
     };
     const app = await loadFrontend(directory, true, fixtures);
-    assert.match(app.nodes["panel-package"].innerHTML, />7\.24\.9<\/a>/);
+    assert.match(app.nodes["panel-package"].innerHTML, />7\.24\.9<\/button>/);
     await app.context.openAssociateModal("v2rayn");
     assert.match(app.nodes["associate-table-body"].innerHTML, /<td>7\.24\.9<\/td>/);
     assert.match(app.nodes["associate-table-body"].innerHTML, /<td>未知<\/td>/);
@@ -1629,6 +1629,31 @@ for (const relative of ["tauri/src", "cpa_mac/ui/web"]) {
     assert.match(portHtml, /data-row-install="portable" data-id="port-uninstalled">安装<\/button>/);
     assert.match(portHtml, /btn-muted"[^>]*data-row-install="portable" data-id="port-current">重装<\/button>/);
     assert.match(portHtml, /btn-primary"[^>]*data-row-install="portable" data-id="port-outdated">升级<\/button>/);
+  });
+
+  test(`${relative}: safeHttpUrl 拒绝 javascript URL 且自检弹窗转义命令输出`, async () => {
+    const app = await loadFrontend(directory, true, {
+      invoke: async command => {
+        if (command === "macos_doctor") {
+          return {
+            mac_version: "15.0<img src=x onerror=alert(1)>",
+            is_apple_silicon: true,
+            free_disk_gb: 88,
+            ports: {
+              "8317": { command: "<script>alert(1)</script>" },
+              "18317": { status: "空闲可用" }
+            },
+            has_local_bin_in_path: true
+          };
+        }
+      }
+    });
+    assert.equal(app.context.safeHttpUrl("javascript:alert(1)"), "#");
+    assert.equal(app.context.safeHttpUrl("https://github.com/a/b"), "https://github.com/a/b");
+    await app.nodes["mac-doctor-btn"].listeners.click();
+    const html = app.nodes["doctor-modal-content"].innerHTML;
+    assert.doesNotMatch(html, /<script>|<img src=x/);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   });
 
 }

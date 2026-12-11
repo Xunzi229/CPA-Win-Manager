@@ -13,7 +13,6 @@ let refreshInProgress = false;
 let lastAutoRefreshTime = 0;
 let postInstallTimer = null;
 let postInstallCount = 0;
-let lastJobAction = "";
 let refreshGeneration = 0;
 const pendingServiceActions = {};
 const pendingButtonActions = new Map();
@@ -22,6 +21,14 @@ const batchCheckRows = { portable: new Set(), package: new Set() };
 const inlineReleases = {};
 const inlineAssets = {};
 const inlineLoading = {};
+const inlineFailedAt = {};
+const INLINE_PRELOAD_CONCURRENCY = 3;
+const INLINE_FAIL_BACKOFF_MS = 30000;
+const DEFAULT_WORKERS = 4;
+const MAX_LOG_LINES = 500;
+let cliPanelMarkup = "";
+let plusPanelMarkup = "";
+let portablePanelMarkup = "";
 let packagePanelMarkup = "";
 let savingInlineSelection = false;
 const tableSort = {
@@ -40,12 +47,19 @@ async function invokeNative(command, args = {}) {
   }
 }
 
+function safeHttpUrl(value) {
+  const text = String(value ?? "").trim();
+  if (!/^https?:\/\/[^\s"'<>]+$/i.test(text)) return "#";
+  return text;
+}
+
 async function openUrl(url) {
-  if (!url) return;
+  const safe = safeHttpUrl(url);
+  if (safe === "#") return;
   try {
-    await api("/api/open", {path: url});
+    await api("/api/open", {path: safe});
   } catch (_) {
-    window.open(url, "_blank");
+    window.open(safe, "_blank", "noopener,noreferrer");
   }
 }
 
@@ -208,6 +222,8 @@ function showMessage(message, type = null) {
   return Promise.resolve();
 }
 
+let activeConfirmFinish = null;
+
 function confirmAction(message, title = "操作确认") {
   if (typeof window !== "undefined" && window.__mockConfirm !== undefined) {
     return Promise.resolve(window.__mockConfirm);
@@ -216,6 +232,7 @@ function confirmAction(message, title = "操作确认") {
   if (!modal) {
     return Promise.resolve(typeof confirm === "function" ? confirm(message) : true);
   }
+  if (activeConfirmFinish) activeConfirmFinish(false);
 
   const msgEl = document.getElementById("confirm-modal-message");
   const titleEl = document.getElementById("confirm-modal-title");
@@ -246,6 +263,7 @@ function confirmAction(message, title = "操作确认") {
         document.removeEventListener("keydown", onKeyDown);
       }
       modal.classList.add("hidden");
+      if (activeConfirmFinish === finish) activeConfirmFinish = null;
     };
     const finish = result => {
       if (resolved) return;
@@ -253,6 +271,7 @@ function confirmAction(message, title = "操作确认") {
       cleanup();
       resolve(result);
     };
+    activeConfirmFinish = finish;
 
     const onKeyDown = event => {
       if (event.key === "Escape") {
@@ -276,19 +295,33 @@ function confirmAction(message, title = "操作确认") {
   });
 }
 
+let activePromptFinish = null;
+
 async function promptText(message, secret = false) {
   if (!usesNativeBridge) return prompt(message);
   const modal = document.getElementById("input-modal");
   const input = document.getElementById("input-modal-value");
+  if (activePromptFinish) activePromptFinish(null);
   document.getElementById("input-modal-message").textContent = message;
   input.value = "";
   input.type = secret ? "password" : "text";
   modal.classList.remove("hidden");
   input.focus();
   return new Promise(resolve => {
-    const done = value => { modal.classList.add("hidden"); resolve(value); };
+    let settled = false;
+    const done = value => {
+      if (settled) return;
+      settled = true;
+      modal.classList.add("hidden");
+      if (activePromptFinish === done) activePromptFinish = null;
+      resolve(value);
+    };
+    activePromptFinish = done;
     document.getElementById("input-modal-ok").onclick = () => done(input.value);
     document.getElementById("input-modal-cancel").onclick = () => done(null);
+    modal.onclick = event => {
+      if (event.target === modal) done(null);
+    };
     input.onkeydown = event => {
       if (event.key === "Enter") done(input.value);
       if (event.key === "Escape") done(null);
@@ -309,7 +342,13 @@ function logLine(msg) {
   const logEl = document.getElementById("log");
   if (!logEl) return;
   const time = new Date().toTimeString().split(" ")[0];
-  logEl.textContent += (logEl.textContent ? "\n" : "") + time + " " + msg;
+  const entry = time + " " + msg;
+  const current = logEl.textContent ? logEl.textContent.split("\n") : [];
+  current.push(entry);
+  if (current.length > MAX_LOG_LINES) {
+    current.splice(0, current.length - MAX_LOG_LINES);
+  }
+  logEl.textContent = current.join("\n");
   logEl.scrollTop = logEl.scrollHeight;
 }
 
@@ -478,7 +517,7 @@ function projectCard(key) {
       brewWarningHtml = `
         <div class="system-status-banner warning">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true" style="flex-shrink: 0;"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575ZM8 5.25a.75.75 0 0 0-.75.75v3.25a.75.75 0 0 0 1.5 0V6A.75.75 0 0 0 8 5.25Zm0 6a1 1 0 1 0 0 2 1 1 0 0 0 0-2Z"/></svg>
-          <span>未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：<a href="https://brew.sh" target="_blank" class="link-text">https://brew.sh</a></span>
+          <span>未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：<a href="https://brew.sh" target="_blank" rel="noopener noreferrer" class="link-text">https://brew.sh</a></span>
         </div>
       `;
     }
@@ -490,7 +529,7 @@ function projectCard(key) {
     return `
       <div class="info-line">
         <span class="info-label">项目主页：</span>
-        <a href="${esc(item.repo)}" target="_blank" class="link-text">${esc(item.repo)}</a>
+        <a href="${esc(safeHttpUrl(item.repo))}" target="_blank" rel="noopener noreferrer" class="link-text">${esc(item.repo)}</a>
       </div>
 
       ${brewWarningHtml}
@@ -541,7 +580,7 @@ function projectCard(key) {
   return `
     <div class="info-line">
       <span class="info-label">项目主页：</span>
-      <a href="${esc(item.repo)}" target="_blank" class="link-text">${esc(item.repo)}</a>
+      <a href="${esc(safeHttpUrl(item.repo))}" target="_blank" rel="noopener noreferrer" class="link-text">${esc(item.repo)}</a>
     </div>
 
     <div class="row-flex" style="margin: 10px 0;">
@@ -749,7 +788,7 @@ function portablePanel() {
         <td>
           <div class="row-repo-cell">
             <input type="text" id="repo-portable-${esc(row.id)}" class="table-input row-repo-input" data-row-repo="portable" data-id="${esc(row.id)}" value="${esc(row.repository)}" title="${esc(row.repository)}" placeholder="输入 GitHub 地址" spellcheck="false" autocomplete="off">
-            <a href="${esc(row.repository)}" target="_blank" rel="noopener noreferrer" class="link-btn repo-open-link" title="在浏览器中打开" tabindex="-1">↗</a>
+            <a href="${esc(safeHttpUrl(row.repository))}" target="_blank" rel="noopener noreferrer" class="link-btn repo-open-link" title="在浏览器中打开" tabindex="-1">↗</a>
           </div>
         </td>
         <td>${esc(row.local || "-")}</td>
@@ -837,10 +876,10 @@ function packagePanel() {
         <td>
           <div class="row-repo-cell">
             <input type="text" id="repo-package-${esc(row.id)}" class="table-input row-repo-input" data-row-repo="package" data-id="${esc(row.id)}" value="${esc(row.repository)}" title="${esc(row.repository)}" placeholder="输入 GitHub 地址" spellcheck="false" autocomplete="off">
-            <a href="${esc(row.repository)}" target="_blank" rel="noopener noreferrer" class="link-btn repo-open-link" title="在浏览器中打开" tabindex="-1">↗</a>
+            <a href="${esc(safeHttpUrl(row.repository))}" target="_blank" rel="noopener noreferrer" class="link-btn repo-open-link" title="在浏览器中打开" tabindex="-1">↗</a>
           </div>
         </td>
-        <td><a href="javascript:void(0)" class="link-text" data-associate-app="${esc(row.id)}">${esc(localVer)}</a></td>
+        <td><button type="button" class="link-text" data-associate-app="${esc(row.id)}">${esc(localVer)}</button></td>
         <td>
           <select id="pkg-version-${esc(row.id)}" class="table-select row-version-select" data-row-version="package" data-id="${esc(row.id)}" title="直接选择目标版本或跟随最新版">
             ${renderInlineVersionOptions(row)}
@@ -966,6 +1005,8 @@ function syncInlinePackageSelect(select, row) {
 
 async function preloadRowOptions(id, repository) {
   if (inlineLoading[id]) return;
+  const failedAt = inlineFailedAt[id];
+  if (failedAt && (Date.now() - failedAt) < INLINE_FAIL_BACKOFF_MS) return;
   inlineLoading[id] = true;
   try {
     if (!inlineReleases[id]) {
@@ -989,17 +1030,35 @@ async function preloadRowOptions(id, repository) {
         syncInlinePackageSelect(aSelect, row);
       }
     }
+    delete inlineFailedAt[id];
   } catch (_) {
+    inlineFailedAt[id] = Date.now();
   } finally {
     delete inlineLoading[id];
   }
 }
 
+let preloadQueueRunning = false;
 function preloadPackageOptions() {
-  if (!state?.packages || activeTab !== "package") return;
-  state.packages.forEach(row => {
-    preloadRowOptions(row.id, row.repository);
+  if (!state?.packages || activeTab !== "package" || preloadQueueRunning) return;
+  const now = Date.now();
+  const candidates = state.packages.filter(row => {
+    if (inlineLoading[row.id]) return false;
+    const failedAt = inlineFailedAt[row.id];
+    if (failedAt && (now - failedAt) < INLINE_FAIL_BACKOFF_MS) return false;
+    const tag = row.selected_tag || row.latest || "";
+    return !inlineReleases[row.id] || (tag && (!inlineAssets[row.id] || !inlineAssets[row.id][tag]));
   });
+  if (!candidates.length) return;
+  preloadQueueRunning = true;
+  const queue = candidates.slice();
+  const workers = Array.from({ length: Math.min(INLINE_PRELOAD_CONCURRENCY, queue.length) }, async () => {
+    while (queue.length && activeTab === "package") {
+      const row = queue.shift();
+      await preloadRowOptions(row.id, row.repository);
+    }
+  });
+  Promise.all(workers).finally(() => { preloadQueueRunning = false; });
 }
 
 async function handleInlineVersionChange(event) {
@@ -1123,6 +1182,7 @@ async function handleRowRepoChange(event) {
     delete inlineReleases[id];
     delete inlineAssets[id];
     delete inlineLoading[id];
+    delete inlineFailedAt[id];
     state = res;
     render();
     logLine(`[${mode === "portable" ? "免安装软件" : "安装向导软件"}] 已更新 GitHub 地址为：${newRepo}`);
@@ -1132,6 +1192,17 @@ async function handleRowRepoChange(event) {
   } finally {
     savingRowRepo = false;
   }
+}
+
+function renderCachedPanel(panelId, markup, cacheValue) {
+  if (markup === cacheValue) return cacheValue;
+  const panel = document.getElementById(panelId);
+  if (!panel) return cacheValue;
+  const scrollLeft = panel.querySelector?.(".table-container")?.scrollLeft || 0;
+  panel.innerHTML = markup;
+  const container = panel.querySelector?.(".table-container");
+  if (scrollLeft && container) container.scrollLeft = scrollLeft;
+  return markup;
 }
 
 function render() {
@@ -1174,9 +1245,9 @@ function render() {
     selectionEnd: activeRepoEl.selectionEnd,
   } : null;
 
-  document.getElementById("panel-cli").innerHTML = projectCard("cli");
-  document.getElementById("panel-plus").innerHTML = projectCard("plus");
-  document.getElementById("panel-portable").innerHTML = portablePanel();
+  cliPanelMarkup = renderCachedPanel("panel-cli", projectCard("cli"), cliPanelMarkup);
+  plusPanelMarkup = renderCachedPanel("panel-plus", projectCard("plus"), plusPanelMarkup);
+  portablePanelMarkup = renderCachedPanel("panel-portable", portablePanel(), portablePanelMarkup);
   renderPackagePanel();
 
   if (pkgInputValue !== null) {
@@ -1215,13 +1286,13 @@ function render() {
     document.getElementById("github-mirror").disabled = document.getElementById("github-source").value !== "custom";
   }
   document.getElementById("download-dir").value = state.download_directory || "";
-  document.getElementById("download-workers").value = state.download_workers || 8;
+  document.getElementById("download-workers").value = state.download_workers || DEFAULT_WORKERS;
   document.getElementById("prerelease-enabled").checked = Boolean(state.prerelease);
   applyVisibleTabs();
   if (activeTab === "package") preloadPackageOptions();
   document.getElementById("manager-current-ver").textContent = `管理器版本: v${state.version || '1.5.24'}`;
 
-  const curWorkers = state.download_workers || 8;
+  const curWorkers = state.download_workers || DEFAULT_WORKERS;
   document.querySelectorAll(".quick-pill").forEach(pill => {
     pill.classList.toggle("active", parseInt(pill.dataset.workers, 10) === curWorkers);
   });
@@ -1342,7 +1413,7 @@ function updateDownloadMeter(jobId, transfer) {
   container.classList.remove("hidden");
 }
 
-async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
+async function poll(jobId, onBeforeRefresh = null, onProgress = null, actionType = "") {
   const statusEl = document.getElementById("status-text");
   const cancelBtn = document.getElementById("cancel");
 
@@ -1387,7 +1458,7 @@ async function poll(jobId, onBeforeRefresh = null, onProgress = null) {
           if (activePollCount === 0) cancelBtn.classList.add("hidden");
           if (typeof onBeforeRefresh === "function") onBeforeRefresh();
           await refresh();
-          if (!job.error && lastJobAction === "install") {
+          if (!job.error && actionType === "install") {
             startPostInstallWatcher();
           }
           break;
@@ -1417,14 +1488,15 @@ async function openLibrary(mode) {
   setButtonDisabled(document.getElementById("library-open-page"), true);
 
   const select = document.getElementById("library-category-select");
-  select.innerHTML = '<option value="全部">全部</option>';
+  const options = ['<option value="全部">全部</option>'];
   if (state.categories) {
     state.categories.forEach(cat => {
       if (cat !== "全部") {
-        select.innerHTML += `<option value="${esc(cat)}">${esc(cat)}</option>`;
+        options.push(`<option value="${esc(cat)}">${esc(cat)}</option>`);
       }
     });
   }
+  select.innerHTML = options.join("");
 
   await queryLibrary();
 }
@@ -1465,7 +1537,7 @@ async function queryLibrary() {
         <tr data-lib-repo="${esc(item.repository)}" data-lib-name="${esc(item.name)}">
           <td><strong>${esc(item.name)}</strong></td>
           <td>${esc(item.description)}</td>
-          <td><a href="${esc(item.repository)}" target="_blank" class="link-text">${esc(item.repository)}</a></td>
+          <td><a href="${esc(safeHttpUrl(item.repository))}" target="_blank" rel="noopener noreferrer" class="link-text">${esc(item.repository)}</a></td>
           <td style="text-align: center;">${btn}</td>
         </tr>
       `;
@@ -1531,7 +1603,11 @@ function visibleTabs() {
 }
 
 function selectTab(key) {
-  document.querySelectorAll(".main-tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === key));
+  document.querySelectorAll(".main-tabs button").forEach(b => {
+    const isActive = b.dataset.tab === key;
+    b.classList.toggle("active", isActive);
+    b.setAttribute?.("aria-selected", isActive ? "true" : "false");
+  });
   activeTab = key;
   TAB_KEYS.forEach(tab => document.getElementById(`panel-${tab}`).classList.toggle("hidden", activeTab !== tab));
   if (activeTab === "plus" && usesNativeBridge) refreshAdminKey();
@@ -1577,7 +1653,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("download-workers").value = workers;
 
     try {
-      await api("/api/settings", {
+      const saved = await api("/api/settings", {
         proxy_enabled: document.getElementById("proxy-enabled").checked,
         proxy: document.getElementById("proxy-url").value.trim(),
         github_mirror: document.getElementById("github-mirror").value.trim(),
@@ -1591,11 +1667,18 @@ document.addEventListener("DOMContentLoaded", () => {
       if (state && state.prerelease !== newPre) {
         Object.keys(inlineReleases).forEach(k => delete inlineReleases[k]);
         Object.keys(inlineAssets).forEach(k => delete inlineAssets[k]);
+        Object.keys(inlineFailedAt).forEach(k => delete inlineFailedAt[k]);
       }
       const ind = document.getElementById("auto-save-indicator");
       ind.textContent = "已自动保存";
       ind.style.opacity = "1";
-      await refresh();
+      if (saved && saved.projects) {
+        ++refreshGeneration;
+        state = saved;
+        render();
+      } else {
+        await refresh();
+      }
     } catch (err) {
       document.getElementById("auto-save-indicator").textContent = "保存失败";
       logLine("保存设置失败：" + (err.message || String(err)));
@@ -1629,13 +1712,13 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   onBusyClick(document.getElementById("workers-minus"), () => {
-    let val = parseInt(document.getElementById("download-workers").value, 10) || 8;
+    let val = parseInt(document.getElementById("download-workers").value, 10) || DEFAULT_WORKERS;
     if (val > 1) val--;
     document.getElementById("download-workers").value = val;
     return autoSaveSettings();
   });
   onBusyClick(document.getElementById("workers-plus"), () => {
-    let val = parseInt(document.getElementById("download-workers").value, 10) || 8;
+    let val = parseInt(document.getElementById("download-workers").value, 10) || DEFAULT_WORKERS;
     if (val < 16) val++;
     document.getElementById("download-workers").value = val;
     return autoSaveSettings();
@@ -1673,7 +1756,7 @@ document.addEventListener("DOMContentLoaded", () => {
           logLine("已在系统默认浏览器中打开下载更新页面。");
         };
       } else {
-        msgEl.textContent = `已是最新版 (v${esc(res.current)})`;
+        msgEl.textContent = `已是最新版 (v${res.current || ""})`;
         upBtn.disabled = true;
       }
     } catch (err) {
@@ -1718,9 +1801,9 @@ document.addEventListener("DOMContentLoaded", () => {
         <div style="display: grid; grid-template-columns: 140px 1fr; row-gap: 8px; font-size: 13px;">
           <strong>操作系统：</strong> <span>macOS ${esc(doc.mac_version)}</span>
           <strong>芯片架构：</strong> <span>${doc.is_apple_silicon ? "Apple Silicon (arm64)" : "Intel (x86_64)"}</span>
-          <strong>磁盘空闲空间：</strong> <span>${doc.free_disk_gb} GB</span>
-          <strong>端口 8317：</strong> <span>${doc.ports["8317"].status || "已被 " + doc.ports["8317"].command + " 占用"}</span>
-          <strong>端口 18317：</strong> <span>${doc.ports["18317"].status || "已被 " + doc.ports["18317"].command + " 占用"}</span>
+          <strong>磁盘空闲空间：</strong> <span>${esc(doc.free_disk_gb)} GB</span>
+          <strong>端口 8317：</strong> <span>${esc(doc.ports?.["8317"]?.status || ("已被 " + (doc.ports?.["8317"]?.command || "其他程序") + " 占用"))}</span>
+          <strong>端口 18317：</strong> <span>${esc(doc.ports?.["18317"]?.status || ("已被 " + (doc.ports?.["18317"]?.command || "其他程序") + " 占用"))}</span>
           <strong>PATH 路径：</strong> <span>${doc.has_local_bin_in_path ? "已包含 ~/.local/bin" : "未包含"}</span>
         </div>
       `;
@@ -1794,7 +1877,13 @@ async function performClick(event) {
       if (!await confirmAction("确定清空当前服务的历史安装备份？清空后无法回滚旧版本。")) return;
       try {
         const res = await api(`/api/project/${key}/clear-backups`);
-        await refresh();
+        if (res && res.projects) {
+          ++refreshGeneration;
+          state = res;
+          render();
+        } else {
+          await refresh();
+        }
         showMessage(`已清理 ${res.deleted || 0} 个历史安装备份。`);
       } catch (err) { showMessage(err.message); }
       return;
@@ -1982,14 +2071,20 @@ async function performClick(event) {
   if (target.id === "associate-confirm-btn") {
     if (!associateTargetId) return;
     try {
-      await api("/api/software/package/bind-installed", {
+      const res = await api("/api/software/package/bind-installed", {
         id: associateTargetId,
         app_id: target.dataset.appId,
         app_name: target.dataset.appName,
         app_version: target.dataset.appVer,
         app_dir: target.dataset.appDir
       });
-      await refresh();
+      if (res && res.projects) {
+        ++refreshGeneration;
+        state = res;
+        render();
+      } else {
+        await refresh();
+      }
       document.getElementById("associate-modal").classList.add("hidden");
       logLine(`[关联已安装软件] 成功关联：${target.dataset.appName} (版本 ${target.dataset.appVer})`);
     } catch (err) { showMessage(err.message); }
@@ -1999,8 +2094,14 @@ async function performClick(event) {
   if (target.id === "associate-unbind-btn") {
     if (!associateTargetId) return;
     try {
-      await api("/api/software/package/unbind-installed", {id: associateTargetId});
-      await refresh();
+      const res = await api("/api/software/package/unbind-installed", {id: associateTargetId});
+      if (res && res.projects) {
+        ++refreshGeneration;
+        state = res;
+        render();
+      } else {
+        await refresh();
+      }
       document.getElementById("associate-modal").classList.add("hidden");
       logLine("[关联已安装软件] 已取消关联。");
     } catch (err) { showMessage(err.message); }
@@ -2010,11 +2111,11 @@ async function performClick(event) {
   if (target.dataset.rowCheck || target.dataset.rowInstall) {
     const rowMode = target.dataset.rowCheck || target.dataset.rowInstall;
     const rowAction = target.dataset.rowCheck ? "check" : "install";
-    lastJobAction = rowAction;
     const id = target.dataset.id;
     if (rowAction === "check") {
       delete inlineReleases[id];
       delete inlineAssets[id];
+      delete inlineFailedAt[id];
     }
     try {
       const data = await api(`/api/software/${rowMode}/${rowAction}`, {id, force: rowAction === "check"});
@@ -2022,7 +2123,7 @@ async function performClick(event) {
         await poll(data.job_id, rowAction === "check" ? () => {
           delete inlineReleases[id];
           delete inlineAssets[id];
-        } : null);
+        } : null, null, rowAction);
       }
       else await refresh();
     } catch (err) { showMessage(err.message); }
@@ -2054,9 +2155,9 @@ async function performClick(event) {
   if (target.dataset.checkAll) {
     const mode = target.dataset.checkAll;
     const pending = batchCheckRows[mode];
-    lastJobAction = "check";
     Object.keys(inlineReleases).forEach(k => delete inlineReleases[k]);
     Object.keys(inlineAssets).forEach(k => delete inlineAssets[k]);
+    Object.keys(inlineFailedAt).forEach(k => delete inlineFailedAt[k]);
     (state[mode === "portable" ? "portable" : "packages"] || []).forEach(row => pending.add(row.id));
     syncBatchCheckButtons();
     try {
@@ -2070,7 +2171,7 @@ async function performClick(event) {
           if (job.done) pending.clear();
           else job.checked_ids?.forEach(id => pending.delete(id));
           if (pending.size !== previousSize) syncBatchCheckButtons();
-        });
+        }, "check");
       }
     } catch (err) { showMessage(err.message); }
     finally {
@@ -2081,10 +2182,9 @@ async function performClick(event) {
   }
   if (target.dataset.upgradeAll) {
     const mode = target.dataset.upgradeAll;
-    lastJobAction = "install";
     try {
       const data = await api(`/api/software/${mode}/upgrade-all`, {});
-      if (data && data.job_id) await poll(data.job_id);
+      if (data && data.job_id) await poll(data.job_id, null, null, "install");
     } catch (err) { showMessage(err.message); }
     return;
   }
@@ -2209,7 +2309,23 @@ document.body.addEventListener("click", event => {
   if (!row) return;
   const mode = row.dataset.mode;
   selected[mode] = row.dataset.id;
-  render();
+  const tbody = row.parentElement;
+  if (tbody && typeof tbody.querySelectorAll === "function") {
+    tbody.querySelectorAll("tr[data-id]").forEach(tr => tr.classList?.toggle("selected", tr === row));
+    if (mode === "portable") {
+      const cur = (state?.portable || []).find(r => r.id === row.dataset.id);
+      const bottomRepo = document.getElementById("portable-edit-repo");
+      const bottomKeep = document.getElementById("portable-edit-keep");
+      const bottomAsset = document.getElementById("portable-edit-asset");
+      if (bottomRepo && cur) bottomRepo.value = cur.repository || "";
+      if (bottomKeep && cur) bottomKeep.value = cur.preserve || "";
+      if (bottomAsset && cur) bottomAsset.value = cur.asset || "";
+    }
+    portablePanelMarkup = "";
+    packagePanelMarkup = "";
+  } else {
+    render();
+  }
 });
 
 document.body.addEventListener("focusin", event => {
@@ -2307,11 +2423,6 @@ document.body.addEventListener("change", async event => {
   }
   if (target?.dataset?.rowAsset === "package") {
     await handleInlineAssetChange(event);
-    return;
-  }
-  if (target.id === "release-asset" && releaseEditor) {
-    document.getElementById("release-apply").disabled = !(target.value ?
-      releaseEditor.assets.some(asset => asset.name === target.value) : releaseEditor.recommended);
     return;
   }
   if (target.id === "portable-edit-repo" || target.id === "portable-edit-keep") {

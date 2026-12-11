@@ -34,7 +34,10 @@ def save_settings(payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(".settings-" + uuid.uuid4().hex + ".tmp")
     try:
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
         os.chmod(temporary, 0o600)
         os.replace(temporary, path)
         os.chmod(path, 0o600)

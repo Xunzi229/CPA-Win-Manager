@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -88,13 +89,25 @@ def get_brew_env() -> dict[str, str]:
     return env
 
 
+_brew_prefix_cache: dict[str, str] = {}
+
+
 def get_brew_prefix() -> str:
     brew = find_brew_executable()
     if brew:
+        cached = _brew_prefix_cache.get(brew)
+        if cached:
+            return cached
+        brew_path = Path(brew)
+        if brew_path.parent.name == "bin" and (brew_path.parent.parent / "Cellar").is_dir():
+            prefix = str(brew_path.parent.parent)
+            _brew_prefix_cache[brew] = prefix
+            return prefix
         try:
             res = subprocess.run([brew, "--prefix"], capture_output=True, text=True, env=get_brew_env(), timeout=5)
             prefix = res.stdout.strip()
             if res.returncode == 0 and prefix:
+                _brew_prefix_cache[brew] = prefix
                 return prefix
         except Exception:
             pass
@@ -331,19 +344,17 @@ def is_matching_cliproxyapi_process(pid: int, expected_paths: set[str] | None = 
     return False
 
 
-_last_cli_port_conflict: dict | None = None
+_cli_port_conflict_local = threading.local()
 
 
 def cliproxyapi_port_conflict() -> dict | None:
     """Check if the configured CLIProxyAPI port is occupied by another process."""
-    global _last_cli_port_conflict
-    return _last_cli_port_conflict
+    return getattr(_cli_port_conflict_local, "value", None)
 
 
 def cliproxyapi_service_status() -> tuple[str, bool]:
-    global _last_cli_port_conflict
     if not is_cliproxyapi_installed():
-        _last_cli_port_conflict = None
+        _cli_port_conflict_local.value = None
         return "未安装", False
 
     port = get_cliproxyapi_port()
@@ -353,12 +364,12 @@ def cliproxyapi_service_status() -> tuple[str, bool]:
     if listener:
         pid = listener["pid"]
         if is_matching_cliproxyapi_process(pid, expected_bins):
-            _last_cli_port_conflict = None
+            _cli_port_conflict_local.value = None
             return f"运行中（PID {pid}）", True
         else:
             loc = get_process_location_info(pid)
             path_str = loc["display"]
-            _last_cli_port_conflict = {
+            _cli_port_conflict_local.value = {
                 "port": port,
                 "pid": pid,
                 "command": listener.get("command", ""),
@@ -367,7 +378,7 @@ def cliproxyapi_service_status() -> tuple[str, bool]:
             }
             return f"未运行（端口 {port} 被其他程序占用：PID {pid}，{path_str}）", False
 
-    _last_cli_port_conflict = None
+    _cli_port_conflict_local.value = None
     pids = []
     for proc in psutil.process_iter(["pid", "name"]):
         try:
@@ -391,24 +402,32 @@ def install_cliproxyapi_brew(report, cancel=None) -> None:
     report(5, "正在通过 Homebrew 安装 cliproxyapi ...")
     cmd = [brew, "install", "cliproxyapi"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    for line in iter(proc.stdout.readline, ""):
-        if cancel and cancel.is_set():
-            proc.terminate()
-            raise RuntimeError("任务已取消。")
-        text = line.strip()
-        if text:
-            report(None, text)
-    proc.stdout.close()
-    code = proc.wait()
+    try:
+        for line in iter(proc.stdout.readline, ""):
+            if cancel and cancel.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                raise RuntimeError("任务已取消。")
+            text = line.strip()
+            if text:
+                report(None, text)
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+    code = proc.wait(timeout=600)
     if code != 0:
         raise RuntimeError(f"Homebrew 安装 cliproxyapi 失败 (退出码 {code})")
-    
+
     report(60, "配置配置文件路径及软链接 ...")
     brew_conf, home_conf = cliproxyapi_paths()
     home_dir = home_conf.parent
     home_dir.mkdir(parents=True, exist_ok=True)
 
-    subprocess.run([brew, "services", "stop", "cliproxyapi"], capture_output=True, env=env)
+    subprocess.run([brew, "services", "stop", "cliproxyapi"], capture_output=True, env=env, timeout=30)
 
     if brew_conf.is_file() and not brew_conf.is_symlink():
         if not home_conf.exists():
@@ -448,7 +467,7 @@ def install_cliproxyapi_brew(report, cancel=None) -> None:
         loc = get_process_location_info(listener["pid"])
         report(None, f"提示：端口 {port} 已被其他程序占用（PID {listener['pid']}，路径：{loc['display']}），跳过自动启动。请先停止占用端口的程序后再启动服务。")
     else:
-        res = subprocess.run([brew, "services", "start", "cliproxyapi"], capture_output=True, text=True, env=env)
+        res = subprocess.run([brew, "services", "start", "cliproxyapi"], capture_output=True, text=True, env=env, timeout=30)
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
             report(None, f"启动服务提示：{err}")
@@ -498,7 +517,7 @@ def control_cliproxyapi_brew(action: str, report) -> None:
                     pass
     action_cn = {"start": "启动", "stop": "停止", "restart": "重启"}[action]
     report(30, f"正在执行 brew services {action} cliproxyapi ...")
-    res = subprocess.run([brew, "services", action, "cliproxyapi"], capture_output=True, text=True, env=env)
+    res = subprocess.run([brew, "services", action, "cliproxyapi"], capture_output=True, text=True, env=env, timeout=30)
     if res.returncode != 0:
         err = (res.stderr or res.stdout).strip()
         raise RuntimeError(f"执行 brew services {action} 失败：{err}")
@@ -533,36 +552,43 @@ def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_pr
         return release["tag"]
     asset = github.choose_project_asset(release["assets"], spec, arch)
     version = release["tag"].removeprefix("v")
-    with tempfile.TemporaryDirectory(prefix="cpa-mac-") as temporary:
-        work = Path(temporary)
-        archive = work / "package.tar.gz"
-        github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
-        report(75, "正在解压安装包…")
-        stage = extract_archive(archive, work / "stage", asset["name"])
-        source = _payload_root(stage, spec["binary"]) / spec["binary"]
-        target = bin_dir / f"cliproxyapi-{version}"
-        report(85, "正在替换 Homebrew 中的 cliproxyapi：" + str(target))
-        _write_executable(target, lambda path: shutil.copy2(source, path))
-    result = subprocess.run([str(target), *spec["version_args"]], capture_output=True, text=True, timeout=15)
-    match = re.search(spec["version_pattern"], (result.stdout or "") + "\n" + (result.stderr or ""))
-    if not match or match.group(1).removeprefix("v") != version:
-        target.unlink(missing_ok=True)
-        raise RuntimeError("新版本程序校验失败，已保留原版本。")
-    wrapper = bin_dir / "cliproxyapi"
-    if wrapper.is_file() and not wrapper.read_bytes().startswith(b"#!"):
-        os.replace(wrapper, bin_dir / "cliproxyapi-brew")
-    config = prefix / "etc" / "cliproxyapi.conf"
-    script = f'#!/bin/sh\nexec "{target}" -config "{config}" "$@"\n'
-    _write_executable(wrapper, lambda path: path.write_text(script, encoding="utf-8"))
-    _, running = cliproxyapi_service_status()
-    if running:
-        report(92, "正在重启 CLIProxyAPI 服务…")
-        control_cliproxyapi_brew("restart", report)
-    for old in bin_dir.glob("cliproxyapi-*"):
-        if old != target and old.name != "cliproxyapi-brew":
-            old.unlink(missing_ok=True)
-    report(100, f"CLIProxyAPI 已更新到 {release['tag']}（GitHub 发布版）。")
-    return release["tag"]
+    with file_lock(bin_dir / "update.lock"):
+        with tempfile.TemporaryDirectory(prefix="cpa-mac-") as temporary:
+            work = Path(temporary)
+            archive = work / "package.tar.gz"
+            github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
+            report(75, "正在解压安装包…")
+            stage = extract_archive(archive, work / "stage", asset["name"])
+            source = _payload_root(stage, spec["binary"]) / spec["binary"]
+            target = bin_dir / f"cliproxyapi-{version}"
+            report(85, "正在替换 Homebrew 中的 cliproxyapi：" + str(target))
+            _write_executable(target, lambda path: shutil.copy2(source, path))
+            remove_quarantine(target)
+        result = subprocess.run([str(target), *spec["version_args"]], capture_output=True, text=True, timeout=15)
+        match = re.search(spec["version_pattern"], (result.stdout or "") + "\n" + (result.stderr or ""))
+        if not match or match.group(1).removeprefix("v") != version:
+            target.unlink(missing_ok=True)
+            raise RuntimeError("新版本程序校验失败，已保留原版本。")
+        wrapper = bin_dir / "cliproxyapi"
+        if wrapper.is_file():
+            with wrapper.open("rb") as handle:
+                is_script = handle.read(2) == b"#!"
+            if not is_script:
+                os.replace(wrapper, bin_dir / "cliproxyapi-brew")
+        config = prefix / "etc" / "cliproxyapi.conf"
+        def _sh_dq(val: Path) -> str:
+            return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        script = f'#!/bin/sh\nexec "{_sh_dq(target)}" -config "{_sh_dq(config)}" "$@"\n'
+        _write_executable(wrapper, lambda path: path.write_text(script, encoding="utf-8"))
+        _, running = cliproxyapi_service_status()
+        if running:
+            report(92, "正在重启 CLIProxyAPI 服务…")
+            control_cliproxyapi_brew("restart", report)
+        for old in bin_dir.glob("cliproxyapi-*"):
+            if old != target and old.name != "cliproxyapi-brew":
+                old.unlink(missing_ok=True)
+        report(100, f"CLIProxyAPI 已更新到 {release['tag']}（GitHub 发布版）。")
+        return release["tag"]
 
 
 def assert_install_directory(path, source_root):
@@ -578,8 +604,12 @@ def running_processes(root, binary_name):
     if not expected.is_file():
         return []
     found = []
-    for process in psutil.process_iter(["pid"]):
+    expected_name = binary_name.lower()
+    for process in psutil.process_iter(["pid", "name"]):
         try:
+            name = (process.info.get("name") or "").lower()
+            if name and name != expected_name and expected_name not in name:
+                continue
             exe = process.exe()
             if exe and os.path.samefile(exe, expected):
                 found.append(process)
@@ -690,7 +720,7 @@ def management_url(root, spec):
         brew_conf, home_conf = cliproxyapi_paths()
         cfg_path = home_conf if home_conf.exists() else brew_conf
         if cfg_path.is_file():
-            host, port = read_endpoint(cfg_path.parent, spec)
+            host, port = read_endpoint(cfg_path.parent, {"key": "cli", "config": cfg_path.name})
         else:
             host, port = "127.0.0.1", 8317
     else:

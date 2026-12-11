@@ -70,8 +70,11 @@ def unwrap(stage):
         return content
 
 
-def mark_executables(root):
-    files = [path for path in root.rglob("*") if path.is_file() and not path.is_symlink()]
+def mark_executables(root, candidates=None):
+    if candidates is None:
+        files = [path for path in root.rglob("*") if path.is_file() and not path.is_symlink()]
+    else:
+        files = [path for path in candidates if path.is_file() and not path.is_symlink()]
     for path in files:
         if path.stat().st_mode & 0o111:
             os.chmod(path, 0o755)
@@ -81,7 +84,7 @@ def mark_executables(root):
 
 
 def _extract_zip(archive, stage):
-    count = total = 0
+    count = total = actual_total = 0
     seen = set()
     with zipfile.ZipFile(archive) as package:
         for info in package.infolist():
@@ -101,6 +104,9 @@ def _extract_zip(archive, stage):
             target.parent.mkdir(parents=True, exist_ok=True)
             with package.open(info) as source, target.open("wb") as output:
                 while chunk := source.read(256 * 1024):
+                    actual_total += len(chunk)
+                    if actual_total > MAX_BYTES:
+                        raise RuntimeError("安装包文件数量或解压体积超过限制。")
                     output.write(chunk)
             mode = unix & 0o777
             if mode & 0o111:
@@ -110,7 +116,7 @@ def _extract_zip(archive, stage):
 
 
 def _extract_tar(archive, stage):
-    count = total = 0
+    count = total = actual_total = 0
     seen = set()
     with tarfile.open(archive, "r:*") as package:
         for entry in package:
@@ -134,6 +140,9 @@ def _extract_tar(archive, stage):
                 raise RuntimeError("无法读取压缩包文件：" + entry.name)
             with source, target.open("wb") as output:
                 while chunk := source.read(256 * 1024):
+                    actual_total += len(chunk)
+                    if actual_total > MAX_BYTES:
+                        raise RuntimeError("安装包文件数量或解压体积超过限制。")
                     output.write(chunk)
             if entry.mode & 0o111:
                 os.chmod(target, 0o755)

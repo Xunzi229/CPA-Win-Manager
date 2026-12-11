@@ -171,17 +171,6 @@ class InstallTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
-    def test_visible_tabs_default_and_preserve_saved_selection(self):
-        from unittest.mock import patch
-        from cpa_mac.state import load_data, save_data
-
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"CPA_MAC_HOME": temporary}):
-            data = load_data()
-            self.assertEqual(data["visible_tabs"], ["cli", "plus", "package"])
-            data["visible_tabs"] = ["portable"]
-            save_data(data)
-            self.assertEqual(load_data()["visible_tabs"], ["portable"])
-
     def test_roundtrip_is_private(self):
         with tempfile.TemporaryDirectory() as temporary:
             previous = os.environ.get("CPA_MAC_HOME")
@@ -214,69 +203,6 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(github.search_repositories("   "), ([], 0))
         with self.assertRaises(ValueError):
             github.search_repositories("a" * 257)
-
-    def test_saved_asset_name_round_trip(self):
-        from cpa_mac.state import load_data
-        previous = os.environ.get("CPA_MAC_HOME")
-        with tempfile.TemporaryDirectory() as temporary:
-            os.environ["CPA_MAC_HOME"] = temporary
-            try:
-                settings_store.save_settings({
-                    "cli": {"directory": str(Path(temporary) / "cli"), "latest": "1.2.3", "asset": "cli.tar.gz"},
-                    "portable": [{
-                        "id": "a", "name": "fd", "repository": "https://github.com/sharkdp/fd",
-                        "directory": str(Path(temporary) / "fd"), "latest": "v10.0.0", "asset": "fd.tar.gz",
-                    }],
-                })
-                data = load_data()
-                self.assertEqual(data["cli"]["asset"], "cli.tar.gz")
-                self.assertEqual(data["portable"][0]["asset"], "fd.tar.gz")
-            finally:
-                if previous is None:
-                    os.environ.pop("CPA_MAC_HOME", None)
-                else:
-                    os.environ["CPA_MAC_HOME"] = previous
-
-
-class WebTests(unittest.TestCase):
-    def test_page_lists_the_four_features(self):
-        import json as json_lib
-        import threading
-        import urllib.request
-        from unittest.mock import patch
-        from cpa_mac import webapp
-        from http.server import ThreadingHTTPServer
-
-        previous = os.environ.get("CPA_MAC_HOME")
-        with tempfile.TemporaryDirectory() as temporary:
-            os.environ["CPA_MAC_HOME"] = temporary
-            webapp.STORE = None
-            server = ThreadingHTTPServer(("127.0.0.1", 0), webapp.Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                url = f"http://127.0.0.1:{server.server_address[1]}/"
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                page = opener.open(url, timeout=15).read().decode()
-                self.assertIn("开源软件管理器", page)
-                self.assertIn("CLIProxyAPI", page)
-                self.assertIn("CPA-Manager-Plus", page)
-                self.assertIn("免安装软件", page)
-                self.assertIn("安装包", page)
-                with patch("cpa_mac.webapp.project_state", return_value={}):
-                    state = json_lib.loads(opener.open(url + "api/state", timeout=15).read().decode())
-                self.assertEqual(set(state["projects"]), {"cli", "plus"})
-                self.assertIn("fd", [item["name"] for item in state["catalog"]])
-                self.assertIn("打开页面", page)
-                self.assertIn("搜索 GitHub", page)
-                self.assertIn("取消", page)
-            finally:
-                server.shutdown()
-                webapp.STORE = None
-                if previous is None:
-                    os.environ.pop("CPA_MAC_HOME", None)
-                else:
-                    os.environ["CPA_MAC_HOME"] = previous
 
 
 class OptimizationTests(unittest.TestCase):
@@ -355,53 +281,6 @@ class OptimizationTests(unittest.TestCase):
             self.assertEqual(rel["assets"][0]["digest"], "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
 
         github.clear_release_cache()
-
-    def test_settings_api_workers_and_prerelease_roundtrip(self):
-        import json as json_lib
-        import threading
-        import urllib.request
-        from unittest.mock import patch
-        from cpa_mac import webapp
-        from http.server import ThreadingHTTPServer
-
-        previous = os.environ.get("CPA_MAC_HOME")
-        with tempfile.TemporaryDirectory() as temporary:
-            os.environ["CPA_MAC_HOME"] = temporary
-            webapp.STORE = None
-            server = ThreadingHTTPServer(("127.0.0.1", 0), webapp.Handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                url = f"http://127.0.0.1:{server.server_address[1]}/"
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                req_data = json_lib.dumps({
-                    "proxy_enabled": True,
-                    "proxy": "http://127.0.0.1:8888",
-                    "download_directory": temporary,
-                    "download_workers": 8,
-                    "prerelease": True
-                }).encode("utf-8")
-                req = urllib.request.Request(url + "api/settings", data=req_data, headers={"Content-Type": "application/json"})
-                with patch("cpa_mac.webapp.project_state", return_value={}):
-                    resp = json_lib.loads(opener.open(req, timeout=15).read().decode())
-                self.assertEqual(resp["download_workers"], 8)
-                self.assertTrue(resp["prerelease"])
-                self.assertTrue(resp["proxy_enabled"])
-                self.assertEqual(resp["proxy"], "http://127.0.0.1:8888")
-
-                # Verify persistence
-                loaded = webapp.get_store().data
-                self.assertEqual(loaded["download_workers"], 8)
-                self.assertTrue(loaded["prerelease"])
-            finally:
-                server.shutdown()
-                webapp.STORE = None
-                if previous is None:
-                    os.environ.pop("CPA_MAC_HOME", None)
-                else:
-                    os.environ["CPA_MAC_HOME"] = previous
-
-
 
 
 class EnhancedFeaturesTests(unittest.TestCase):
@@ -494,28 +373,6 @@ class EnhancedFeaturesTests(unittest.TestCase):
             # 非法文件名保护
             self.assertFalse(software.delete_package_file(folder, "../etc/passwd"))
 
-    def test_settings_export_and_import(self):
-        from cpa_mac import state
-        with tempfile.TemporaryDirectory() as temp:
-            prev = os.environ.get("CPA_MAC_HOME")
-            os.environ["CPA_MAC_HOME"] = temp
-            try:
-                exported = state.export_settings_json()
-                import json
-                data = json.loads(exported)
-                self.assertIn("download_workers", data)
-                self.assertIn("cli", data)
-                self.assertIn("plus", data)
-                data["download_workers"] = 12
-                state.import_settings_json(json.dumps(data))
-                reloaded = state.load_data()
-                self.assertEqual(reloaded["download_workers"], 12)
-            finally:
-                if prev is None:
-                    os.environ.pop("CPA_MAC_HOME", None)
-                else:
-                    os.environ["CPA_MAC_HOME"] = prev
-
     def test_catalog_categories_and_items(self):
         from cpa_mac.config import CATALOG, CATALOG_CATEGORIES
         self.assertIn("全部", CATALOG_CATEGORIES)
@@ -607,145 +464,6 @@ class MacOSNativeAdaptationTests(unittest.TestCase):
             self.assertEqual(apps[0]["version"], "2.4.1")
             self.assertEqual(apps[0]["id"], "com.test.mockapp")
             self.assertEqual(apps[0]["directory"], str(app_dir))
-
-    def test_five_hour_manager_update_throttling(self):
-        import time
-        from cpa_mac import webapp
-        store = webapp.Store()
-        store.data["manager_last_check"] = time.time() - 100 # Checked 100 seconds ago
-        store.data["manager_release"] = {
-            "current": webapp.SOURCE_VERSION,
-            "latest": webapp.SOURCE_VERSION,
-            "has_update": False,
-            "url": "https://example.com"
-        }
-        handler = webapp.Handler.__new__(webapp.Handler)
-        res = handler._post("/api/manager/check-update", {"force": False}, store)
-        self.assertTrue(res.get("cached"))
-        self.assertEqual(res["latest"], webapp.SOURCE_VERSION)
-
-    def test_visible_tabs_setting_requires_at_least_one_tab(self):
-        from cpa_mac import webapp
-        from cpa_mac.state import normalize_visible_tabs
-        self.assertEqual(normalize_visible_tabs(["package", "x", "cli"]), ["cli", "package"])
-        store = webapp.Store()
-        store.save = lambda: None
-        handler = webapp.Handler.__new__(webapp.Handler)
-        body = {"proxy_enabled": False, "proxy": "", "download_directory": "/tmp"}
-        handler._post("/api/settings", {**body, "visible_tabs": ["plus"]}, store)
-        self.assertEqual(store.data["visible_tabs"], ["plus"])
-        with self.assertRaises(ValueError):
-            handler._post("/api/settings", {**body, "visible_tabs": []}, store)
-        self.assertEqual(store.data["visible_tabs"], ["plus"])
-
-    def test_cached_manager_latest_is_compared_with_local_version(self):
-        import time
-        from cpa_mac import webapp
-        store = webapp.Store()
-        store.data["manager_last_check"] = time.time() - 100
-        handler = webapp.Handler.__new__(webapp.Handler)
-        for latest, expected in ((webapp.SOURCE_VERSION, False), ("999.0.0", True)):
-            with self.subTest(latest=latest):
-                store.data["manager_release"] = {"current": "0.0.1", "latest": latest,
-                                                 "has_update": not expected, "url": "https://example.com"}
-                res = handler._post("/api/manager/check-update", {"force": False}, store)
-                self.assertTrue(res.get("cached"))
-                self.assertEqual(res["current"], webapp.SOURCE_VERSION)
-                self.assertEqual(res["has_update"], expected)
-
-    def test_bind_and_unbind_installed_package(self):
-        from cpa_mac import webapp
-        store = webapp.Store()
-        store.data["packages"] = [{
-            "id": "test-pkg-1",
-            "name": "LocalSend",
-            "repository": "https://github.com/localsend/localsend",
-            "directory": "",
-            "preserve": "",
-            "latest": "1.18.2",
-            "asset": "localsend.dmg"
-        }]
-        handler = webapp.Handler.__new__(webapp.Handler)
-        # Bind
-        handler._post("/api/software/package/bind-installed", {
-            "id": "test-pkg-1",
-            "app_id": "com.localsend",
-            "app_name": "LocalSend",
-            "app_version": "1.18.0",
-            "app_dir": "/Applications/LocalSend.app"
-        }, store)
-        rec = store.data["packages"][0]
-        self.assertEqual(rec["installed_version"], "1.18.0")
-        state = webapp.software_state(rec, "package")
-        self.assertEqual(state["local"], "1.18.0")
-        self.assertTrue(state["update"]) # 1.18.0 < 1.18.2 -> update should be true
-
-        # Unbind
-        handler._post("/api/software/package/unbind-installed", {"id": "test-pkg-1"}, store)
-        self.assertEqual(store.data["packages"][0]["installed_version"], "")
-
-    def test_package_and_portable_repository_edit(self):
-        from cpa_mac import webapp
-        store = webapp.Store()
-        store.data["packages"] = [{
-            "id": "pkg-edit-1",
-            "name": "LocalSend",
-            "repository": "https://github.com/localsend/localsend",
-            "directory": "",
-            "preserve": "",
-            "latest": "1.18.2",
-            "asset": "localsend.dmg",
-            "selected_tag": "1.18.2",
-            "selected_asset": "localsend.dmg"
-        }, {
-            "id": "pkg-edit-2",
-            "name": "v2rayN",
-            "repository": "https://github.com/2dust/v2rayN",
-            "directory": "",
-            "preserve": "",
-            "latest": "",
-            "asset": ""
-        }]
-        handler = webapp.Handler.__new__(webapp.Handler)
-
-        # Edit package repository to a new repository
-        handler._post("/api/software/package/edit", {
-            "id": "pkg-edit-1",
-            "repository": "https://github.com/clash-verge-rev/clash-verge-rev"
-        }, store)
-        pkg = store.data["packages"][0]
-        self.assertEqual(pkg["repository"], "https://github.com/clash-verge-rev/clash-verge-rev")
-        self.assertEqual(pkg["name"], "clash-verge-rev")
-        self.assertEqual(pkg["latest"], "")
-        self.assertEqual(pkg["asset"], "")
-        self.assertEqual(pkg["selected_tag"], "")
-        self.assertEqual(pkg["selected_asset"], "")
-
-        # Duplicate repository is rejected
-        with self.assertRaises(ValueError):
-            handler._post("/api/software/package/edit", {
-                "id": "pkg-edit-1",
-                "repository": "https://github.com/2dust/v2rayN"
-            }, store)
-
-        # Portable repository edit
-        store.data["portable"] = [{
-            "id": "port-1",
-            "name": "ripgrep",
-            "repository": "https://github.com/BurntSushi/ripgrep",
-            "directory": "/tmp/rg",
-            "preserve": "config",
-            "latest": "14.1.0",
-            "asset": "rg.tar.gz"
-        }]
-        handler._post("/api/software/portable/edit", {
-            "id": "port-1",
-            "repository": "https://github.com/sharkdp/fd"
-        }, store)
-        port = store.data["portable"][0]
-        self.assertEqual(port["repository"], "https://github.com/sharkdp/fd")
-        self.assertEqual(port["name"], "fd")
-        self.assertEqual(port["latest"], "")
 
 
     def test_cliproxyapi_port_detection_and_conflict(self):
@@ -941,6 +659,47 @@ class StopBeforeInstallTests(unittest.TestCase):
                 software.install_package({"assets": []}, {"name": "Demo.pkg", "size": 3}, folder, "",
                                          lambda *args: None, open_installer=True, installed_dir=str(app))
             stop.assert_called_once_with(app)
+
+    def test_preserve_directory_protects_nested_files_and_existing_permissions(self):
+        from cpa_mac.backends import software
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "app"
+            content = Path(folder) / "stage"
+            (root / "config").mkdir(parents=True)
+            secret_cfg = root / "config" / "secret.yaml"
+            secret_cfg.write_text("keep-me", encoding="utf-8")
+            secret_cfg.chmod(0o600)
+            (content / "config").mkdir(parents=True)
+            (content / "config" / "secret.yaml").write_text("overwrite", encoding="utf-8")
+            (content / "tool").write_bytes(b"#!/bin/sh\n")
+            (content / "tool").chmod(0o755)
+            software._copy_tree(content, root, ["config"])
+            self.assertEqual(secret_cfg.read_text(encoding="utf-8"), "keep-me")
+            self.assertEqual(secret_cfg.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((root / "tool").read_bytes(), b"#!/bin/sh\n")
+
+    def test_archive_extract_rejects_forged_zip_bomb_actual_size(self):
+        import zipfile
+        from cpa_mac.core import archive
+        with tempfile.TemporaryDirectory() as folder:
+            zpath = Path(folder) / "bomb.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("big.txt", b"a" * 2048)
+            with patch.object(archive, "MAX_BYTES", 512):
+                with self.assertRaisesRegex(RuntimeError, "超过限制"):
+                    archive.extract_archive(zpath, Path(folder) / "stage", "bomb.zip")
+
+    def test_open_in_terminal_quotes_spaces_and_uses_argv(self):
+        from cpa_mac.core import macos
+        with tempfile.TemporaryDirectory() as folder:
+            spaced = Path(folder) / 'dir with "quotes" & space'
+            spaced.mkdir()
+            with patch("cpa_mac.core.macos.subprocess.run", return_value=MagicMock(returncode=0)) as run:
+                self.assertTrue(macos.open_in_terminal(spaced, "echo hi"))
+                args = run.call_args.args[0]
+                self.assertEqual(args[0], "osascript")
+                self.assertIn("--", args)
+                self.assertIn("cd '", args[-1])
 
 
 if __name__ == "__main__":

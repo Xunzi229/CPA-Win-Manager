@@ -21,8 +21,12 @@ fi
 
 # 1. 检查 Node.js 与 npm
 if command -v npm >/dev/null 2>&1; then
-    echo "==> [1/3] 正在安装 Node 依赖..."
-    npm ci --silent
+    if [[ ! -d "$SCRIPT_DIR/node_modules" || "${FORCE_NPM_CI:-0}" == "1" ]]; then
+        echo "==> [1/3] 正在安装 Node 依赖..."
+        npm ci --silent
+    else
+        echo "==> [1/3] 检测到 node_modules，跳过 npm ci (设置 FORCE_NPM_CI=1 可强制重装)..."
+    fi
 else
     echo "❌ 未检测到 npm，请先安装 Node.js 18+。"
     exit 1
@@ -35,7 +39,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 echo "==> 检测到 Cargo: $(cargo --version)"
 
-node --check "$SCRIPT_DIR/src/app.js"
+node --check "$SCRIPT_DIR/../cpa_mac/ui/web/app.js"
 node --test "$SCRIPT_DIR/../tests/test_mac_frontend.cjs"
 PYTHON="$SCRIPT_DIR/../.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
@@ -61,7 +65,7 @@ for name in ("app-version.json", "tauri-release.json"):
     (build / name).write_text(json.dumps({"version": version}), encoding="utf-8")
 print(f"构建版本：{version}")
 PY
-"$PYTHON" -m pip install -q psutil==7.2.2 PyYAML==6.0.3 pyinstaller certifi
+"$PYTHON" -m pip install -q psutil==7.2.2 PyYAML==6.0.3 pyinstaller==6.22.3 certifi==2026.7.22
 "$PYTHON" -m unittest discover -s "$SCRIPT_DIR/../tests" -p 'test_mac_*.py'
 "$PYTHON" -m PyInstaller --noconfirm --clean --onefile --console \
     --name cpa-native-worker --paths "$SCRIPT_DIR/.." \
@@ -74,6 +78,7 @@ cargo test --manifest-path "$SCRIPT_DIR/src-tauri/Cargo.toml" --lib
 
 # 3. 运行 Tauri 构建
 echo "==> [2/3] 正在执行 Tauri 原生应用构建与 DMG 打包..."
+rm -f "$SCRIPT_DIR"/src-tauri/target/release/bundle/dmg/*.dmg
 "$SCRIPT_DIR/node_modules/.bin/tauri" build --config "$SCRIPT_DIR/../build/tauri-release.json"
 
 echo "=========================================================="
@@ -84,5 +89,7 @@ if [[ -d "src-tauri/target/release/bundle/dmg" ]]; then
 fi
 if [[ -d "src-tauri/target/release/bundle/macos" ]]; then
     echo " • macOS 原生应用程序: src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
-    bash "$SCRIPT_DIR/../install_local_app.sh" "$SCRIPT_DIR/src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
+    if [[ "${SKIP_LOCAL_INSTALL:-0}" != "1" ]]; then
+        bash "$SCRIPT_DIR/../install_local_app.sh" "$SCRIPT_DIR/src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
+    fi
 fi

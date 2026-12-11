@@ -17,6 +17,7 @@ esac
 python3 -c 'import os, platform; assert platform.machine() == os.environ["PACKAGE_ARCH"], "Python 架构与 runner 不一致"'
 
 export APPLE_SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:--}"
+export SKIP_LOCAL_INSTALL=1
 bash "$SCRIPT_DIR/build.sh"
 
 BUNDLE_DIR="$SCRIPT_DIR/src-tauri/target/release/bundle"

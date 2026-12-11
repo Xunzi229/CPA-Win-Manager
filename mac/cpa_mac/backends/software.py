@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -57,7 +59,8 @@ def _copy_tree(content, root, preserve):
     copied = []
     for path in files:
         relative = path.relative_to(content)
-        if relative.as_posix().lower() in preserve or relative.parts[0].lower() == METADATA:
+        rel_lower = relative.as_posix().lower()
+        if rel_lower in preserve or any(rel_lower.startswith(p + "/") for p in preserve) or relative.parts[0].lower() == METADATA:
             continue
         if any(part == "__MACOSX" or part == ".DS_Store" for part in relative.parts):
             continue
@@ -66,10 +69,11 @@ def _copy_tree(content, root, preserve):
             raise RuntimeError("目标文件指向安装目录之外：" + relative.as_posix())
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+        remove_quarantine(target)
         copied.append(target)
     if not copied:
         raise RuntimeError("安装包没有可写入的文件。")
-    mark_executables(root)
+    mark_executables(root, candidates=copied)
 
 
 def install_portable(release, asset, directory, proxy, report, source_root, preserve="", cancel=None, workers=4, on_transfer=None):
@@ -94,6 +98,7 @@ def install_portable(release, asset, directory, proxy, report, source_root, pres
             target = root / filename
             shutil.copyfile(blob, target)
             os.chmod(target, 0o755)
+            remove_quarantine(target)
         record = {"repository": release["repository"], "tag": release["tag"], "asset": asset["name"],
                   "installed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
         path = root / METADATA
@@ -132,10 +137,16 @@ def install_package(release, asset, download_dir, proxy, report, cancel=None, wo
         temporary = Path(handle.name)
         handle.close()
         try:
-            github.download_verified(release, asset, temporary, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
+            actual_sha = github.download_verified(
+                release, asset, temporary, proxy, report, cancel,
+                workers=workers, on_transfer=on_transfer, expected_digest=expected,
+            )
             os.replace(temporary, destination)
             if downloaded:
-                downloaded(destination)
+                if getattr(downloaded, "_accepts_sha256", False):
+                    downloaded(destination, actual_sha)
+                else:
+                    downloaded(destination)
         finally:
             temporary.unlink(missing_ok=True)
     if not open_installer:
@@ -155,7 +166,7 @@ def install_package(release, asset, download_dir, proxy, report, cancel=None, wo
         if stopped:
             report(92, "已结束正在运行的程序：" + ", ".join(map(str, stopped)))
     report(95, "正在打开安装包…")
-    result = subprocess.run(["open", str(destination)], capture_output=True, text=True)
+    result = subprocess.run(["open", str(destination)], capture_output=True, text=True, timeout=30)
     if result.returncode:
         detail = (result.stderr or result.stdout or "").strip()
         raise RuntimeError("无法打开安装包" + (f"：{detail}" if detail else "。"))
@@ -178,7 +189,7 @@ def launch_software(directory):
         apps = [p for p in root.glob("**/*.app") if p.is_dir() and "__MACOSX" not in p.parts]
     if apps:
         app_path = apps[0]
-        res = subprocess.run(["open", str(app_path)], capture_output=True, text=True)
+        res = subprocess.run(["open", str(app_path)], capture_output=True, text=True, timeout=15)
         if res.returncode:
             raise RuntimeError(f"无法启动应用 {app_path.name}：{res.stderr or res.stdout}")
         return f"已启动应用程序：{app_path.name}"
@@ -196,16 +207,23 @@ def launch_software(directory):
 
     if binaries:
         target = binaries[0]
-        # 尝试在 macOS Terminal 中直接运行
-        script = f'tell application "Terminal" to do script "{target.resolve()}"'
-        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        # 尝试在 macOS Terminal 中安全运行
+        script = (
+            "on run argv\n"
+            '  tell application "Terminal"\n'
+            "    do script (item 1 of argv)\n"
+            "    activate\n"
+            "  end tell\n"
+            "end run"
+        )
+        res = subprocess.run(["osascript", "-e", script, "--", shlex.quote(str(target.resolve()))], capture_output=True, text=True, timeout=10)
         if res.returncode == 0:
             return f"已在终端中启动：{target.name}"
         # 回退：在访达中高亮定位
-        subprocess.run(["open", "-R", str(target)], check=False)
+        subprocess.run(["open", "-R", str(target)], check=False, timeout=10)
         return f"已在访达中定位：{target.name}"
 
-    subprocess.run(["open", str(root)], check=False)
+    subprocess.run(["open", str(root)], check=False, timeout=10)
     return f"已打开目录：{root.name}"
 
 
@@ -237,10 +255,9 @@ def clear_portable_backups(directory):
     root = Path(directory).expanduser().resolve()
     if not root.is_dir():
         return 0
-    import re
     deleted = 0
     for p in root.iterdir():
-        if p.is_dir() and re.fullmatch(r"\.install-backup-[0-9a-f]{32}", p.name):
+        if not p.is_symlink() and p.is_dir() and re.fullmatch(r"\.install-backup-[0-9a-f]{32}", p.name):
             try:
                 shutil.rmtree(p)
                 deleted += 1
@@ -254,8 +271,12 @@ def clear_portable_backups(directory):
 # ==============================================================================
 
 def install_dmg_to_applications(download_dir, asset_name, target_dir="/Applications", report=None):
+    if not asset_name or Path(asset_name).name != asset_name or asset_name in (".", "..") or "\\" in asset_name:
+        raise ValueError("安装包名称无效。")
     folder = Path(download_dir).expanduser().resolve()
     dmg_file = folder / asset_name
+    if dmg_file.is_symlink() or not dmg_file.resolve().is_relative_to(folder):
+        raise ValueError("安装包路径不安全。")
     if not dmg_file.is_file():
         raise FileNotFoundError(f"在下载目录中未找到镜像文件: {asset_name}")
     app_path = install_dmg_app(dmg_file, target_dir=target_dir, report=report)

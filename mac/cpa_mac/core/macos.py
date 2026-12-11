@@ -16,10 +16,12 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 
 import psutil
 
@@ -27,13 +29,21 @@ import psutil
 def notify(title: str, message: str, subtitle: str = "") -> bool:
     """Send a native macOS Notification Center banner via osascript."""
     try:
-        esc_title = title.replace('\\', '\\\\').replace('"', '\\"')
-        esc_msg = message.replace('\\', '\\\\').replace('"', '\\"')
-        esc_sub = subtitle.replace('\\', '\\\\').replace('"', '\\"')
-        cmd = f'display notification "{esc_msg}" with title "{esc_title}"'
-        if esc_sub:
-            cmd += f' subtitle "{esc_sub}"'
-        res = subprocess.run(["osascript", "-e", cmd], capture_output=True, timeout=5)
+        if subtitle:
+            script = (
+                "on run argv\n"
+                "  display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\n"
+                "end run"
+            )
+            args = [str(message), str(title), str(subtitle)]
+        else:
+            script = (
+                "on run argv\n"
+                "  display notification (item 1 of argv) with title (item 2 of argv)\n"
+                "end run"
+            )
+            args = [str(message), str(title)]
+        res = subprocess.run(["osascript", "-e", script, "--", *args], capture_output=True, timeout=5)
         return res.returncode == 0
     except Exception:
         return False
@@ -146,12 +156,12 @@ def install_launch_agent(
     }
 
     if is_launch_agent_loaded(label):
-        subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True)
+        subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, timeout=10)
 
     with open(plist_path, "wb") as f:
         plistlib.dump(plist_data, f)
 
-    subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True)
+    subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True, timeout=10)
     return plist_path
 
 
@@ -159,7 +169,7 @@ def uninstall_launch_agent(label: str) -> bool:
     """Unload and remove a macOS LaunchAgent plist."""
     plist_path = get_launch_agent_plist(label)
     if is_launch_agent_loaded(label):
-        subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True)
+        subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True, timeout=10)
     if plist_path.is_file():
         plist_path.unlink(missing_ok=True)
         return True
@@ -171,21 +181,27 @@ def reveal_in_finder(path: str | Path) -> bool:
     p = Path(path).expanduser().resolve()
     if not p.exists():
         return False
-    res = subprocess.run(["open", "-R", str(p)], capture_output=True)
+    res = subprocess.run(["open", "-R", str(p)], capture_output=True, timeout=10)
     return res.returncode == 0
 
 
 def open_in_terminal(directory: str | Path, command: str = "") -> bool:
-    """Open a new Terminal or iTerm2 window at the directory."""
+    """Open a new Terminal window at the directory safely using osascript argv."""
     d = Path(directory).expanduser().resolve()
     if not d.is_dir():
         return False
-    # If a specific command is supplied, execute it via AppleScript
+    shell_cmd = f"cd {shlex.quote(str(d))}"
     if command:
-        script = f'tell application "Terminal" to do script "cd {d} && {command}" activate'
-    else:
-        script = f'tell application "Terminal" to do script "cd {d}" activate'
-    res = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+        shell_cmd += f" && {command}"
+    script = (
+        "on run argv\n"
+        '  tell application "Terminal"\n'
+        "    do script (item 1 of argv)\n"
+        "    activate\n"
+        "  end tell\n"
+        "end run"
+    )
+    res = subprocess.run(["osascript", "-e", script, "--", shell_cmd], capture_output=True, timeout=5)
     return res.returncode == 0
 
 
@@ -273,9 +289,10 @@ def install_dmg_app(dmg_path: str | Path, target_dir: str | Path = "/Application
     try:
         if report:
             report(None, f"正在挂载磁盘镜像 {dmg.name}…")
-        # hdiutil attach -nobrowse -readonly -mountpoint <mount_point> <dmg>
+        # hdiutil attach -nobrowse -noautoopen -readonly -mountpoint <mount_point> <dmg>
         attach_res = subprocess.run(
-            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount_point), str(dmg)],
+            ["hdiutil", "attach", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", str(mount_point), str(dmg)],
+            input="Y\n",
             capture_output=True,
             text=True,
             timeout=30,
@@ -283,30 +300,49 @@ def install_dmg_app(dmg_path: str | Path, target_dir: str | Path = "/Application
         if attach_res.returncode != 0:
             raise RuntimeError(f"挂载 DMG 失败: {attach_res.stderr or attach_res.stdout}")
 
-        # 扫描挂载目录内的 .app 目录
-        apps = [p for p in mount_point.glob("*.app") if p.is_dir()]
+        # 扫描挂载目录内的 .app 目录（排除符号链接）
+        apps = [p for p in mount_point.glob("*.app") if p.is_dir() and not p.is_symlink()]
         if not apps:
-            apps = [p for p in mount_point.glob("**/*.app") if p.is_dir()]
+            apps = [p for p in mount_point.glob("**/*.app") if p.is_dir() and not p.is_symlink()]
         if not apps:
-            raise RuntimeError(f"未在 DMG 镜像中找到应用程序包 (.app)。")
+            raise RuntimeError("未在 DMG 镜像中找到应用程序包 (.app)。")
 
         app_src = apps[0]
         app_dst = target / app_src.name
+        staging_dst = target / f".{app_src.name}.staging-{uuid.uuid4().hex[:8]}"
+        backup_dst = target / f".{app_src.name}.backup-{uuid.uuid4().hex[:8]}"
 
         if report:
             report(None, f"正在安装 {app_src.name} 到 {target}…")
 
-        if app_dst.exists():
-            stopped = stop_directory_processes(app_dst)
-            if stopped and report:
-                report(None, "已结束正在运行的程序：" + ", ".join(map(str, stopped)))
-            shutil.rmtree(app_dst)
+        try:
+            # 先拷贝到同目录暂存路径，使用 macOS 原生 ditto 完整保留代码签名、权限与扩展属性
+            ditto_res = subprocess.run(["ditto", str(app_src), str(staging_dst)], capture_output=True, text=True, timeout=120)
+            if ditto_res.returncode != 0:
+                shutil.rmtree(staging_dst, ignore_errors=True)
+                shutil.copytree(app_src, staging_dst, symlinks=True)
 
-        # 使用 macOS 原生 ditto 完整保留代码签名、权限与扩展属性
-        ditto_res = subprocess.run(["ditto", str(app_src), str(app_dst)], capture_output=True, text=True, timeout=120)
-        if ditto_res.returncode != 0:
-            # 回退使用 copytree
-            shutil.copytree(app_src, app_dst, symlinks=True)
+            if app_dst.exists() or app_dst.is_symlink():
+                if not app_dst.is_symlink():
+                    stopped = stop_directory_processes(app_dst)
+                    if stopped and report:
+                        report(None, "已结束正在运行的程序：" + ", ".join(map(str, stopped)))
+                os.replace(app_dst, backup_dst)
+
+            os.replace(staging_dst, app_dst)
+            if backup_dst.exists() or backup_dst.is_symlink():
+                if backup_dst.is_symlink():
+                    backup_dst.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(backup_dst, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(staging_dst, ignore_errors=True)
+            if not app_dst.exists() and (backup_dst.exists() or backup_dst.is_symlink()):
+                try:
+                    os.replace(backup_dst, app_dst)
+                except OSError:
+                    pass
+            raise
 
         # 移除 Gatekeeper 隔离属性
         remove_quarantine(app_dst)
@@ -317,7 +353,10 @@ def install_dmg_app(dmg_path: str | Path, target_dir: str | Path = "/Application
         return app_dst
     finally:
         # 无论如何安全卸载挂载点
-        subprocess.run(["hdiutil", "detach", str(mount_point), "-force"], capture_output=True)
+        try:
+            subprocess.run(["hdiutil", "detach", str(mount_point), "-force"], capture_output=True, timeout=30)
+        except Exception:
+            pass
         shutil.rmtree(mount_point, ignore_errors=True)
 
 

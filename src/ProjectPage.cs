@@ -30,6 +30,7 @@ namespace CpaManager
         bool Persist(bool quiet);
         void TogglePause();
         void RequestStop();
+        void DisposeResources();
     }
 
     public sealed class ProjectPage : IManagerPage
@@ -47,6 +48,7 @@ namespace CpaManager
             public string Service;
             public string AdminKey;
             public string KeyError;
+            public string BackupText;
         }
 
         private readonly MainWindow _app;
@@ -60,6 +62,7 @@ namespace CpaManager
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _refreshTimer;
         private readonly DispatcherTimer _dailyTimer;
+        private DispatcherTimer _dailyRetryTimer;
 
         private readonly Grid _root;
         private readonly TextBox _folderEntry;
@@ -95,6 +98,7 @@ namespace CpaManager
         private string _remoteVersion;
         private bool _remoteCached = true;
         private string _adminKeyValue = "";
+        private string _backupButtonText = "清空安装备份";
         private double _lastDownloadLogSec = -10.0;
         private readonly Stopwatch _mono = Stopwatch.StartNew();
 
@@ -340,8 +344,16 @@ namespace CpaManager
             _pollTimer.Start();
 
             _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
-            _refreshTimer.Tick += delegate { TriggerSnapshot(); };
+            _refreshTimer.Tick += delegate
+            {
+                if (_app.IsClosing || _app.WindowState == WindowState.Minimized || !_root.IsVisible) return;
+                TriggerSnapshot();
+            };
             _refreshTimer.Start();
+            _root.IsVisibleChanged += delegate
+            {
+                if (_root.IsVisible && !_app.IsClosing) TriggerSnapshot();
+            };
             TriggerSnapshot();
 
             Write(string.Format(CultureInfo.InvariantCulture, "[{0}] 管理页面就绪，解压目录：{1}", _backend.DisplayName, TargetDirectory()));
@@ -360,8 +372,7 @@ namespace CpaManager
 
         private static void ApplyButtonStyle(Button btn, string resourceKey)
         {
-            object st = Application.Current != null ? Application.Current.TryFindResource(resourceKey) : null;
-            if (st is Style) btn.Style = (Style)st;
+            AppTheme.ApplyStyle(btn, resourceKey);
         }
 
         public string TargetDirectory()
@@ -424,6 +435,7 @@ namespace CpaManager
             _running = null;
             _localVersion = null;
             _adminKeyValue = "";
+            _backupButtonText = "清空安装备份";
             if (_adminKeyBox != null) _adminKeyBox.Text = "";
             Dictionary<string, object> latestMap = JsonUtil.GetDict(_app.ProjectProfiles[_key], "latest");
             _remoteVersion = JsonUtil.GetString(latestMap, TargetDirectory().ToLowerInvariant(), null);
@@ -435,6 +447,7 @@ namespace CpaManager
             _savedText.Text = "正在等待自动保存…";
             _saveTimer.Start();
             UpdateButtonStates();
+            TriggerSnapshot();
             Write(string.Format(CultureInfo.InvariantCulture, "[{0}] 解压目录变更：{1}", _backend.DisplayName, TargetDirectory()));
         }
 
@@ -466,7 +479,7 @@ namespace CpaManager
         private void UpdateButtonStates()
         {
             UpdateBadge();
-            _clearBackupBtn.Content = BackupManager.BackupButtonText(TargetDirectory(), "project", null);
+            _clearBackupBtn.Content = _backupButtonText;
             bool installed = File.Exists(IOPath.Combine(TargetDirectory(), _backend.Executable));
             bool available = VersionUtil.HasUpdate(_localVersion, _remoteVersion);
             _installBtn.Content = installed ? "升级" : "安装最新版";
@@ -601,6 +614,12 @@ namespace CpaManager
                 try { key = ProjectBackends.FindAdminKey(target); }
                 catch { keyError = "登录 Key 无法读取，可重新录入；服务控制仍可正常使用。"; }
             }
+            string backupText = "清空安装备份";
+            if (Directory.Exists(target))
+            {
+                try { backupText = BackupManager.BackupButtonText(target, "project", null); }
+                catch { }
+            }
             PageEvent ev = new PageEvent();
             ev.Kind = "snapshot";
             ev.Generation = generation;
@@ -609,12 +628,13 @@ namespace CpaManager
             ev.Local = version;
             ev.AdminKey = key;
             ev.KeyError = keyError;
+            ev.BackupText = backupText;
             return ev;
         }
 
         private void TriggerSnapshot()
         {
-            if (_busy || _checking) return;
+            if (_busy || _checking || _app.IsClosing) return;
             _checking = true;
             int gen = _generation;
             string target = TargetDirectory();
@@ -651,9 +671,14 @@ namespace CpaManager
             if (!_app.VisibleTabs.Contains(_key)) return;
             if (_busy)
             {
-                DispatcherTimer retry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-                retry.Tick += delegate { retry.Stop(); DailyCheck(); };
-                retry.Start();
+                if (_dailyRetryTimer != null) _dailyRetryTimer.Stop();
+                _dailyRetryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+                _dailyRetryTimer.Tick += delegate
+                {
+                    if (_dailyRetryTimer != null) _dailyRetryTimer.Stop();
+                    DailyCheck();
+                };
+                _dailyRetryTimer.Start();
                 return;
             }
             string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -721,7 +746,9 @@ namespace CpaManager
             _downloading = false;
             _generation++;
             int generation = _generation;
+            DownloadControl oldControl = _control;
             _control = new DownloadControl();
+            if (oldControl != null) { try { oldControl.Dispose(); } catch { } }
             DownloadControl control = _control;
             UpdateButtonStates();
             _progressBar.Value = 0;
@@ -826,6 +853,7 @@ namespace CpaManager
                         _adminKeyValue = ev.AdminKey ?? "";
                         if (_adminKeyBox != null) _adminKeyBox.Text = _adminKeyValue;
                         if (_key == "plus" && _keyNoticeText != null) _keyNoticeText.Text = ev.KeyError ?? "";
+                        if (!string.IsNullOrEmpty(ev.BackupText)) _backupButtonText = ev.BackupText;
                         UpdateButtonStates();
                         RefreshStaleCache();
                     }
@@ -876,12 +904,12 @@ namespace CpaManager
                                          msg.StartsWith("正在下载", StringComparison.Ordinal) ||
                                          msg.StartsWith("下载：", StringComparison.Ordinal) ||
                                          msg.StartsWith("使用 ", StringComparison.Ordinal);
-                    if (isTransferMsg && (!ev.Progress.HasValue || ev.Progress.Value < 72.0))
+                    if (isTransferMsg && _control.Phase != "committing" && (!ev.Progress.HasValue || ev.Progress.Value < 72.0))
                     {
                         _downloading = true;
                         _pauseBtn.Visibility = Visibility.Visible;
                     }
-                    else if (ev.Progress.HasValue && ev.Progress.Value >= 72.0)
+                    else if (_control.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 72.0))
                     {
                         _downloading = false;
                         _pauseBtn.Visibility = Visibility.Collapsed;
@@ -968,10 +996,19 @@ namespace CpaManager
             _app.WriteLog(text);
         }
 
+        public void DisposeResources()
+        {
+            try { _saveTimer.Stop(); } catch { }
+            try { _pollTimer.Stop(); } catch { }
+            try { _refreshTimer.Stop(); } catch { }
+            try { if (_dailyTimer != null) _dailyTimer.Stop(); } catch { }
+            try { if (_dailyRetryTimer != null) _dailyRetryTimer.Stop(); } catch { }
+            try { if (_control != null) _control.Dispose(); } catch { }
+        }
+
         private static void OpenUrl(string url)
         {
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch { }
+            AppTheme.SafeShellOpen(url);
         }
     }
 }

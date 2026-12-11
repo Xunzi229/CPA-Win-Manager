@@ -117,6 +117,8 @@ namespace CpaManager
             return downloadable ? (mirror + url) : url;
         }
 
+        private static readonly Regex SafeUrlUserInfoRegex = new Regex(@"(?i)(https?://)[^/@\s]+@", RegexOptions.Compiled);
+
         public static string SafeUrl(string value)
         {
             if (string.IsNullOrEmpty(value)) return "";
@@ -124,8 +126,9 @@ namespace CpaManager
             Uri uri;
             if (!Uri.TryCreate(candidate, UriKind.Absolute, out uri))
             {
-                int q = candidate.IndexOf('?');
-                return q >= 0 ? (candidate.Substring(0, q) + "?[已隐藏参数]") : candidate;
+                string sanitized = SafeUrlUserInfoRegex.Replace(candidate, "$1");
+                int q = sanitized.IndexOf('?');
+                return q >= 0 ? (sanitized.Substring(0, q) + "?[已隐藏参数]") : sanitized;
             }
             string host = uri.Host ?? "";
             if (host.Contains(":") && !host.StartsWith("[", StringComparison.Ordinal))
@@ -165,45 +168,66 @@ namespace CpaManager
         {
             NetworkRoute activeRoute = LoggedRoute(route, report);
             string mirror = activeRoute.GitHubMirror;
+            string reason = null;
+            Exception firstError = null;
             try
             {
                 return operation(activeRoute);
             }
             catch (HttpStatusException ex)
             {
-                if (string.IsNullOrEmpty(mirror) ||
-                    !ex.RequestUrl.StartsWith(mirror, StringComparison.OrdinalIgnoreCase) ||
-                    !FallbackStatusCodes.Contains(ex.StatusCode))
+                if (string.IsNullOrEmpty(mirror) || !FallbackStatusCodes.Contains(ex.StatusCode))
                 {
                     throw;
                 }
-                int code = ex.StatusCode;
-                string mirrorHost = "";
-                Uri mUri;
-                if (Uri.TryCreate(mirror, UriKind.Absolute, out mUri)) mirrorHost = mUri.Host;
-                if (report != null)
-                {
-                    report(null, string.Format(CultureInfo.InvariantCulture,
-                        "GitHub 镜像 {0} 返回 HTTP {1}，正在回退 GitHub 官方源（保留当前 HTTP/HTTPS 代理）…",
-                        mirrorHost, code));
-                }
-                NetworkRoute fallbackRoute = LoggedRoute(activeRoute.WithoutMirror(activeRoute.Report), report);
-                try
-                {
-                    return operation(fallbackRoute);
-                }
-                catch (HttpStatusException fallbackHttp)
-                {
-                    throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
-                        "镜像下载失败（HTTP {0}），回退 GitHub 官方源仍失败（HTTP {1}）。请检查网络代理或更换下载源。",
-                        code, fallbackHttp.StatusCode), fallbackHttp);
-                }
-                catch (WebException fallbackWeb)
-                {
-                    throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
-                        "镜像下载失败（HTTP {0}），回退 GitHub 官方源仍无法连接。请检查网络代理或更换下载源。",
-                        code), fallbackWeb);
-                }
+                reason = "HTTP " + ex.StatusCode.ToString(CultureInfo.InvariantCulture);
+                firstError = ex;
+            }
+            catch (WebException wex)
+            {
+                if (string.IsNullOrEmpty(mirror)) throw;
+                reason = wex.Status.ToString();
+                firstError = wex;
+            }
+            catch (IOException ioex)
+            {
+                if (string.IsNullOrEmpty(mirror)) throw;
+                reason = ioex.Message;
+                firstError = ioex;
+            }
+
+            string mirrorHost = "";
+            Uri mUri;
+            if (Uri.TryCreate(mirror, UriKind.Absolute, out mUri)) mirrorHost = mUri.Host;
+            if (report != null)
+            {
+                report(null, string.Format(CultureInfo.InvariantCulture,
+                    "GitHub 镜像 {0} 下载异常（{1}），正在回退 GitHub 官方源（保留当前 HTTP/HTTPS 代理）…",
+                    mirrorHost, reason));
+            }
+            NetworkRoute fallbackRoute = LoggedRoute(activeRoute.WithoutMirror(activeRoute.Report), report);
+            try
+            {
+                return operation(fallbackRoute);
+            }
+            catch (HttpStatusException fallbackHttp)
+            {
+                throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
+                    "镜像下载失败（{0}），回退 GitHub 官方源仍失败（HTTP {1}）。请检查网络代理或更换下载源。",
+                    reason, fallbackHttp.StatusCode), fallbackHttp);
+            }
+            catch (WebException fallbackWeb)
+            {
+                throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
+                    "镜像下载失败（{0}），回退 GitHub 官方源仍无法连接。请检查网络代理或更换下载源。",
+                    reason), fallbackWeb);
+            }
+            catch (Exception fallbackErr)
+            {
+                if (fallbackErr is DownloadCancelled || fallbackErr is InvalidOperationException) throw;
+                throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
+                    "镜像下载失败（{0}），回退 GitHub 官方源仍失败（{1}）。",
+                    reason, fallbackErr.Message), firstError);
             }
         }
     }
@@ -219,7 +243,15 @@ namespace CpaManager
         public HttpResponseWrapper(HttpWebResponse response, string finalUrl)
         {
             Response = response;
-            Stream = response.GetResponseStream();
+            try
+            {
+                Stream = response.GetResponseStream();
+            }
+            catch
+            {
+                try { response.Close(); } catch { }
+                throw;
+            }
             StatusCode = (int)response.StatusCode;
             FinalUrl = finalUrl;
         }
@@ -239,7 +271,14 @@ namespace CpaManager
         {
             try
             {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+                try
+                {
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+                }
+                catch
+                {
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                }
                 ServicePointManager.DefaultConnectionLimit = 64;
                 ServicePointManager.Expect100Continue = false;
             }
@@ -276,18 +315,31 @@ namespace CpaManager
 
         public static HttpResponseWrapper Open(string url, NetworkRoute route, string userAgent, Dictionary<string, string> headers, int timeoutMs)
         {
+            return Open(url, route, userAgent, headers, timeoutMs, null);
+        }
+
+        public static HttpResponseWrapper Open(string url, NetworkRoute route, string userAgent, Dictionary<string, string> headers, int timeoutMs, DownloadControl cancel)
+        {
             NetworkRoute r = route ?? new NetworkRoute("", "", false, null);
             WebProxy configuredProxy = ValidateProxy(r.Proxy);
-            string currentUrl = url;
-            string rewritten = GitHubMirrorUtil.MirrorUrl(url, r.GitHubMirror);
-            bool mirrored = rewritten != url;
-            currentUrl = rewritten;
+            string currentUrl = GitHubMirrorUtil.MirrorUrl(url, r.GitHubMirror);
 
             for (int redirectCount = 0; redirectCount < 10; redirectCount++)
             {
+                if (cancel != null) cancel.CheckCancel();
+                Uri reqUri;
+                if (!Uri.TryCreate(currentUrl, UriKind.Absolute, out reqUri) ||
+                    (!string.Equals(reqUri.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(reqUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)))
+                {
+                    throw new InvalidOperationException("拒绝非 HTTP/HTTPS 请求地址。");
+                }
+                bool mirrored = !string.IsNullOrEmpty(r.GitHubMirror) &&
+                    currentUrl.StartsWith(r.GitHubMirror, StringComparison.OrdinalIgnoreCase);
+
                 int reqId = Interlocked.Increment(ref _requestCounter);
                 Stopwatch sw = Stopwatch.StartNew();
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(currentUrl);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(reqUri);
                 req.Method = "GET";
                 req.UserAgent = string.IsNullOrEmpty(userAgent) ? "CLIProxyAPI-Updater/1.0" : userAgent;
                 req.AllowAutoRedirect = false;
@@ -307,11 +359,18 @@ namespace CpaManager
                         if (string.Equals(kv.Key, "Range", StringComparison.OrdinalIgnoreCase))
                         {
                             rangeHeader = kv.Value;
-                            Match rm = Regex.Match(kv.Value ?? "", @"^bytes=(\d+)-(\d+)$");
+                            Match rm = Regex.Match(kv.Value ?? "", @"^bytes=(\d+)-(\d*)$");
                             if (rm.Success)
                             {
-                                req.AddRange(long.Parse(rm.Groups[1].Value, CultureInfo.InvariantCulture),
-                                             long.Parse(rm.Groups[2].Value, CultureInfo.InvariantCulture));
+                                long rStart = long.Parse(rm.Groups[1].Value, CultureInfo.InvariantCulture);
+                                if (!string.IsNullOrEmpty(rm.Groups[2].Value))
+                                {
+                                    req.AddRange(rStart, long.Parse(rm.Groups[2].Value, CultureInfo.InvariantCulture));
+                                }
+                                else
+                                {
+                                    req.AddRange(rStart);
+                                }
                             }
                             else
                             {
@@ -340,6 +399,7 @@ namespace CpaManager
                 }
 
                 HttpWebResponse resp = null;
+                if (cancel != null) cancel.RegisterRequest(req);
                 try
                 {
                     resp = (HttpWebResponse)req.GetResponse();
@@ -384,6 +444,10 @@ namespace CpaManager
                         throw;
                     }
                 }
+                finally
+                {
+                    if (cancel != null) cancel.UnregisterRequest(req);
+                }
 
                 int status = (int)resp.StatusCode;
                 if (r.Report != null)
@@ -404,8 +468,17 @@ namespace CpaManager
                     {
                         throw new HttpStatusException(currentUrl, status, "Redirect without Location");
                     }
-                    Uri baseUri = new Uri(currentUrl);
-                    Uri nextUri = new Uri(baseUri, location);
+                    Uri nextUri = new Uri(reqUri, location);
+                    if (!string.Equals(nextUri.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(nextUri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("HTTP 重定向指向了不安全的协议。");
+                    }
+                    if (string.Equals(reqUri.Scheme, "https", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(nextUri.Scheme, "http", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("拒绝从 HTTPS 降级重定向到 HTTP。");
+                    }
                     currentUrl = nextUri.AbsoluteUri;
                     continue;
                 }
@@ -419,16 +492,41 @@ namespace CpaManager
         public static string ReadText(string url, NetworkRoute route, string userAgent)
         {
             string unusedFinalUrl;
-            return ReadText(url, route, userAgent, out unusedFinalUrl);
+            return ReadText(url, route, userAgent, out unusedFinalUrl, null);
+        }
+
+        public static string ReadText(string url, NetworkRoute route, string userAgent, DownloadControl cancel)
+        {
+            string unusedFinalUrl;
+            return ReadText(url, route, userAgent, out unusedFinalUrl, cancel);
         }
 
         public static string ReadText(string url, NetworkRoute route, string userAgent, out string finalUrl)
         {
-            using (HttpResponseWrapper resp = Open(url, route, userAgent, null, 45000))
+            return ReadText(url, route, userAgent, out finalUrl, null);
+        }
+
+        public static string ReadText(string url, NetworkRoute route, string userAgent, out string finalUrl, DownloadControl cancel)
+        {
+            const int MaxTextBytes = 32 * 1024 * 1024;
+            if (cancel != null) cancel.CheckCancel();
+            using (HttpResponseWrapper resp = Open(url, route, userAgent, null, 45000, cancel))
             using (MemoryStream ms = new MemoryStream())
             {
                 finalUrl = resp.FinalUrl;
-                resp.Stream.CopyTo(ms);
+                byte[] buf = new byte[65536];
+                int read;
+                long total = 0;
+                while ((read = resp.Stream.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (cancel != null) cancel.CheckCancel();
+                    total += read;
+                    if (total > MaxTextBytes)
+                    {
+                        throw new InvalidOperationException("响应文本体积超出安全限制（32 MB）。");
+                    }
+                    ms.Write(buf, 0, read);
+                }
                 byte[] bytes = ms.ToArray();
                 if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
                 {
@@ -509,7 +607,48 @@ namespace CpaManager
         private readonly ManualResetEventSlim _cancelled = new ManualResetEventSlim(false);
         private readonly ManualResetEventSlim _paused = new ManualResetEventSlim(false);
         private readonly object _phaseLock = new object();
+        private readonly object _reqLock = new object();
+        private readonly List<HttpWebRequest> _activeRequests = new List<HttpWebRequest>();
+        private volatile bool _isCancelled;
+        private volatile bool _isPaused;
+        private volatile bool _disposed;
         private string _phase = "running";
+
+        public void RegisterRequest(HttpWebRequest req)
+        {
+            if (req == null) return;
+            lock (_reqLock)
+            {
+                if (_isCancelled || _isPaused || _disposed)
+                {
+                    try { req.Abort(); } catch { }
+                    return;
+                }
+                _activeRequests.Add(req);
+            }
+        }
+
+        public void UnregisterRequest(HttpWebRequest req)
+        {
+            if (req == null) return;
+            lock (_reqLock)
+            {
+                _activeRequests.Remove(req);
+            }
+        }
+
+        private void AbortActiveRequests()
+        {
+            HttpWebRequest[] snapshot;
+            lock (_reqLock)
+            {
+                snapshot = _activeRequests.ToArray();
+            }
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                try { snapshot[i].Abort(); } catch { }
+            }
+        }
 
         public string Phase
         {
@@ -518,29 +657,46 @@ namespace CpaManager
 
         public bool IsCancelled
         {
-            get { return _cancelled.IsSet; }
+            get { return _isCancelled; }
         }
 
         public bool IsPaused
         {
-            get { return _paused.IsSet; }
+            get { return _isPaused; }
         }
 
         public void SetCancelled()
         {
-            _cancelled.Set();
-            _paused.Reset();
+            lock (_phaseLock)
+            {
+                _isCancelled = true;
+                _isPaused = false;
+                if (!_disposed)
+                {
+                    try { _cancelled.Set(); _paused.Reset(); } catch (ObjectDisposedException) { }
+                }
+            }
+            AbortActiveRequests();
         }
 
         public bool RequestCancel()
         {
+            bool accepted = false;
             lock (_phaseLock)
             {
-                if (_phase == "committing") return false;
-                _cancelled.Set();
-                _paused.Reset();
-                return true;
+                if (_phase != "committing")
+                {
+                    _isCancelled = true;
+                    _isPaused = false;
+                    if (!_disposed)
+                    {
+                        try { _cancelled.Set(); _paused.Reset(); } catch (ObjectDisposedException) { }
+                    }
+                    accepted = true;
+                }
             }
+            if (accepted) AbortActiveRequests();
+            return accepted;
         }
 
         public void BeginCommit()
@@ -548,11 +704,15 @@ namespace CpaManager
             CheckCancel();
             lock (_phaseLock)
             {
-                if (_cancelled.IsSet)
+                if (_isCancelled)
                 {
                     throw new DownloadCancelled("任务已取消，下载缓存已保留。");
                 }
-                _paused.Reset();
+                _isPaused = false;
+                if (!_disposed)
+                {
+                    try { _paused.Reset(); } catch (ObjectDisposedException) { }
+                }
                 _phase = "committing";
             }
         }
@@ -576,27 +736,42 @@ namespace CpaManager
 
         public void Pause()
         {
+            bool pausedNow = false;
             lock (_phaseLock)
             {
                 if (_phase != "committing")
                 {
-                    _paused.Set();
+                    _isPaused = true;
+                    if (!_disposed)
+                    {
+                        try { _paused.Set(); } catch (ObjectDisposedException) { }
+                    }
+                    pausedNow = true;
                 }
             }
+            if (pausedNow) AbortActiveRequests();
         }
 
         public void Resume()
         {
-            _paused.Reset();
+            lock (_phaseLock)
+            {
+                _isPaused = false;
+                if (!_disposed)
+                {
+                    try { _paused.Reset(); } catch (ObjectDisposedException) { }
+                }
+            }
         }
 
         public void CheckCancel()
         {
-            while (_paused.IsSet && !_cancelled.IsSet)
+            while (_isPaused && !_isCancelled && !_disposed)
             {
-                _cancelled.Wait(100);
+                try { _cancelled.Wait(100); }
+                catch (ObjectDisposedException) { break; }
             }
-            if (_cancelled.IsSet)
+            if (_isCancelled)
             {
                 throw new DownloadCancelled("下载已中断，缓存已保留；支持分段的附件可在下次继续下载。");
             }
@@ -604,8 +779,13 @@ namespace CpaManager
 
         public void Dispose()
         {
-            _cancelled.Dispose();
-            _paused.Dispose();
+            lock (_phaseLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _cancelled.Dispose(); } catch { }
+                try { _paused.Dispose(); } catch { }
+            }
         }
     }
 
@@ -642,7 +822,7 @@ namespace CpaManager
                 CheckCancel(cancel);
                 try
                 {
-                    return HttpEngine.Open(url, route, "CLIProxyAPI-Updater/1.0", headers, 10000);
+                    return HttpEngine.Open(url, route, "CLIProxyAPI-Updater/1.0", headers, 10000, cancel);
                 }
                 catch (HttpStatusException hex)
                 {
@@ -660,6 +840,7 @@ namespace CpaManager
                     if (!(ex is WebException) && !(ex is IOException)) throw;
                     if (attempt == 2) throw;
                 }
+                Thread.Sleep(attempt == 0 ? 300 : 800);
             }
             throw new InvalidOperationException("连接失败。");
         }
@@ -673,22 +854,25 @@ namespace CpaManager
             string cache = Path.Combine(effectiveCacheRoot, key);
             Directory.CreateDirectory(cache);
 
+            string resultSha;
             using (new UpdateLock(cache))
             {
                 bool ranged = false;
                 long total = 0;
                 string etag = "";
                 string modified = "";
+                HttpResponseWrapper directFullResponse = null;
 
                 Dictionary<string, string> probeHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 probeHeaders["Range"] = "bytes=0-0";
                 probeHeaders["Accept-Encoding"] = "identity";
 
-                using (HttpResponseWrapper resp = ConnectWithRetry(url, route, probeHeaders, cancel))
+                HttpResponseWrapper probeResp = ConnectWithRetry(url, route, probeHeaders, cancel);
+                try
                 {
-                    string cr = resp.Headers["Content-Range"] ?? "";
+                    string cr = probeResp.Headers["Content-Range"] ?? "";
                     Match m = Regex.Match(cr, @"^bytes 0-0/(\d+)$");
-                    ranged = resp.StatusCode == 206 && m.Success;
+                    ranged = probeResp.StatusCode == 206 && m.Success;
                     if (ranged)
                     {
                         total = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
@@ -696,15 +880,34 @@ namespace CpaManager
                     else
                     {
                         long cl;
-                        if (long.TryParse(resp.Headers["Content-Length"] ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out cl))
+                        if (long.TryParse(probeResp.Headers["Content-Length"] ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out cl))
                         {
                             total = cl;
                         }
+                        if (probeResp.StatusCode == 200)
+                        {
+                            directFullResponse = probeResp;
+                            probeResp = null;
+                        }
                     }
-                    etag = resp.Headers["ETag"] ?? "";
-                    modified = resp.Headers["Last-Modified"] ?? "";
+                    if (probeResp != null)
+                    {
+                        etag = probeResp.Headers["ETag"] ?? "";
+                        modified = probeResp.Headers["Last-Modified"] ?? "";
+                    }
+                    else if (directFullResponse != null)
+                    {
+                        etag = directFullResponse.Headers["ETag"] ?? "";
+                        modified = directFullResponse.Headers["Last-Modified"] ?? "";
+                    }
+                }
+                finally
+                {
+                    if (probeResp != null) probeResp.Dispose();
                 }
 
+                try
+                {
                 CheckCancel(cancel);
                 string validator = (!string.IsNullOrEmpty(etag) && !etag.StartsWith("W/", StringComparison.Ordinal)) ? etag : modified;
                 bool resumable = ranged && (!string.IsNullOrEmpty(validator) || !string.IsNullOrEmpty(id));
@@ -810,6 +1013,11 @@ namespace CpaManager
 
                 if (ranged)
                 {
+                    if (directFullResponse != null)
+                    {
+                        directFullResponse.Dispose();
+                        directFullResponse = null;
+                    }
                     reportProgress(0, amounts[0], true);
                     Task[] tasks = new Task[count];
                     Exception[] errors = new Exception[count];
@@ -838,7 +1046,7 @@ namespace CpaManager
 
                                     try
                                     {
-                                        using (HttpResponseWrapper resp = HttpEngine.Open(url, route, "CLIProxyAPI-Updater/1.0", h, 10000))
+                                        using (HttpResponseWrapper resp = HttpEngine.Open(url, route, "CLIProxyAPI-Updater/1.0", h, 10000, cancel))
                                         {
                                             string expectedCr = string.Format(CultureInfo.InvariantCulture, "bytes {0}-{1}/{2}", start + offset, end, total);
                                             if (resp.StatusCode != 206) throw new RangeUnsupportedException("服务器没有接受分段请求。");
@@ -891,6 +1099,7 @@ namespace CpaManager
                                         if (ex is DownloadCancelled || ex is RangeUnsupportedException || ex is InvalidOperationException) throw;
                                         if (attempt == 2) throw;
                                     }
+                                    Thread.Sleep(attempt == 0 ? 300 : 800);
                                 }
                                 throw new InvalidOperationException("分段下载失败。");
                             }
@@ -940,7 +1149,13 @@ namespace CpaManager
                     string singlePart = Path.Combine(cache, "single.part");
                     Dictionary<string, string> singleHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     singleHeaders["Accept-Encoding"] = "identity";
-                    using (HttpResponseWrapper resp = ConnectWithRetry(url, route, singleHeaders, cancel))
+                    HttpResponseWrapper resp = directFullResponse;
+                    directFullResponse = null;
+                    if (resp == null)
+                    {
+                        resp = ConnectWithRetry(url, route, singleHeaders, cancel);
+                    }
+                    using (resp)
                     using (FileStream output = new FileStream(singlePart, FileMode.Create, FileAccess.Write, FileShare.Read))
                     {
                         long cl;
@@ -996,9 +1211,29 @@ namespace CpaManager
                         }
                     }
                     sha.TransformFinalBlock(new byte[0], 0, 0);
-                    return FileSafety.BytesToHex(sha.Hash);
+                    resultSha = FileSafety.BytesToHex(sha.Hash);
+                }
+
+                for (int i = 0; i < partFiles.Count; i++)
+                {
+                    try { if (File.Exists(partFiles[i])) File.Delete(partFiles[i]); } catch { }
+                }
+                try { if (File.Exists(metadataPath)) File.Delete(metadataPath); } catch { }
+                }
+                finally
+                {
+                    if (directFullResponse != null) directFullResponse.Dispose();
                 }
             }
+            try
+            {
+                if (Directory.Exists(cache) && Directory.GetFiles(cache, "*.part").Length == 0)
+                {
+                    Directory.Delete(cache, true);
+                }
+            }
+            catch { }
+            return resultSha;
         }
 
         public static void Discard(string url, string identity, string cacheRoot)
@@ -1015,7 +1250,14 @@ namespace CpaManager
                 {
                     try { File.Delete(parts[i]); } catch { }
                 }
+                try
+                {
+                    string meta = Path.Combine(cache, "metadata.json");
+                    if (File.Exists(meta)) File.Delete(meta);
+                }
+                catch { }
             }
+            try { if (Directory.Exists(cache)) Directory.Delete(cache, true); } catch { }
         }
     }
 }

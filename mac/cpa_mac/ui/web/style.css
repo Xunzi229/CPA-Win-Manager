@@ -806,6 +806,14 @@ label.checkbox-label input[type="checkbox"] {
   font-weight: 500;
 }
 
+button.link-text {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+
 .link-text:hover {
   text-decoration: underline;
 }

@@ -149,7 +149,7 @@ class ReleaseSelectionTests(unittest.TestCase):
                 {"name": "DBX_0.6.78_arm64-portable.zip"},
             ]}
             events = []
-            with patch.object(github, "fetch_latest", return_value=latest), \
+            with patch.object(selection, "fetch_catalog", return_value=[latest]), \
                  patch.object(worker, "host_architecture", return_value="arm64"):
                 worker.execute(request, events.append)
             record = next(event["value"] for event in events if event["type"] == "record")
@@ -190,24 +190,6 @@ class ReleaseSelectionTests(unittest.TestCase):
         latest["assets"] = [asset for asset in latest["assets"] if asset["name"] != "DBX-v3.0.0-macos-arm64.zip"]
         _, asset = selection.resolve(record, "package", "arm64", latest=latest)
         self.assertEqual(asset["name"], "DBXDesktop-v3.0.0-macos-arm64.dmg")
-
-    def test_web_check_matches_and_persists_asset_preference(self):
-        from cpa_mac import webapp
-
-        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"CPA_MAC_HOME": directory}):
-            store = webapp.Store()
-            packages = self.request(Path(directory), "check")["config"]["packages"]
-            record = packages[0]
-            record["selected_asset"] = "tool-v2-macos-arm64.zip"
-            store.data["packages"] = packages
-            latest = {"tag": "v3", "assets": [{"name": "tool-v3-macos-arm64.dmg"}, {"name": "tool-v3-macos-arm64.zip"}]}
-            with patch.object(selection, "fetch_catalog", return_value=[latest]), \
-                 patch.object(webapp, "host_architecture", return_value="arm64"):
-                _, asset = webapp.check_record(store, "package", record, lambda *_: None)
-            self.assertEqual(asset["name"], "tool-v3-macos-arm64.zip")
-            saved = webapp.Store().data["packages"][0]
-            self.assertEqual(saved["preferred_asset"], "tool-v2-macos-arm64.zip")
-            self.assertEqual(saved["selected_tag"], "")
 
     def test_bulk_respects_pinned_release_and_skips_downgrade(self):
         with tempfile.TemporaryDirectory() as directory:

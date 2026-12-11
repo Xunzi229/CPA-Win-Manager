@@ -5,9 +5,7 @@
 #   ./build_mac.sh        -> 构建真正原生 macOS .app 应用程序包并生成 .dmg 镜像 (默认)
 #   ./build_mac.sh app    -> 仅构建原生 .app 应用程序包
 #   ./build_mac.sh dmg    -> 构建原生 .app 并制作 .dmg 安装盘映像
-#   ./build_mac.sh cli    -> 构建单文件独立命令行可执行文件
-#   ./build_mac.sh pyapp  -> 使用 Python/PyInstaller 构建应用包
-#   ./build_mac.sh all    -> 同时构建原生桌面 .app, .dmg 和 cli 独立二进制
+#   ./build_mac.sh tauri  -> 构建 Tauri 原生桌面应用 (.app 与 .dmg)
 # ==============================================================================
 
 set -euo pipefail
@@ -68,21 +66,6 @@ ensure_icons() {
     fi
 }
 
-ensure_python_venv() {
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "❌ 错误: 未检测到 python3。"
-        exit 1
-    fi
-    local VENV_DIR="$SCRIPT_DIR/.venv"
-    if [[ ! -d "$VENV_DIR" ]]; then
-        python3 -m venv "$VENV_DIR"
-    fi
-    # shellcheck source=/dev/null
-    source "$VENV_DIR/bin/activate"
-    pip install -q --upgrade pip
-    pip install -q -r "$SCRIPT_DIR/requirements.txt" pyinstaller
-}
-
 build_native_tauri() {
     ensure_icons
     echo "==> 正在使用原生工具链构建真正的 macOS 原生桌面应用程序 (绝不打开外部浏览器)..."
@@ -106,47 +89,12 @@ build_native_tauri() {
     fi
 }
 
-build_cli() {
-    ensure_icons
-    ensure_python_venv
-    echo "==> 正在构建独立命令行二进制 (cpa-mac-manager)..."
-    local ICON_ARG=()
-    if [[ -f "$ICNS_FILE" ]]; then
-        ICON_ARG=(--icon "$ICNS_FILE")
-    fi
-    pyinstaller --clean --noconfirm \
-                --onefile \
-                --console \
-                --name "cpa-mac-manager" \
-                "${ICON_ARG[@]}" \
-                manager.py
-    echo "✅ 命令行程序构建完成: $DIST_DIR/cpa-mac-manager"
-}
-
-build_pyapp() {
-    ensure_icons
-    ensure_python_venv
-    echo "==> 正在使用 Python/PyInstaller 构建应用包..."
-    pyinstaller --clean --noconfirm "$SCRIPT_DIR/CPA_Mac_Manager.spec"
-    echo "✅ Python 应用包构建成功: $DIST_DIR/CPA Mac Manager.app"
-}
-
 case "$TARGET" in
     app|dmg|tauri)
         build_native_tauri
         ;;
-    cli)
-        build_cli
-        ;;
-    pyapp)
-        build_pyapp
-        ;;
-    all)
-        build_native_tauri
-        build_cli
-        ;;
     *)
-        echo "❌ 未知构建目标: $TARGET (可选值: app, dmg, cli, pyapp, all)"
+        echo "❌ 未知构建目标: $TARGET (可选值: app, dmg, tauri)"
         exit 1
         ;;
 esac
@@ -162,9 +110,6 @@ fi
 if ls "$DIST_DIR"/*.dmg >/dev/null 2>&1; then
     echo " • 原生 DMG 磁盘镜像: $(ls -1 "$DIST_DIR"/*.dmg | head -n 1)"
     echo "   双击挂载后，可直接拖拽至 Applications 完成安装分发。"
-fi
-if [[ -f "$DIST_DIR/cpa-mac-manager" ]]; then
-    echo " • 单文件 CLI 二进制: $DIST_DIR/cpa-mac-manager"
 fi
 echo ""
 echo "💡 提示: 如果在 macOS 上打开时提示“已损坏”或“无法验证开发者”，"

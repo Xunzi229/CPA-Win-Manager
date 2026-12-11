@@ -181,10 +181,12 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
                 new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
                 new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
-                new KeyValuePair<string, Action>("PrereleaseSelectionAndComparison", TestPrereleaseSelectionAndComparison)
+                new KeyValuePair<string, Action>("PrereleaseSelectionAndComparison", TestPrereleaseSelectionAndComparison),
+                new KeyValuePair<string, Action>("CoreAndBackendHardening", TestCoreAndBackendHardening)
             };
 
             int passed = 0;
+            List<string> failures = new List<string>();
             for (int i = 0; i < tests.Count; i++)
             {
                 try
@@ -196,8 +198,15 @@ namespace CpaManager.Tests
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine("[FAIL] " + tests[i].Key + ": " + ex);
-                    return 1;
+                    failures.Add(tests[i].Key);
                 }
+            }
+            if (failures.Count > 0)
+            {
+                Console.Error.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                    "{0} suite(s) failed ({1}/{2} passed): {3}",
+                    failures.Count, passed, tests.Count, string.Join(", ", failures)));
+                return 1;
             }
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "All {0} C# test suites passed.", passed));
             return 0;
@@ -489,12 +498,24 @@ namespace CpaManager.Tests
                 Assert.Equal(1, deleted, "backup cleared");
                 Assert.IsFalse(Directory.Exists(b1), "backup dir deleted");
 
-                // Test full PortableBackend.Install + shared directory conflict detection
+                string zip2Path = Path.Combine(td.Path, "pkg-v2.zip");
+                using (ZipArchive z = ZipFile.Open(zip2Path, ZipArchiveMode.Create))
+                {
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/app.exe").Open())) sw.Write("BIN_V2");
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/config.txt").Open())) sw.Write("OVERWRITE_CFG");
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/data/keep.txt").Open())) sw.Write("OVERWRITE_DATA");
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/extra.txt").Open())) sw.Write("EXTRA");
+                }
+                byte[] zip1Bytes = File.ReadAllBytes(zipPath);
+                byte[] zip2Bytes = File.ReadAllBytes(zip2Path);
+
+                // Test full PortableBackend.Install + preserve subdir + shared directory conflict detection
                 using (MiniHttpServer srv = new MiniHttpServer(delegate(string path, Dictionary<string, string> headers, Stream s)
                 {
-                    byte[] zBytes = File.ReadAllBytes(zipPath);
+                    bool v2 = path != null && path.IndexOf("v2.zip", StringComparison.Ordinal) >= 0;
+                    byte[] zBytes = v2 ? zip2Bytes : zip1Bytes;
                     Dictionary<string, string> h = new Dictionary<string, string>();
-                    h["ETag"] = "\"zip-v1\"";
+                    h["ETag"] = v2 ? "\"zip-v2\"" : "\"zip-v1\"";
                     MiniHttpServer.WriteResponse(s, 200, "OK", h, zBytes);
                 }))
                 {
@@ -503,10 +524,60 @@ namespace CpaManager.Tests
                     try
                     {
                         string dlUrl = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/app.zip", srv.Port);
-                        // Use github-like asset entry via local server directly with DownloadEngine & PortableBackend
+                        string dlUrl2 = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/app-v2.zip", srv.Port);
                         string sharedTarget = Path.Combine(td.Path, "shared-app");
                         Directory.CreateDirectory(sharedTarget);
-                        File.WriteAllText(Path.Combine(sharedTarget, "keep.txt"), "user-data");
+                        Directory.CreateDirectory(Path.Combine(sharedTarget, "data"));
+                        File.WriteAllText(Path.Combine(sharedTarget, "data", "keep.txt"), "user-subdir-data");
+
+                        Dictionary<string, object> asset1 = new Dictionary<string, object>
+                        {
+                            { "name", "app.zip" },
+                            { "url", dlUrl },
+                            { "size", (long)zip1Bytes.Length },
+                            { "digest", "sha256:" + FileSafety.Sha256Hex(zip1Bytes) }
+                        };
+                        Dictionary<string, object> rel1 = new Dictionary<string, object>
+                        {
+                            { "repository", repo },
+                            { "tag", "v1.0.0" },
+                            { "assets", new List<object> { asset1 } }
+                        };
+                        PortableBackend.Install(rel1, asset1, sharedTarget, "config.txt;data", new NetworkRoute("", "", false, null), null, null, 1);
+                        Assert.Equal("NEW_BIN", File.ReadAllText(Path.Combine(sharedTarget, "app.exe"), Encoding.UTF8), "portable v1 installed");
+                        Assert.Equal("user-subdir-data", File.ReadAllText(Path.Combine(sharedTarget, "data", "keep.txt"), Encoding.UTF8), "portable preserve subdir");
+
+                        Dictionary<string, object> asset2 = new Dictionary<string, object>
+                        {
+                            { "name", "app-v2.zip" },
+                            { "url", dlUrl2 },
+                            { "size", (long)zip2Bytes.Length },
+                            { "digest", "sha256:" + FileSafety.Sha256Hex(zip2Bytes) }
+                        };
+                        Dictionary<string, object> rel2 = new Dictionary<string, object>
+                        {
+                            { "repository", repo },
+                            { "tag", "v2.0.0" },
+                            { "assets", new List<object> { asset2 } }
+                        };
+                        PortableBackend.Install(rel2, asset2, sharedTarget, "config.txt;data", new NetworkRoute("", "", false, null), null, null, 1);
+                        Assert.Equal("BIN_V2", File.ReadAllText(Path.Combine(sharedTarget, "app.exe"), Encoding.UTF8), "portable upgrade updated exe");
+                        Assert.Equal("EXTRA", File.ReadAllText(Path.Combine(sharedTarget, "extra.txt"), Encoding.UTF8), "portable upgrade added extra");
+                        Assert.Equal("NEW_CFG", File.ReadAllText(Path.Combine(sharedTarget, "config.txt"), Encoding.UTF8), "portable upgrade preserved config");
+                        Assert.Equal("user-subdir-data", File.ReadAllText(Path.Combine(sharedTarget, "data", "keep.txt"), Encoding.UTF8), "portable upgrade preserved subdir");
+
+                        string conflictRepo = "https://github.com/other/conflict";
+                        Dictionary<string, object> conflictRel = new Dictionary<string, object>
+                        {
+                            { "repository", conflictRepo },
+                            { "tag", "v1.0.0" },
+                            { "assets", new List<object> { asset1 } }
+                        };
+                        Assert.Throws(typeof(InvalidOperationException), delegate
+                        {
+                            PortableBackend.Install(conflictRel, asset1, sharedTarget, "", new NetworkRoute("", "", false, null), null, null, 1);
+                        }, "shared dir conflict rejected");
+                        Assert.Equal("BIN_V2", File.ReadAllText(Path.Combine(sharedTarget, "app.exe"), Encoding.UTF8), "existing owner exe intact after conflict");
                         // Verify CLI config initialization
                         string cliDir = Path.Combine(td.Path, "cli-dir");
                         Directory.CreateDirectory(cliDir);
@@ -961,6 +1032,70 @@ namespace CpaManager.Tests
             Assert.Equal(Visibility.Collapsed, row.PreviewBadgeVisibility, "preview badge hidden initially");
             row.IsPreview = true;
             Assert.Equal(Visibility.Visible, row.PreviewBadgeVisibility, "preview badge visible when IsPreview=true");
+        }
+
+        private static void TestCoreAndBackendHardening()
+        {
+            // 1. ProcessRunner timeout
+            string stdout, stderr;
+            bool timedOut;
+            int code = ProcessRunner.Run("cmd.exe", "/c \"ping -n 6 127.0.0.1 >nul\"", Path.GetTempPath(), 250, Encoding.UTF8, out stdout, out stderr, out timedOut);
+            Assert.IsTrue(timedOut, "ProcessRunner reports timeout");
+            Assert.Equal(-1, code, "ProcessRunner timeout exit code -1");
+
+            // 2. FileSafety.GetFinalPath multi-level non-existent subdirectories
+            using (TempDir td = new TempDir())
+            {
+                string deepPath = Path.Combine(td.Path, "sub1", "sub2", "leaf.txt");
+                string resolvedRoot = FileSafety.GetFinalPath(td.Path);
+                string resolvedDeep = FileSafety.GetFinalPath(deepPath);
+                Assert.IsTrue(FileSafety.IsWithinRoot(resolvedRoot, resolvedDeep), "multi-level missing path within root");
+                Assert.IsTrue(resolvedDeep.EndsWith("sub1\\sub2\\leaf.txt", StringComparison.OrdinalIgnoreCase), "multi-level tail preserved");
+
+                // 3. ZipExtractHelper actual extracted byte limit
+                string bigZip = Path.Combine(td.Path, "big.zip");
+                using (ZipArchive z = ZipFile.Open(bigZip, ZipArchiveMode.Create))
+                {
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("large.txt").Open()))
+                    {
+                        sw.Write(new string('X', 4096));
+                    }
+                }
+                string extractStage = Path.Combine(td.Path, "extract");
+                Directory.CreateDirectory(extractStage);
+                Assert.Throws(typeof(InvalidOperationException), delegate
+                {
+                    ZipExtractHelper.ExtractZip(bigZip, extractStage, 100, 1024);
+                }, "actual byte limit enforced");
+
+                // 4. ReadInstalledMetadata software url/repo fallback
+                string repoUrl = "https://github.com/owner/fallback-app";
+                string metaContent = "{\"software\":{\"entry1\":{\"url\":\"" + repoUrl + "\",\"version\":\"v1.2.3\"}}}";
+                File.WriteAllText(Path.Combine(td.Path, PortableBackend.MetadataFilename), metaContent, Encoding.UTF8);
+                Dictionary<string, string> metaRead = PortableBackend.ReadInstalledMetadata(td.Path, null);
+                Assert.IsTrue(metaRead != null && metaRead["version"] == "v1.2.3", "SoftwareRecords fallback reads url");
+
+                // 5. BackupManager static regex matching
+                string bValid = Path.Combine(td.Path, BackupManager.PortableBackupPrefix(repoUrl) + Guid.NewGuid().ToString("N"));
+                string bInvalid = Path.Combine(td.Path, BackupManager.PortableBackupPrefix(repoUrl) + "not-hex");
+                Directory.CreateDirectory(bValid);
+                Directory.CreateDirectory(bInvalid);
+                List<string> foundBackups = BackupManager.BackupDirectories(td.Path, "portable", repoUrl, false);
+                Assert.Equal(1, foundBackups.Count, "static regex matches valid 32-hex portable backup only");
+            }
+
+            // 6. JsonUtil depth guard & YAML edge cases
+            string deepJson = new string('[', 80) + "1" + new string(']', 80);
+            Assert.Throws(typeof(InvalidOperationException), delegate
+            {
+                JsonUtil.Parse(deepJson);
+            }, "JsonParser rejects excessive nesting");
+
+            string yamlHost;
+            int yamlPort;
+            JsonUtil.ParseSimpleCliYaml("server:\n  host: \"127.0.0.1\"\n  port: 8317\n", out yamlHost, out yamlPort);
+            Assert.Equal("127.0.0.1", yamlHost, "quoted yaml host");
+            Assert.Equal(8317, yamlPort, "nested yaml port");
         }
     }
 }

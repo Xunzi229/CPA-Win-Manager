@@ -79,43 +79,25 @@ namespace CpaManager
             if (!File.Exists(exe)) return null;
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo(exe, cfg.Key == "cli" ? "--help" : "--version");
-                psi.WorkingDirectory = root;
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
-                using (Process p = Process.Start(psi))
+                string stdout;
+                string stderr;
+                bool timedOut;
+                int exitCode = ProcessRunner.Run(exe, cfg.Key == "cli" ? "--help" : "--version", root, 10000, Encoding.UTF8, out stdout, out stderr, out timedOut);
+                if (timedOut) return null;
+                if (cfg.Key == "cli")
                 {
-                    string stdout = "";
-                    string stderr = "";
-                    Thread errReader = new Thread(delegate() { try { stderr = p.StandardError.ReadToEnd(); } catch { } });
-                    errReader.IsBackground = true;
-                    errReader.Start();
-                    stdout = p.StandardOutput.ReadToEnd();
-                    if (!p.WaitForExit(10000))
+                    Match m = Regex.Match((stdout ?? "") + "\n" + (stderr ?? ""), @"CLIProxyAPI Version:\s*([^,\s]+)");
+                    if (m.Success && VersionUtil.ParseSemVer(m.Groups[1].Value) != null)
                     {
-                        try { p.Kill(); } catch { }
-                        return null;
+                        return m.Groups[1].Value;
                     }
-                    errReader.Join(1000);
-                    if (cfg.Key == "cli")
-                    {
-                        Match m = Regex.Match(stdout + "\n" + stderr, @"CLIProxyAPI Version:\s*([^,\s]+)");
-                        if (m.Success && VersionUtil.ParseSemVer(m.Groups[1].Value) != null)
-                        {
-                            return m.Groups[1].Value;
-                        }
-                        return null;
-                    }
-                    else
-                    {
-                        string ver = stdout.Trim();
-                        if (p.ExitCode == 0 && VersionUtil.ParseSemVer(ver) != null) return ver;
-                        return null;
-                    }
+                    return null;
+                }
+                else
+                {
+                    string ver = (stdout ?? "").Trim();
+                    if (exitCode == 0 && VersionUtil.ParseSemVer(ver) != null) return ver;
+                    return null;
                 }
             }
             catch
@@ -173,7 +155,7 @@ namespace CpaManager
                 string tag = validTags[i];
                 lastTag = tag;
                 string assetsFinalUrl;
-                string assetsHtml = HttpEngine.ReadReleaseText(effectiveRepo + "/releases/expanded_assets/" + tag, route, cfg.UserAgent, out assetsFinalUrl);
+                string assetsHtml = HttpEngine.ReadReleaseText(effectiveRepo + "/releases/expanded_assets/" + Uri.EscapeDataString(tag), route, cfg.UserAgent, out assetsFinalUrl);
                 string assetRepo = ResolveEffectiveRepo(effectiveRepo, assetsFinalUrl);
                 string assetOwnerRepo = assetRepo.Substring("https://github.com/".Length);
                 string prefix = "/" + assetOwnerRepo + "/releases/download/" + tag + "/";
@@ -384,7 +366,35 @@ namespace CpaManager
         {
             if (string.IsNullOrEmpty(arg)) return "\"\"";
             if (arg.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0) return arg;
-            return "\"" + arg.Replace("\"", "\\\"") + "\"";
+            StringBuilder sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0) sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         public static void RestartServer(ProjectBackendConfig cfg, string root, DiscoveredServer server, int startupTimeoutSeconds)
@@ -639,7 +649,8 @@ namespace CpaManager
             for (int i = 0; i < relFiles.Count; i++)
             {
                 string target = FileSafety.RelativeToFullPath(root, relFiles[i]);
-                if (!FileSafety.IsWithinRoot(resolvedRoot, FileSafety.GetFinalPath(target)))
+                if (!FileSafety.IsWithinRoot(resolvedRoot, FileSafety.GetFinalPath(target)) ||
+                    FileSafety.HasReparsePointBetween(resolvedRoot, target))
                 {
                     throw new InvalidOperationException("目标文件指向更新目录之外：" + relFiles[i]);
                 }
@@ -680,9 +691,19 @@ namespace CpaManager
                 {
                     string rel = relFiles[i];
                     string target = FileSafety.RelativeToFullPath(root, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    string targetDir = Path.GetDirectoryName(target);
+                    Directory.CreateDirectory(targetDir);
                     changed.Add(rel);
-                    File.Copy(FileSafety.RelativeToFullPath(stage, rel), target, true);
+                    string tmpTarget = Path.Combine(targetDir, ".tmp-" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        File.Copy(FileSafety.RelativeToFullPath(stage, rel), tmpTarget, true);
+                        FileSafety.AtomicReplace(tmpTarget, target, 4);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmpTarget)) File.Delete(tmpTarget); } catch { }
+                    }
                     if (report != null) report(86.0 + 10.0 * (i + 1) / Math.Max(1, relFiles.Count), "正在安装：" + rel.Replace('/', Path.DirectorySeparatorChar));
                 }
                 if (!File.Exists(Path.Combine(root, cfg.ConfigFilename)))
@@ -741,59 +762,64 @@ namespace CpaManager
 
         public static string Update(ProjectBackendConfig cfg, NetworkRoute route, Action<double?, string> report, bool checkOnly, string root, Action<string, string> versionsCallback, bool includePrerelease, int workers, DownloadControl control)
         {
-            return GitHubMirrorUtil.DownloadFallback<string>(route, report, delegate(NetworkRoute activeRoute)
+            if (control != null) control.CheckCancel();
+            string local = LocalVersion(cfg, root);
+            if (report != null) report(null, "本地版本：" + (local ?? "未安装或无法识别"));
+            if (versionsCallback != null) versionsCallback(local, null);
+            if (report != null) report(null, "正在检查 GitHub 最新版本…");
+
+            if (control != null) control.CheckCancel();
+            ProjectReleaseInfo rel = GitHubMirrorUtil.DownloadFallback<ProjectReleaseInfo>(route, report, delegate(NetworkRoute activeRoute)
             {
                 if (control != null) control.CheckCancel();
-                string local = LocalVersion(cfg, root);
-                if (report != null) report(null, "本地版本：" + (local ?? "未安装或无法识别"));
-                if (versionsCallback != null) versionsCallback(local, null);
-                if (report != null) report(null, "正在检查 GitHub 最新版本…");
+                return LatestRelease(cfg, activeRoute, includePrerelease);
+            });
+            if (versionsCallback != null) versionsCallback(local, rel.Tag);
+            if (report != null) report(5, "最新版：" + rel.Tag);
 
-                if (control != null) control.CheckCancel();
-                ProjectReleaseInfo rel = LatestRelease(cfg, activeRoute, includePrerelease);
-                if (versionsCallback != null) versionsCallback(local, rel.Tag);
-                if (report != null) report(5, "最新版：" + rel.Tag);
-
-                string exePath = Path.Combine(root, cfg.Executable);
-                if (VersionUtil.AlreadyCurrent(local, rel.Tag) && RuntimeInfo.ArchitectureCompatible(exePath))
+            string exePath = Path.Combine(root, cfg.Executable);
+            if (VersionUtil.AlreadyCurrent(local, rel.Tag) && RuntimeInfo.ArchitectureCompatible(exePath))
+            {
+                if (report != null)
                 {
-                    if (report != null)
-                    {
-                        report(100, string.Format(CultureInfo.InvariantCulture, "无需更新：本地 {0} 已是最新版或高于发布版 {1}，已跳过下载和安装。", local, rel.Tag));
-                    }
-                    return rel.Tag;
+                    report(100, string.Format(CultureInfo.InvariantCulture, "无需更新：本地 {0} 已是最新版或高于发布版 {1}，已跳过下载和安装。", local, rel.Tag));
                 }
-                if (checkOnly)
+                return rel.Tag;
+            }
+            if (checkOnly)
+            {
+                if (report != null)
                 {
-                    if (report != null)
-                    {
-                        report(100, string.Format(CultureInfo.InvariantCulture, "检测完成：本地 {0}，最新版 {1}。", local ?? "未知", rel.Tag) + (local != null ? "可更新。" : "可安装最新版。"));
-                    }
-                    return rel.Tag;
+                    report(100, string.Format(CultureInfo.InvariantCulture, "检测完成：本地 {0}，最新版 {1}。", local ?? "未知", rel.Tag) + (local != null ? "可更新。" : "可安装最新版。"));
                 }
+                return rel.Tag;
+            }
 
-                string tempDir = Path.Combine(Path.GetTempPath(), cfg.DisplayName + "-update-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-                Directory.CreateDirectory(tempDir);
-                try
+            string tempDir = Path.Combine(Path.GetTempPath(), cfg.DisplayName + "-update-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                using (new UpdateLock(root))
                 {
-                    using (new UpdateLock(root))
+                    if (control != null) control.CheckCancel();
+                    local = LocalVersion(cfg, root);
+                    if (VersionUtil.AlreadyCurrent(local, rel.Tag) && RuntimeInfo.ArchitectureCompatible(exePath))
+                    {
+                        if (versionsCallback != null) versionsCallback(local, rel.Tag);
+                        if (report != null) report(100, string.Format(CultureInfo.InvariantCulture, "无需更新：本地已是 {0}，已跳过下载和安装。", local));
+                        return rel.Tag;
+                    }
+                    string archive = Path.Combine(tempDir, "package.zip");
+                    GitHubMirrorUtil.DownloadFallback<bool>(route, report, delegate(NetworkRoute activeRoute)
                     {
                         if (control != null) control.CheckCancel();
-                        local = LocalVersion(cfg, root);
-                        if (VersionUtil.AlreadyCurrent(local, rel.Tag) && RuntimeInfo.ArchitectureCompatible(exePath))
-                        {
-                            if (versionsCallback != null) versionsCallback(local, rel.Tag);
-                            if (report != null) report(100, string.Format(CultureInfo.InvariantCulture, "无需更新：本地已是 {0}，已跳过下载和安装。", local));
-                            return rel.Tag;
-                        }
-                        string sums = HttpEngine.ReadText(rel.ChecksumUrl, activeRoute, cfg.UserAgent);
+                        string sums = HttpEngine.ReadText(rel.ChecksumUrl, activeRoute, cfg.UserAgent, control);
                         if (control != null) control.CheckCancel();
                         int lastSlash = rel.PackageUrl.LastIndexOf('/');
                         string name = lastSlash >= 0 ? rel.PackageUrl.Substring(lastSlash + 1) : rel.PackageUrl;
                         Match m = Regex.Match(sums, @"^([a-fA-F0-9]{64})\s+\*?(?:\./)?" + Regex.Escape(name) + @"\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                         if (!m.Success) throw new InvalidOperationException("校验文件中找不到安装包的 SHA256。");
                         string expected = m.Groups[1].Value.ToLowerInvariant();
-                        string archive = Path.Combine(tempDir, "package.zip");
                         if (report != null) report(null, string.Format(CultureInfo.InvariantCulture, "准备下载：{0} | 发布版本={1}", name, rel.Tag));
                         string actual = DownloadEngine.Fetch(rel.PackageUrl, archive, report, activeRoute, control, null, expected, workers);
                         if (control != null) control.CheckCancel();
@@ -803,21 +829,22 @@ namespace CpaManager
                             DownloadEngine.Discard(rel.PackageUrl, expected, null);
                             throw new InvalidOperationException("SHA256 校验失败，本地程序尚未修改。");
                         }
-                        if (report != null) report(75, "正在解压安装包…");
-                        string stage = ExtractPackage(cfg, archive, Path.Combine(tempDir, "extracted"));
-                        if (control != null) control.BeginCommit();
-                        string backup = Install(cfg, stage, root, report);
-                        if (control != null) control.Finish();
-                        if (versionsCallback != null) versionsCallback(LocalVersion(cfg, root), rel.Tag);
-                        if (report != null) report(100, string.Format(CultureInfo.InvariantCulture, "更新完成：{0}；配置已保留。备份：{1}", rel.Tag, backup));
-                    }
+                        return true;
+                    });
+                    if (report != null) report(75, "正在解压安装包…");
+                    string stage = ExtractPackage(cfg, archive, Path.Combine(tempDir, "extracted"));
+                    if (control != null) control.BeginCommit();
+                    string backup = Install(cfg, stage, root, report);
+                    if (control != null) control.Finish();
+                    if (versionsCallback != null) versionsCallback(LocalVersion(cfg, root), rel.Tag);
+                    if (report != null) report(100, string.Format(CultureInfo.InvariantCulture, "更新完成：{0}；配置已保留。备份：{1}", rel.Tag, backup));
                 }
-                finally
-                {
-                    try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
-                }
-                return rel.Tag;
-            });
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+            return rel.Tag;
         }
 
         // CPA-Manager-Plus Admin Key DPAPI persistence & reset
@@ -834,6 +861,41 @@ namespace CpaManager
             FileSafety.AtomicWriteBytes(path, encrypted);
         }
 
+        private static string ResolvePlusDbPath(string resolvedRoot, List<DiscoveredServer> runningServers)
+        {
+            string configPath = Path.Combine(resolvedRoot, "config.json");
+            if (runningServers != null)
+            {
+                for (int i = 0; i < runningServers.Count; i++)
+                {
+                    Dictionary<string, string> env = runningServers[i].Environment;
+                    if (env != null && env.ContainsKey("CPA_MANAGER_CONFIG"))
+                    {
+                        string envCfg = (env["CPA_MANAGER_CONFIG"] ?? "").Trim();
+                        if (!string.IsNullOrEmpty(envCfg))
+                        {
+                            configPath = Path.IsPathRooted(envCfg) ? envCfg : Path.Combine(resolvedRoot, envCfg);
+                            break;
+                        }
+                    }
+                }
+            }
+            string dataDir = "";
+            if (File.Exists(configPath))
+            {
+                try
+                {
+                    Dictionary<string, object> cfgData = JsonUtil.ParseDict(File.ReadAllText(configPath, Encoding.UTF8));
+                    dataDir = JsonUtil.GetString(cfgData, "dataDir", "").Trim();
+                }
+                catch { }
+            }
+            string resolvedDataDir = !string.IsNullOrEmpty(dataDir)
+                ? (Path.IsPathRooted(dataDir) ? dataDir : Path.Combine(resolvedRoot, dataDir))
+                : Path.Combine(resolvedRoot, "data");
+            return Path.Combine(resolvedDataDir, "usage.sqlite");
+        }
+
         public static string ResetAdminKey(string root, Action<double?, string> report)
         {
             string resolvedRoot = Path.GetFullPath(root);
@@ -845,42 +907,26 @@ namespace CpaManager
             using (new UpdateLock(resolvedRoot))
             {
                 List<DiscoveredServer> stopped = new List<DiscoveredServer>();
+                bool resetSucceeded = false;
                 try
                 {
                     List<DiscoveredServer> running = RunningServers(Plus, resolvedRoot);
+                    string dbPath = ResolvePlusDbPath(resolvedRoot, running);
                     for (int i = 0; i < running.Count; i++)
                     {
                         if (report != null) report(null, "正在停止当前目录的服务以重置密码…");
                         StopServer(Plus, resolvedRoot, running[i]);
                         stopped.Add(running[i]);
                     }
-                    string dbPath = Path.Combine(resolvedRoot, "data", "usage.sqlite");
-                    ProcessStartInfo psi = new ProcessStartInfo(binary, "reset-admin-key --db-path \"" + dbPath + "\"");
-                    psi.WorkingDirectory = resolvedRoot;
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    psi.RedirectStandardOutput = true;
-                    psi.RedirectStandardError = true;
-                    psi.StandardOutputEncoding = Encoding.UTF8;
-                    psi.StandardErrorEncoding = Encoding.UTF8;
-                    string combined;
-                    int exitCode;
-                    using (Process p = Process.Start(psi))
+                    string stdout;
+                    string stderr;
+                    bool timedOut;
+                    int exitCode = ProcessRunner.Run(binary, "reset-admin-key --db-path " + QuoteArg(dbPath), resolvedRoot, 60000, Encoding.UTF8, out stdout, out stderr, out timedOut);
+                    if (timedOut)
                     {
-                        string stderr = "";
-                        Thread errT = new Thread(delegate() { try { stderr = p.StandardError.ReadToEnd(); } catch { } });
-                        errT.IsBackground = true;
-                        errT.Start();
-                        string stdout = p.StandardOutput.ReadToEnd();
-                        if (!p.WaitForExit(60000))
-                        {
-                            try { p.Kill(); } catch { }
-                            throw new InvalidOperationException("重置管理员 Key 超时。");
-                        }
-                        errT.Join(1000);
-                        exitCode = p.ExitCode;
-                        combined = ((stdout ?? "") + "\n" + (stderr ?? "")).Trim();
+                        throw new InvalidOperationException("重置管理员 Key 超时。");
                     }
+                    string combined = ((stdout ?? "") + "\n" + (stderr ?? "")).Trim();
                     if (exitCode != 0)
                     {
                         string detail = Regex.Replace(combined, @"(New admin key:\s*)\S+", "$1***");
@@ -893,14 +939,21 @@ namespace CpaManager
                     }
                     string newKey = m.Groups[1].Value;
                     SaveAdminKey(resolvedRoot, newKey);
+                    resetSucceeded = true;
                     return newKey;
                 }
                 finally
                 {
+                    List<string> restartErrors = new List<string>();
                     for (int i = 0; i < stopped.Count; i++)
                     {
                         if (report != null) report(null, "正在恢复重置前运行的服务…");
-                        RestartServer(Plus, resolvedRoot, stopped[i], 20);
+                        try { RestartServer(Plus, resolvedRoot, stopped[i], 20); }
+                        catch (Exception ex) { restartErrors.Add(ex.Message); }
+                    }
+                    if (restartErrors.Count > 0 && resetSucceeded)
+                    {
+                        throw new InvalidOperationException("管理员 Key 已重置，但自动恢复服务失败：" + string.Join("; ", restartErrors));
                     }
                 }
             }
@@ -913,8 +966,16 @@ namespace CpaManager
             DateTime savedAt = DateTime.MinValue;
             if (File.Exists(cache))
             {
-                cached = Encoding.UTF8.GetString(DpapiHelper.Unprotect(File.ReadAllBytes(cache)));
-                savedAt = File.GetLastWriteTimeUtc(cache);
+                try
+                {
+                    cached = Encoding.UTF8.GetString(DpapiHelper.Unprotect(File.ReadAllBytes(cache)));
+                    savedAt = File.GetLastWriteTimeUtc(cache);
+                }
+                catch
+                {
+                    cached = "";
+                    savedAt = DateTime.MinValue;
+                }
             }
             string[] candidates = new string[]
             {
@@ -941,6 +1002,7 @@ namespace CpaManager
                     fs.Seek(offset, SeekOrigin.Begin);
                     using (StreamReader sr = new StreamReader(fs, Encoding.UTF8, true))
                     {
+                        if (offset > 0) sr.ReadLine();
                         text = sr.ReadToEnd();
                     }
                 }
@@ -980,7 +1042,7 @@ namespace CpaManager
         {
             string endpoint = Repository + (includePrerelease ? "/releases" : "/releases/latest");
             string finalUrl;
-            string page = HttpEngine.ReadText(endpoint, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
+            string page = HttpEngine.ReadReleaseText(endpoint, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
             string effectiveRepo = ProjectBackends.ResolveEffectiveRepo(Repository, finalUrl);
             string ownerRepo = effectiveRepo.Substring("https://github.com/".Length);
             MatchCollection matches = Regex.Matches(page, @"/" + Regex.Escape(ownerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
@@ -1008,7 +1070,7 @@ namespace CpaManager
             {
                 string tag = validTags[i];
                 string assetsFinalUrl;
-                string assetsHtml = HttpEngine.ReadText(effectiveRepo + "/releases/expanded_assets/" + tag, route, "CLIProxyAPI-Updater/1.0", out assetsFinalUrl);
+                string assetsHtml = HttpEngine.ReadReleaseText(effectiveRepo + "/releases/expanded_assets/" + Uri.EscapeDataString(tag), route, "CLIProxyAPI-Updater/1.0", out assetsFinalUrl);
                 string assetRepo = ProjectBackends.ResolveEffectiveRepo(effectiveRepo, assetsFinalUrl);
                 string assetOwnerRepo = assetRepo.Substring("https://github.com/".Length);
                 MatchCollection hrefs = Regex.Matches(assetsHtml, @"href=""(/" + Regex.Escape(assetOwnerRepo) + @"/releases/download/[^""<>]+)""", RegexOptions.IgnoreCase);
@@ -1027,57 +1089,85 @@ namespace CpaManager
 
         public static string PrepareUpdate(string root, string[] release, NetworkRoute route, Action<double?, string> report, int workers)
         {
+            return PrepareUpdate(root, release, route, report, workers, null);
+        }
+
+        public static string PrepareUpdate(string root, string[] release, NetworkRoute route, Action<double?, string> report, int workers, DownloadControl cancel)
+        {
             return GitHubMirrorUtil.DownloadFallback<string>(route, report, delegate(NetworkRoute activeRoute)
             {
+                if (cancel != null) cancel.CheckCancel();
                 string resolvedRoot = Path.GetFullPath(root);
                 string stage = Path.Combine(resolvedRoot, ".manager-update-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(stage);
-                string tag = release[0];
-                string url = release[1];
-                string sumsUrl = release[2];
-                int slash = url.LastIndexOf('/');
-                string filename = slash >= 0 ? url.Substring(slash + 1) : url;
-
-                if (report != null) report(null, "正在获取校验信息…");
-                string checksums = HttpEngine.ReadText(sumsUrl, activeRoute, "CLIProxyAPI-Updater/1.0");
-                MatchCollection matches = Regex.Matches(checksums, @"^([0-9a-fA-F]{64})\s+\*?(?:\./)?" + Regex.Escape(filename) + @"\s*$", RegexOptions.Multiline);
-                if (matches.Count != 1) throw new InvalidOperationException("找不到安装包的唯一 SHA256 校验值。");
-                string expected = matches[0].Groups[1].Value.ToLowerInvariant();
-
-                string archive = Path.Combine(stage, "package.zip");
-                if (report != null) report(null, string.Format(CultureInfo.InvariantCulture, "准备下载：{0} | 发布版本={1}", filename, tag));
-                string digest = DownloadEngine.Fetch(url, archive, report, activeRoute, null, null, expected, workers);
-                if (!string.Equals(digest, expected, StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    DownloadEngine.Discard(url, expected, null);
-                    throw new InvalidOperationException("管理器安装包 SHA256 校验失败，已取消更新。");
-                }
-                if (report != null) report(92, "正在解压与校验安装包…");
+                    string tag = release[0];
+                    string url = release[1];
+                    string sumsUrl = release[2];
+                    int slash = url.LastIndexOf('/');
+                    string filename = slash >= 0 ? url.Substring(slash + 1) : url;
 
-                string stagedExe = Path.Combine(stage, Executable);
-                using (ZipArchive pkg = ZipFile.OpenRead(archive))
-                {
-                    List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>();
-                    for (int i = 0; i < pkg.Entries.Count; i++)
+                    if (report != null) report(null, "正在获取校验信息…");
+                    string checksums = HttpEngine.ReadText(sumsUrl, activeRoute, "CLIProxyAPI-Updater/1.0", cancel);
+                    if (cancel != null) cancel.CheckCancel();
+                    MatchCollection matches = Regex.Matches(checksums, @"^([0-9a-fA-F]{64})\s+\*?(?:\./)?" + Regex.Escape(filename) + @"\s*$", RegexOptions.Multiline);
+                    if (matches.Count != 1) throw new InvalidOperationException("找不到安装包的唯一 SHA256 校验值。");
+                    string expected = matches[0].Groups[1].Value.ToLowerInvariant();
+
+                    string archive = Path.Combine(stage, "package.zip");
+                    if (report != null) report(null, string.Format(CultureInfo.InvariantCulture, "准备下载：{0} | 发布版本={1}", filename, tag));
+                    string digest = DownloadEngine.Fetch(url, archive, report, activeRoute, cancel, null, expected, workers);
+                    if (cancel != null) cancel.CheckCancel();
+                    if (!string.Equals(digest, expected, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (pkg.Entries[i].FullName == Executable) entries.Add(pkg.Entries[i]);
+                        DownloadEngine.Discard(url, expected, null);
+                        throw new InvalidOperationException("管理器安装包 SHA256 校验失败，已取消更新。");
                     }
-                    if (entries.Count != 1 || entries[0].Length > 512L * 1024L * 1024L)
+                    if (report != null) report(92, "正在解压与校验安装包…");
+
+                    const long maxExeBytes = 512L * 1024L * 1024L;
+                    string stagedExe = Path.Combine(stage, Executable);
+                    using (ZipArchive pkg = ZipFile.OpenRead(archive))
                     {
-                        throw new InvalidOperationException("安装包缺少唯一的管理器程序，或程序大小异常。");
+                        List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>();
+                        for (int i = 0; i < pkg.Entries.Count; i++)
+                        {
+                            if (pkg.Entries[i].FullName == Executable) entries.Add(pkg.Entries[i]);
+                        }
+                        if (entries.Count != 1 || entries[0].Length > maxExeBytes)
+                        {
+                            throw new InvalidOperationException("安装包缺少唯一的管理器程序，或程序大小异常。");
+                        }
+                        using (Stream src = entries[0].Open())
+                        using (FileStream dst = new FileStream(stagedExe, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buffer = new byte[81920];
+                            long totalWritten = 0;
+                            int read;
+                            while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                totalWritten += read;
+                                if (totalWritten > maxExeBytes)
+                                {
+                                    throw new InvalidOperationException("安装包中管理器程序实际解压大小超过限制。");
+                                }
+                                dst.Write(buffer, 0, read);
+                            }
+                        }
                     }
-                    using (Stream src = entries[0].Open())
-                    using (FileStream dst = new FileStream(stagedExe, FileMode.Create, FileAccess.Write, FileShare.None))
+                    if (!RuntimeInfo.ArchitectureCompatible(stagedExe))
                     {
-                        src.CopyTo(dst);
+                        throw new InvalidOperationException("管理器程序架构不匹配，已取消更新。");
                     }
+                    if (report != null) report(100, "下载及校验完成，准备重启管理器。");
+                    return stage;
                 }
-                if (!RuntimeInfo.ArchitectureCompatible(stagedExe))
+                catch
                 {
-                    throw new InvalidOperationException("管理器程序架构不匹配，已取消更新。");
+                    try { if (Directory.Exists(stage)) Directory.Delete(stage, true); } catch { }
+                    throw;
                 }
-                if (report != null) report(100, "下载及校验完成，准备重启管理器。");
-                return stage;
             });
         }
 
@@ -1113,13 +1203,15 @@ namespace CpaManager
                 "} catch {\r\n" +
                 "    $_ | Out-String | Set-Content -LiteralPath (Join-Path $stage 'update-error.log')\r\n" +
                 "    if (Test-Path -LiteralPath $backup) {\r\n" +
-                "        Copy-Item -LiteralPath $backup -Destination $target\r\n" +
+                "        Copy-Item -LiteralPath $backup -Destination $target -Force\r\n" +
                 "        Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target) -WindowStyle Normal\r\n" +
                 "    }\r\n" +
                 "}\r\n";
             File.WriteAllText(scriptPath, scriptContent, new UTF8Encoding(true));
 
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
+            string psPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+            if (!File.Exists(psPath)) psPath = "powershell.exe";
+            ProcessStartInfo psi = new ProcessStartInfo(psPath,
                 "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + scriptPath + "\"");
             psi.WorkingDirectory = Path.GetDirectoryName(exePath);
             psi.UseShellExecute = false;

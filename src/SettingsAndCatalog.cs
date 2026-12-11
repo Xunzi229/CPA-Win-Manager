@@ -174,43 +174,32 @@ namespace CpaManager
             return workers;
         }
 
-        public static int ClampRows(object value, int defaultVal)
+        private static int ClampInt(object value, int minVal, int maxVal, int defaultVal)
         {
             if (value == null) return defaultVal;
             string raw = Convert.ToString(value, CultureInfo.InvariantCulture);
             if (string.IsNullOrWhiteSpace(raw)) return defaultVal;
             double d;
             if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return defaultVal;
-            int val = (int)d;
-            if (val < MinTableRows) return MinTableRows;
-            if (val > MaxTableRows) return MaxTableRows;
-            return val;
+            if (double.IsNaN(d) || double.IsInfinity(d)) return defaultVal;
+            if (d < minVal) return minVal;
+            if (d > maxVal) return maxVal;
+            return (int)d;
+        }
+
+        public static int ClampRows(object value, int defaultVal)
+        {
+            return ClampInt(value, MinTableRows, MaxTableRows, defaultVal);
         }
 
         public static int ClampRowHeight(object value, int defaultVal)
         {
-            if (value == null) return defaultVal;
-            string raw = Convert.ToString(value, CultureInfo.InvariantCulture);
-            if (string.IsNullOrWhiteSpace(raw)) return defaultVal;
-            double d;
-            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return defaultVal;
-            int val = (int)d;
-            if (val < MinRowHeight) return MinRowHeight;
-            if (val > MaxRowHeight) return MaxRowHeight;
-            return val;
+            return ClampInt(value, MinRowHeight, MaxRowHeight, defaultVal);
         }
 
         public static int ClampLogLines(object value, int defaultVal)
         {
-            if (value == null) return defaultVal;
-            string raw = Convert.ToString(value, CultureInfo.InvariantCulture);
-            if (string.IsNullOrWhiteSpace(raw)) return defaultVal;
-            double d;
-            if (!double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return defaultVal;
-            int val = (int)d;
-            if (val < MinLogLines) return MinLogLines;
-            if (val > MaxLogLines) return MaxLogLines;
-            return val;
+            return ClampInt(value, MinLogLines, MaxLogLines, defaultVal);
         }
 
         public static Dictionary<string, object> SharedProxySettings(Dictionary<string, object> saved, Dictionary<string, Dictionary<string, object>> profiles)
@@ -688,6 +677,90 @@ namespace CpaManager
             return sb.ToString();
         }
 
+        public sealed class InstalledIndex
+        {
+            public readonly List<InstalledRecord> Records;
+            public readonly Dictionary<string, InstalledRecord> ById = new Dictionary<string, InstalledRecord>(StringComparer.Ordinal);
+            public readonly Dictionary<string, List<InstalledRecord>> ByNormalizedName = new Dictionary<string, List<InstalledRecord>>(StringComparer.Ordinal);
+
+            public InstalledIndex(List<InstalledRecord> records)
+            {
+                Records = records ?? new List<InstalledRecord>();
+                for (int i = 0; i < Records.Count; i++)
+                {
+                    InstalledRecord rec = Records[i];
+                    if (!string.IsNullOrEmpty(rec.Id) && !ById.ContainsKey(rec.Id))
+                    {
+                        ById[rec.Id] = rec;
+                    }
+                    string name = NormalizedName(rec.Name);
+                    AddNameKey(name, rec);
+                    string publisher = NormalizedName(rec.Publisher);
+                    if (!string.IsNullOrEmpty(publisher) && name.StartsWith(publisher, StringComparison.Ordinal))
+                    {
+                        string stripped = name.Substring(publisher.Length);
+                        if (!string.IsNullOrEmpty(stripped) && stripped != name)
+                        {
+                            AddNameKey(stripped, rec);
+                        }
+                    }
+                }
+            }
+
+            private void AddNameKey(string key, InstalledRecord rec)
+            {
+                if (string.IsNullOrEmpty(key)) return;
+                List<InstalledRecord> bucket;
+                if (!ByNormalizedName.TryGetValue(key, out bucket))
+                {
+                    bucket = new List<InstalledRecord>();
+                    ByNormalizedName[key] = bucket;
+                }
+                if (!bucket.Contains(rec)) bucket.Add(rec);
+            }
+        }
+
+        public static InstalledIndex BuildIndex(List<InstalledRecord> records)
+        {
+            return new InstalledIndex(records);
+        }
+
+        public static InstalledRecord MatchInstalled(Dictionary<string, object> profile, InstalledIndex index)
+        {
+            if (profile == null || index == null) return null;
+            string identity = JsonUtil.GetString(profile, "installed_id", "");
+            if (!string.IsNullOrEmpty(identity))
+            {
+                InstalledRecord byId;
+                return index.ById.TryGetValue(identity, out byId) ? byId : null;
+            }
+            bool autoVal;
+            if (JsonUtil.TryGetExactBool(profile, "installed_auto", out autoVal) && !autoVal)
+            {
+                return null;
+            }
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
+            string n1 = NormalizedName(JsonUtil.GetString(profile, "name", ""));
+            string repo = JsonUtil.GetString(profile, "repository", "").TrimEnd('/');
+            int slash = repo.LastIndexOf('/');
+            string repoName = slash >= 0 ? repo.Substring(slash + 1) : repo;
+            string n2 = NormalizedName(repoName);
+            if (!string.IsNullOrEmpty(n1)) names.Add(n1);
+            if (!string.IsNullOrEmpty(n2)) names.Add(n2);
+
+            List<InstalledRecord> matches = new List<InstalledRecord>();
+            foreach (string key in names)
+            {
+                List<InstalledRecord> bucket;
+                if (!index.ByNormalizedName.TryGetValue(key, out bucket)) continue;
+                for (int i = 0; i < bucket.Count; i++)
+                {
+                    if (!matches.Contains(bucket[i])) matches.Add(bucket[i]);
+                }
+            }
+            return matches.Count == 1 ? matches[0] : null;
+        }
+
         public static InstalledRecord MatchInstalled(Dictionary<string, object> profile, List<InstalledRecord> records)
         {
             if (profile == null || records == null) return null;
@@ -750,6 +823,17 @@ namespace CpaManager
             }
             if (!m.Success)
             {
+                m = Regex.Match(cmd, @"^msiexec(?:\s+(.*))?$", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    executable = "MsiExec.exe";
+                    arguments = m.Groups[1].Success ? m.Groups[1].Value : "";
+                    arguments = Regex.Replace(arguments, @"(?i)(?<!\S)/(?:i(?=\s|\{|$)|package(?=\s|$))", "/X");
+                    return;
+                }
+            }
+            if (!m.Success)
+            {
                 throw new ArgumentException("系统记录中没有可用的卸载命令，请在 Windows 设置中卸载。");
             }
             executable = m.Groups[1].Value;
@@ -804,32 +888,49 @@ namespace CpaManager
             return ".install-backup-" + FileSafety.Sha256Hex(Encoding.UTF8.GetBytes(key)) + "-";
         }
 
+        private static readonly Regex PortableLegacyBackupRegex = new Regex(@"^\.install-backup-[0-9a-f]{32}$", RegexOptions.Compiled);
+        private static readonly Regex PortableAllBackupRegex = new Regex(@"^\.install-backup-(?:[0-9a-f]{64}-)?[0-9a-f]{32}$", RegexOptions.Compiled);
+        private static readonly Regex ProjectBackupRegex = new Regex(@"^\d{8}-\d{6}-[0-9a-f]{8}$", RegexOptions.Compiled);
+
+        private static bool IsLowerHexSuffix(string name, int offset, int length)
+        {
+            if (name == null || name.Length != offset + length) return false;
+            for (int i = offset; i < name.Length; i++)
+            {
+                char c = name[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
         public static List<string> BackupDirectories(string directory, string kind, string repository, bool legacyOnly)
         {
             string root = Path.GetFullPath(directory);
             string parent;
-            Regex pattern;
+            Regex pattern = null;
+            string repoPrefix = null;
             if (kind == "portable")
             {
                 parent = root;
                 if (legacyOnly)
                 {
-                    pattern = new Regex(@"^\.install-backup-[0-9a-f]{32}$", RegexOptions.Compiled);
+                    pattern = PortableLegacyBackupRegex;
                 }
                 else if (repository != null)
                 {
                     if (string.IsNullOrEmpty(repository)) return new List<string>();
-                    pattern = new Regex("^" + Regex.Escape(PortableBackupPrefix(repository)) + "[0-9a-f]{32}$", RegexOptions.Compiled);
+                    repoPrefix = PortableBackupPrefix(repository);
                 }
                 else
                 {
-                    pattern = new Regex(@"^\.install-backup-(?:[0-9a-f]{64}-)?[0-9a-f]{32}$", RegexOptions.Compiled);
+                    pattern = PortableAllBackupRegex;
                 }
             }
             else if (kind == "project")
             {
                 parent = Path.Combine(root, ".update-backups");
-                pattern = new Regex(@"^\d{8}-\d{6}-[0-9a-f]{8}$", RegexOptions.Compiled);
+                pattern = ProjectBackupRegex;
             }
             else
             {
@@ -847,7 +948,10 @@ namespace CpaManager
             {
                 string d = dirs[i];
                 string name = Path.GetFileName(d);
-                if (pattern.IsMatch(name) && !FileSafety.IsReparsePoint(d))
+                bool matched = repoPrefix != null
+                    ? (name.StartsWith(repoPrefix, StringComparison.Ordinal) && IsLowerHexSuffix(name, repoPrefix.Length, 32))
+                    : pattern.IsMatch(name);
+                if (matched && !FileSafety.IsReparsePoint(d))
                 {
                     string resolvedDirParent = Path.GetDirectoryName(FileSafety.GetFinalPath(d));
                     if (string.Equals(resolvedDirParent, resolvedParent, StringComparison.OrdinalIgnoreCase))
@@ -1020,7 +1124,12 @@ namespace CpaManager
             while (queue.Count > 0 && (kind == "check" ? _activeCheck : _activeDownload) < limit)
             {
                 SoftwareJob job = queue.Dequeue();
-                if (job.Control.IsCancelled) continue;
+                if (job.Control.IsCancelled)
+                {
+                    _jobs.Remove(job.Key);
+                    job.Control.Dispose();
+                    continue;
+                }
                 job.Started = true;
                 if (kind == "check") _activeCheck++;
                 else _activeDownload++;
@@ -1082,6 +1191,7 @@ namespace CpaManager
                     }
                     finally
                     {
+                        try { qe.Job.Control.Dispose(); } catch { }
                         Start(qe.Job.Kind);
                     }
                 }
@@ -1107,8 +1217,15 @@ namespace CpaManager
                     _jobs.Remove(job.Key);
                     job.Control.RequestCancel();
                     job.Control.Finish();
-                    job.Callback(job, "cancelled", "排队任务已取消。");
-                    job.Callback(job, "done", null);
+                    try
+                    {
+                        job.Callback(job, "cancelled", "排队任务已取消。");
+                        job.Callback(job, "done", null);
+                    }
+                    finally
+                    {
+                        try { job.Control.Dispose(); } catch { }
+                    }
                 }
                 else if (!job.Control.RequestCancel())
                 {

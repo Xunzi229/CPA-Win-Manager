@@ -32,7 +32,15 @@ namespace CpaManager
 
             if (waitForPid.HasValue)
             {
-                Elevation.WaitForPreviousManager(waitForPid.Value, 120);
+                try
+                {
+                    Elevation.WaitForPreviousManager(waitForPid.Value, 120);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(ex.Message, SingleInstance.WindowTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return 1;
+                }
             }
 
             if (!string.IsNullOrEmpty(smokeReport))

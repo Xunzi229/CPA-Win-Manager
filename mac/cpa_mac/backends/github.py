@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -351,7 +352,8 @@ def _score(name, native, mode):
 
 
 def expected_sha256(release, asset, opener):
-    match = re.fullmatch(r"sha256:([a-fA-F0-9]{64})", asset.get("digest") or "")
+    raw_digest = (asset.get("digest") or "").strip()
+    match = re.fullmatch(r"(?:sha256:)?([a-fA-F0-9]{64})", raw_digest)
     if match:
         return match[1]
     sums = [item for item in release["assets"] if item["name"].lower() in
@@ -364,13 +366,15 @@ def expected_sha256(release, asset, opener):
         text = read_text(opener, sidecar[0]["url"])
     else:
         return None
-    values = re.findall(r"(?im)^([a-fA-F0-9]{64})\s+\*?(?:\./)?" + re.escape(asset["name"]) + r"\s*$", text)
+    escaped_name = re.escape(asset["name"])
+    values = re.findall(r"(?im)^([a-fA-F0-9]{64})\s+\*?(?:\./)?" + escaped_name + r"\s*$", text)
     if len(values) != 1:
-        values = re.findall(r"(?im)^(?:SHA256\s*\(|)([a-fA-F0-9]{64})(?:\)\s*=\s*|\s+)", text)
-    if len(values) != 1:
+        values = re.findall(r"(?im)^SHA256\s*\(\s*(?:\./)?" + escaped_name + r"\s*\)\s*=\s*([a-fA-F0-9]{64})\s*$", text)
+    if len(values) != 1 and len(sidecar) == 1:
         bare = re.findall(r"(?im)^([a-fA-F0-9]{64})\s*$", text.strip())
         if len(bare) == 1:
             return bare[0]
+    if len(values) != 1:
         raise RuntimeError("校验文件缺少所选附件的唯一 SHA256。")
     return values[0]
 
@@ -383,9 +387,14 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+class _RangeUnsupportedError(RuntimeError):
+    pass
+
+
 def _download_stream(opener, url, destination, report, cancel, on_transfer=None):
     digest = hashlib.sha256()
-    with opener.open(url, timeout=60) as response, destination.open("wb") as output:
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+    with opener.open(req, timeout=60) as response, destination.open("wb") as output:
         total = int(response.headers.get("Content-Length") or 0)
         received, last = 0, 0.0
         if on_transfer:
@@ -410,10 +419,11 @@ def _download_stream(opener, url, destination, report, cancel, on_transfer=None)
     return digest.hexdigest()
 
 
-def _download_chunked(opener, url, destination, total_size, workers, report, cancel, on_transfer=None):
-    chunk_size = (total_size + workers - 1) // workers
+def _download_chunked(opener, url, destination, total_size, workers, report, cancel, on_transfer=None, etag=""):
+    effective_workers = min(workers, max(1, total_size // (2 * 1024 * 1024)))
+    chunk_size = (total_size + effective_workers - 1) // effective_workers
     parts = []
-    for i in range(workers):
+    for i in range(effective_workers):
         start = i * chunk_size
         end = min(total_size - 1, (i + 1) * chunk_size - 1)
         if start <= end:
@@ -424,6 +434,7 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
         f.truncate(total_size)
 
     lock = threading.Lock()
+    abort = threading.Event()
     received = 0
     last_report = 0.0
     if on_transfer:
@@ -431,22 +442,81 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
 
     def download_range(start, end):
         nonlocal received, last_report
-        req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
-        with opener.open(req, timeout=60) as resp, destination.open("r+b") as out:
-            out.seek(start)
-            while chunk := resp.read(128 * 1024):
-                if cancel is not None and cancel.is_set():
-                    raise RuntimeError("任务已取消。")
-                out.write(chunk)
-                with lock:
-                    received += len(chunk)
-                    now = time.monotonic()
-                    if now - last_report >= 0.1 or received == total_size:
-                        size = f"{received / 1048576:.1f} MB / {total_size / 1048576:.1f} MB"
-                        report(10 + 60 * received / total_size, f"正在并发下载（{len(parts)} 分块）：" + size)
-                        if on_transfer:
-                            on_transfer(received, total_size)
-                        last_report = now
+        expected_len = end - start + 1
+        last_error = None
+        for attempt in range(3):
+            if cancel is not None and cancel.is_set():
+                abort.set()
+                raise RuntimeError("任务已取消。")
+            if abort.is_set():
+                raise RuntimeError("并发分块下载已中止。")
+            written_in_attempt = 0
+            headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+            if etag:
+                headers["If-Range"] = etag
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with opener.open(req, timeout=60) as resp:
+                    status = getattr(resp, "status", None) or getattr(resp, "code", None)
+                    if status != 206:
+                        abort.set()
+                        raise _RangeUnsupportedError(f"服务端不支持断点分块（HTTP {status}）。")
+                    cr = resp.headers.get("Content-Range", "")
+                    cr_match = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip(), re.I)
+                    if cr_match:
+                        cr_start, cr_end = int(cr_match.group(1)), int(cr_match.group(2))
+                        cr_total = cr_match.group(3)
+                        if cr_start != start or cr_end != end or (cr_total != "*" and int(cr_total) != total_size):
+                            abort.set()
+                            raise _RangeUnsupportedError("服务端返回的 Content-Range 与请求分块不匹配。")
+                    if etag:
+                        resp_etag = (resp.headers.get("ETag") or "").strip()
+                        if resp_etag and resp_etag != etag:
+                            abort.set()
+                            raise RuntimeError("远程文件在下载期间发生变化，请重试。")
+                    with destination.open("r+b") as out:
+                        out.seek(start)
+                        while chunk := resp.read(128 * 1024):
+                            if cancel is not None and cancel.is_set():
+                                abort.set()
+                                raise RuntimeError("任务已取消。")
+                            if abort.is_set():
+                                raise RuntimeError("并发分块下载已中止。")
+                            if written_in_attempt + len(chunk) > expected_len:
+                                abort.set()
+                                raise RuntimeError("分块响应数据超出预期范围。")
+                            out.write(chunk)
+                            written_in_attempt += len(chunk)
+                            with lock:
+                                received += len(chunk)
+                                now = time.monotonic()
+                                if now - last_report >= 0.1 or received == total_size:
+                                    size = f"{received / 1048576:.1f} MB / {total_size / 1048576:.1f} MB"
+                                    report(10 + 60 * received / total_size, f"正在并发下载（{len(parts)} 分块）：" + size)
+                                    if on_transfer:
+                                        on_transfer(received, total_size)
+                                    last_report = now
+                if written_in_attempt != expected_len:
+                    raise http.client.IncompleteRead(b"", expected_len - written_in_attempt)
+                return
+            except (_RangeUnsupportedError, urllib.error.HTTPError):
+                raise
+            except Exception as err:
+                if "任务已取消" in str(err):
+                    abort.set()
+                    raise
+                if written_in_attempt:
+                    with lock:
+                        received = max(0, received - written_in_attempt)
+                last_error = err
+                if attempt < 2 and not abort.is_set():
+                    time.sleep(0.3 * (attempt + 1))
+                    continue
+                abort.set()
+                raise
+        if last_error is not None:
+            abort.set()
+            raise last_error
 
     with ThreadPoolExecutor(max_workers=len(parts)) as pool:
         futures = [pool.submit(download_range, s, e) for s, e in parts]
@@ -460,38 +530,49 @@ def download(url, destination, report, proxy="", cancel=None, workers=4, on_tran
     opener = network(proxy, accept="*/*")
     failure = None
     workers = max(1, min(16, int(workers) if workers else 4))
-    for _attempt in range(2):
+    for attempt in range(2):
         destination.unlink(missing_ok=True)
         try:
             # 探测 Range 支持与文件大小
             if workers > 1:
                 try:
-                    probe_req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+                    probe_req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"})
                     with opener.open(probe_req, timeout=20) as probe_resp:
+                        status = getattr(probe_resp, "status", None) or getattr(probe_resp, "code", None)
                         cr = probe_resp.headers.get("Content-Range", "")
+                        etag = (probe_resp.headers.get("ETag") or "").strip()
                         total_m = re.search(r"/(\d+)$", cr)
-                        if probe_resp.status == 206 and total_m:
+                        if status == 206 and total_m:
                             total = int(total_m.group(1))
                             if total >= 2 * 1024 * 1024:
-                                return _download_chunked(opener, url, destination, total, workers, report, cancel, on_transfer)
-                except urllib.error.HTTPError:
-                    raise
+                                try:
+                                    return _download_chunked(opener, url, destination, total, workers, report, cancel, on_transfer, etag=etag)
+                                except _RangeUnsupportedError:
+                                    destination.unlink(missing_ok=True)
+                except urllib.error.HTTPError as http_err:
+                    if http_err.code not in (405, 416, 501):
+                        raise
+                except _RangeUnsupportedError:
+                    destination.unlink(missing_ok=True)
                 except Exception:
                     pass
             return _download_stream(opener, url, destination, report, cancel, on_transfer)
-        except urllib.error.URLError as error:
-            if isinstance(error, urllib.error.HTTPError):
-                raise
+        except urllib.error.HTTPError:
+            destination.unlink(missing_ok=True)
+            raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
             failure = error
             destination.unlink(missing_ok=True)
+            if attempt == 0:
+                time.sleep(0.4)
     raise RuntimeError("下载失败，请检查网络或代理后重试。") from failure
 
 
 @download_fallback
-def download_verified(release, asset, destination, proxy, report, cancel=None, workers=4, on_transfer=None):
+def download_verified(release, asset, destination, proxy, report, cancel=None, workers=4, on_transfer=None, expected_digest=None):
     report(None, f"准备下载：{asset['name']} | 发布版本={release.get('tag', '未知')} | 目标={destination}")
     opener = network(proxy, accept="*/*")
-    expected = expected_sha256(release, asset, opener)
+    expected = expected_digest if expected_digest is not None else expected_sha256(release, asset, opener)
     try:
         actual = download(asset["url"], destination, report, proxy, cancel, workers=workers, on_transfer=on_transfer)
     finally:

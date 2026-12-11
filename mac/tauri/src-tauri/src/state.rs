@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -177,6 +178,8 @@ impl Default for SavedConfig {
     }
 }
 
+pub const MAX_JOB_LINES: usize = 2000;
+
 pub struct ActiveJob {
     pub id: String,
     pub done: bool,
@@ -187,10 +190,19 @@ pub struct ActiveJob {
     pub lines: Vec<String>,
     pub checked_ids: Vec<String>,
     pub cancelled: Arc<AtomicBool>,
+    pub cancel_notify: Arc<Notify>,
     pub request: Option<serde_json::Value>,
 }
 
 impl ActiveJob {
+    pub fn push_line(&mut self, line: String) {
+        self.lines.push(line);
+        if self.lines.len() > MAX_JOB_LINES {
+            let excess = self.lines.len() - MAX_JOB_LINES;
+            self.lines.drain(..excess);
+        }
+    }
+
     pub fn snapshot(&self) -> JobSnapshot {
         JobSnapshot {
             id: self.id.clone(),
@@ -233,14 +245,15 @@ impl JobQueue {
     pub fn cancel_all(&mut self) {
         for job in self.items.iter_mut().filter(|job| !job.done) {
             job.cancelled.store(true, Ordering::SeqCst);
+            job.cancel_notify.notify_waiters();
             if job.queued {
                 job.done = true;
                 job.queued = false;
                 job.request = None;
                 job.error = "排队检查已取消。".to_string();
-                job.lines.push("排队检查已取消。".to_string());
+                job.push_line("排队检查已取消。".to_string());
             } else {
-                job.lines.push("正在取消任务，请等待当前文件操作安全结束。".to_string());
+                job.push_line("正在取消任务，请等待当前文件操作安全结束。".to_string());
             }
         }
     }
@@ -256,7 +269,8 @@ impl JobQueue {
 pub struct AppState {
     pub config: Mutex<SavedConfig>,
     pub job: Mutex<JobQueue>,
-    pub cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
+    pub installed_apps_cache: Mutex<Option<(Instant, Vec<crate::installed_apps::InstalledApp>)>>,
+    pub persistent_worker: tokio::sync::Mutex<Option<crate::native_tasks::PersistentWorker>>,
 }
 
 impl Default for AppState {
@@ -265,7 +279,8 @@ impl Default for AppState {
         Self {
             config: Mutex::new(config),
             job: Mutex::new(JobQueue::default()),
-            cache: Mutex::new(HashMap::new()),
+            installed_apps_cache: Mutex::new(None),
+            persistent_worker: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -277,9 +292,10 @@ pub fn config_path() -> PathBuf {
     base.join("CPA-Unified-Manager").join("tauri_state.json")
 }
 
-pub fn load_config() -> SavedConfig {
-    let path = config_path();
-    if let Ok(content) = std::fs::read_to_string(&path) {
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn load_config_from(path: &std::path::Path) -> SavedConfig {
+    if let Ok(content) = std::fs::read_to_string(path) {
         if let Ok(mut cfg) = serde_json::from_str::<SavedConfig>(&content) {
             let mut changed = false;
             for record in &mut cfg.packages {
@@ -294,24 +310,64 @@ pub fn load_config() -> SavedConfig {
                 }
             }
             if changed {
-                save_config(&cfg);
+                save_config_to(path, &cfg);
             }
             return cfg;
         }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = path.with_file_name(format!("tauri_state.json.corrupt.{ts}"));
+        if let Err(err) = std::fs::rename(path, &backup) {
+            eprintln!("备份损坏配置文件失败: {err}");
+        }
     }
     let default_cfg = SavedConfig::default();
-    save_config(&default_cfg);
+    save_config_to(path, &default_cfg);
     default_cfg
 }
 
-pub fn save_config(cfg: &SavedConfig) {
-    let path = config_path();
+pub fn load_config() -> SavedConfig {
+    load_config_from(&config_path())
+}
+
+pub fn save_config_to(path: &std::path::Path, cfg: &SavedConfig) {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            eprintln!("创建配置目录失败: {err}");
+            return;
+        }
     }
-    if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path, json);
+    let json = match serde_json::to_string_pretty(cfg) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("序列化配置失败: {err}");
+            return;
+        }
+    };
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".tauri_state.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        eprintln!("写入配置失败: {err}");
+        let _ = std::fs::remove_file(&tmp);
     }
+}
+
+pub fn save_config(cfg: &SavedConfig) {
+    save_config_to(&config_path(), cfg);
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

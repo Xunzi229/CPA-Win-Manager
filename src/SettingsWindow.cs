@@ -297,8 +297,7 @@ namespace CpaManager
             updBtns.Children.Add(_managerCheckBtn);
 
             _managerInstallBtn = new Button { Content = "更新管理器", Margin = new Thickness(8, 0, 8, 0) };
-            object primaryStyle = Application.Current != null ? Application.Current.TryFindResource("PrimaryButton") : null;
-            if (primaryStyle is Style) _managerInstallBtn.Style = (Style)primaryStyle;
+            AppTheme.ApplyStyle(_managerInstallBtn, "PrimaryButton");
             _managerInstallBtn.Click += delegate { if (Persist(false)) app.InstallManagerUpdate(this); };
             updBtns.Children.Add(_managerInstallBtn);
 
@@ -306,7 +305,7 @@ namespace CpaManager
             relPageBtn.Click += delegate
             {
                 string url = ManagerUpdateBackend.Repository + (app.IncludePrerelease ? "/releases" : "/releases/latest");
-                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+                AppTheme.SafeShellOpen(url);
             };
             updBtns.Children.Add(relPageBtn);
             updContent.Children.Add(updBtns);

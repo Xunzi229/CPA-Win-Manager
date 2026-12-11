@@ -190,15 +190,15 @@ namespace CpaManager
             _dragBar.MouseMove += OnBarMove;
             _dragBar.MouseLeftButtonUp += OnBarUp;
 
-            _logBox.ContextMenu = BuildContextMenu();
-            _dragBar.ContextMenu = BuildContextMenu();
-            title.ContextMenu = BuildContextMenu();
+            ContextMenu sharedMenu = BuildContextMenu();
+            _logBox.ContextMenu = sharedMenu;
+            _dragBar.ContextMenu = sharedMenu;
+            title.ContextMenu = sharedMenu;
         }
 
         private static void ApplyButtonStyle(Button btn, string key)
         {
-            object style = Application.Current != null ? Application.Current.TryFindResource(key) : null;
-            if (style is Style) btn.Style = (Style)style;
+            AppTheme.ApplyStyle(btn, key);
         }
 
         public void UpdateDownload(SoftwareJob job, string ev, object value, string name)
@@ -281,12 +281,32 @@ namespace CpaManager
             if (string.IsNullOrEmpty(text)) return;
             string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             string stamp = DateTime.Now.ToString("HH:mm:ss ", CultureInfo.InvariantCulture);
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].Trim();
                 if (string.IsNullOrEmpty(line)) continue;
                 bool hasStamp = line.Length >= 9 && line[2] == ':' && line[5] == ':' && line[8] == ' ';
-                _logBox.AppendText((hasStamp ? line : (stamp + line)) + Environment.NewLine);
+                sb.Append(hasStamp ? line : (stamp + line));
+                sb.Append(Environment.NewLine);
+            }
+            if (sb.Length == 0) return;
+            _logBox.AppendText(sb.ToString());
+            if (_logBox.LineCount > 2200)
+            {
+                string full = _logBox.Text;
+                int keepLines = 1800;
+                int idx = full.Length;
+                while (keepLines > 0 && idx > 0)
+                {
+                    idx = full.LastIndexOf('\n', idx - 1);
+                    if (idx < 0) break;
+                    keepLines--;
+                }
+                if (idx > 0 && idx + 1 < full.Length)
+                {
+                    _logBox.Text = full.Substring(idx + 1);
+                }
             }
             _logBox.ScrollToEnd();
         }
@@ -370,7 +390,7 @@ namespace CpaManager
             menu.Opened += delegate
             {
                 copyItem.IsEnabled = !string.IsNullOrEmpty(_logBox.SelectedText);
-                clearItem.IsEnabled = !string.IsNullOrWhiteSpace(_logBox.Text);
+                clearItem.IsEnabled = _logBox.Text.Length > 0;
             };
             return menu;
         }
@@ -520,29 +540,46 @@ namespace CpaManager
 
         public void SetActionVisual(int idx, string text, bool visible, bool enabled, bool muted, Brush bg, Brush fg, Brush border, string helpText)
         {
-            ActionBtnText[idx] = text;
-            ActionBtnVisible[idx] = visible ? Visibility.Visible : Visibility.Collapsed;
-            ActionBtnEnabled[idx] = enabled;
-            if (!enabled || muted)
+            Visibility newVis = visible ? Visibility.Visible : Visibility.Collapsed;
+            Brush newBg = (!enabled || muted) ? AppTheme.Brush(AppTheme.DisabledBgColor) : bg;
+            Brush newFg = (!enabled || muted) ? AppTheme.Brush(AppTheme.DisabledFgColor) : fg;
+            Brush newBorder = (!enabled || muted) ? AppTheme.Brush(AppTheme.DisabledBorderColor) : border;
+
+            if (ActionBtnText[idx] != text)
             {
-                ActionBtnBg[idx] = AppTheme.Brush(AppTheme.DisabledBgColor);
-                ActionBtnFg[idx] = AppTheme.Brush(AppTheme.DisabledFgColor);
-                ActionBtnBorder[idx] = AppTheme.Brush(AppTheme.DisabledBorderColor);
+                ActionBtnText[idx] = text;
+                Notify("ActionText" + idx);
             }
-            else
+            if (ActionBtnVisible[idx] != newVis)
             {
-                ActionBtnBg[idx] = bg;
-                ActionBtnFg[idx] = fg;
-                ActionBtnBorder[idx] = border;
+                ActionBtnVisible[idx] = newVis;
+                Notify("ActionVis" + idx);
             }
-            ActionBtnToolTip[idx] = helpText;
-            Notify("ActionText" + idx);
-            Notify("ActionVis" + idx);
-            Notify("ActionEnabled" + idx);
-            Notify("ActionBg" + idx);
-            Notify("ActionFg" + idx);
-            Notify("ActionBorder" + idx);
-            Notify("ActionTip" + idx);
+            if (ActionBtnEnabled[idx] != enabled)
+            {
+                ActionBtnEnabled[idx] = enabled;
+                Notify("ActionEnabled" + idx);
+            }
+            if (!Equals(ActionBtnBg[idx], newBg))
+            {
+                ActionBtnBg[idx] = newBg;
+                Notify("ActionBg" + idx);
+            }
+            if (!Equals(ActionBtnFg[idx], newFg))
+            {
+                ActionBtnFg[idx] = newFg;
+                Notify("ActionFg" + idx);
+            }
+            if (!Equals(ActionBtnBorder[idx], newBorder))
+            {
+                ActionBtnBorder[idx] = newBorder;
+                Notify("ActionBorder" + idx);
+            }
+            if (ActionBtnToolTip[idx] != helpText)
+            {
+                ActionBtnToolTip[idx] = helpText;
+                Notify("ActionTip" + idx);
+            }
         }
 
         public readonly string[] ActionBtnText = new string[4] { "", "", "", "" };
@@ -642,6 +679,13 @@ namespace CpaManager
         private bool _sortDescending;
         private int _visibleRows;
         private int _rowHeight = AppConfig.DefaultRowHeight;
+
+        private Func<string, bool> _rowPending;
+
+        public void SetRowPendingCheck(Func<string, bool> rowPending)
+        {
+            _rowPending = rowPending;
+        }
 
         public event Action<string> SelectionChanged;
         public event Action<string, string> CellDoubleClicked;
@@ -752,6 +796,7 @@ namespace CpaManager
             _actionGrid.SelectionChanged += delegate
             {
                 if (_syncingSelection) return;
+                bool changed = false;
                 _syncingSelection = true;
                 try
                 {
@@ -759,9 +804,15 @@ namespace CpaManager
                     {
                         CloseEditor();
                         _mainGrid.SelectedItem = _actionGrid.SelectedItem;
+                        changed = true;
                     }
                 }
                 finally { _syncingSelection = false; }
+                if (changed && SelectionChanged != null)
+                {
+                    SoftwareTableRow row = _mainGrid.SelectedItem as SoftwareTableRow;
+                    SelectionChanged(row != null ? row.Id : null);
+                }
             };
 
             _mainGrid.Loaded += delegate { HookScrollSync(); };
@@ -1063,6 +1114,11 @@ namespace CpaManager
 
         public void UpsertRow(string id, string[] values, bool installed, bool pinned, bool hasUpdate, bool isPreview)
         {
+            UpsertRow(id, values, installed, pinned, hasUpdate, isPreview, false);
+        }
+
+        public void UpsertRow(string id, string[] values, bool installed, bool pinned, bool hasUpdate, bool isPreview, bool deferRefresh)
+        {
             SoftwareTableRow row = null;
             for (int i = 0; i < _rows.Count; i++)
             {
@@ -1091,7 +1147,7 @@ namespace CpaManager
                 if (values.Length > 4) row.Col4 = values[4];
                 if (values.Length > 5) row.Col5 = values[5];
             }
-            RefreshRowActions(row);
+            if (!deferRefresh) RefreshRowActions(row);
             if (isNew) _rows.Add(row);
         }
 
@@ -1273,8 +1329,16 @@ namespace CpaManager
                 {
                     SelectRow(selected);
                 }
+                if (_actionGrid.SelectedItem != _mainGrid.SelectedItem)
+                {
+                    _actionGrid.SelectedItem = _mainGrid.SelectedItem;
+                }
             }
             finally { _syncingSelection = false; }
+            if (SelectedId != selected && SelectionChanged != null)
+            {
+                SelectionChanged(SelectedId);
+            }
 
             for (int i = 0; i < _columns.Length; i++)
             {
@@ -1287,6 +1351,7 @@ namespace CpaManager
         public void TogglePin(string rowId)
         {
             if (!_allowed() || _profilesProvider == null) return;
+            if (_rowPending != null && _rowPending(rowId)) return;
             List<Dictionary<string, object>> profiles = _profilesProvider();
             Dictionary<string, object> prof = null;
             for (int i = 0; i < profiles.Count; i++)
@@ -2230,8 +2295,7 @@ namespace CpaManager
 
         private static void OpenBrowser(string url)
         {
-            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
-            catch { }
+            AppTheme.SafeShellOpen(url);
         }
     }
 }

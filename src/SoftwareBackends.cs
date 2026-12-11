@@ -80,23 +80,45 @@ namespace CpaManager
                         asset.TryGetValue("updated_at", out assetUpd);
                         if (!Equals(savedId, assetId) || !Equals(savedUpd, assetUpd)) return false;
                     }
-                    Action checkCancel = cancel != null ? (Action)cancel.CheckCancel : null;
-                    string actual = FileSafety.Sha256File(pkgPath, checkCancel);
-                    if (!string.Equals(actual, savedDigest, StringComparison.OrdinalIgnoreCase)) return false;
-
-                    using (FileStream src = File.OpenRead(pkgPath))
-                    using (FileStream dst = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+                    bool copiedOk = false;
+                    try
                     {
-                        byte[] buf = new byte[256 * 1024];
-                        int read;
-                        while ((read = src.Read(buf, 0, buf.Length)) > 0)
+                        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                        using (FileStream src = File.OpenRead(pkgPath))
+                        using (FileStream dst = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
                         {
-                            if (cancel != null) cancel.CheckCancel();
-                            dst.Write(buf, 0, read);
+                            byte[] buf = new byte[256 * 1024];
+                            int read;
+                            while ((read = src.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                if (cancel != null) cancel.CheckCancel();
+                                sha.TransformBlock(buf, 0, read, null, 0);
+                                dst.Write(buf, 0, read);
+                            }
+                            sha.TransformFinalBlock(new byte[0], 0, 0);
+                            StringBuilder sb = new StringBuilder(64);
+                            byte[] hash = sha.Hash;
+                            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                            if (!string.Equals(sb.ToString(), savedDigest, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return false;
+                            }
+                        }
+                        copiedOk = true;
+                        return true;
+                    }
+                    finally
+                    {
+                        if (!copiedOk)
+                        {
+                            try { if (File.Exists(destination)) File.Delete(destination); } catch { }
                         }
                     }
-                    return true;
                 }
+            }
+            catch (DownloadCancelled)
+            {
+                throw;
             }
             catch
             {
@@ -120,7 +142,38 @@ namespace CpaManager
             catch { }
         }
 
-        private static void SavePackage(string cacheDir, Dictionary<string, object> record, Dictionary<string, object> asset, string archive)
+        private static void PruneStalePackages(string currentCacheDir, string repository)
+        {
+            if (string.IsNullOrEmpty(repository) || !Directory.Exists(PackageCacheDir)) return;
+            try
+            {
+                string currentFull = Path.GetFullPath(currentCacheDir);
+                string[] dirs = Directory.GetDirectories(PackageCacheDir);
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string dir = dirs[i];
+                    if (string.Equals(Path.GetFullPath(dir), currentFull, StringComparison.OrdinalIgnoreCase)) continue;
+                    string metaPath = Path.Combine(dir, "metadata.json");
+                    if (!File.Exists(metaPath)) continue;
+                    try
+                    {
+                        Dictionary<string, object> saved = JsonUtil.ParseDict(File.ReadAllText(metaPath, Encoding.UTF8));
+                        if (!string.Equals(JsonUtil.GetString(saved, "repository", ""), repository, StringComparison.OrdinalIgnoreCase)) continue;
+                        using (new UpdateLock(dir))
+                        {
+                            string pkg = Path.Combine(dir, "package");
+                            if (File.Exists(pkg)) File.Delete(pkg);
+                            if (File.Exists(metaPath)) File.Delete(metaPath);
+                        }
+                        try { Directory.Delete(dir, false); } catch { }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void SavePackage(string cacheDir, Dictionary<string, object> record, Dictionary<string, object> asset, string archive, string knownSha256)
         {
             Directory.CreateDirectory(cacheDir);
             using (new UpdateLock(cacheDir))
@@ -138,7 +191,7 @@ namespace CpaManager
                     asset.TryGetValue("updated_at", out updVal);
                     payload["id"] = idVal;
                     payload["updated_at"] = updVal;
-                    payload["sha256"] = FileSafety.Sha256File(pending, null);
+                    payload["sha256"] = !string.IsNullOrEmpty(knownSha256) ? knownSha256.ToLowerInvariant() : FileSafety.Sha256File(pending, null);
                     File.WriteAllText(pendingMeta, JsonUtil.Stringify(payload, false), new UTF8Encoding(false));
                     FileSafety.AtomicReplace(pending, pkg, 4);
                     FileSafety.AtomicReplace(pendingMeta, meta, 4);
@@ -149,15 +202,17 @@ namespace CpaManager
                     try { if (File.Exists(pendingMeta)) File.Delete(pendingMeta); } catch { }
                 }
             }
+            PruneStalePackages(cacheDir, JsonUtil.GetString(record, "repository", ""));
         }
 
         private static void DownloadFresh(Dictionary<string, object> release, Dictionary<string, object> asset, string archive, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers, string cacheDir, Dictionary<string, object> record)
         {
-            GitHubBackend.Download(release, asset, archive, route, report, cancel, workers, null);
+            string sha256;
+            GitHubBackend.Download(release, asset, archive, route, report, cancel, workers, null, out sha256);
             if (cancel != null) cancel.CheckCancel();
             try
             {
-                SavePackage(cacheDir, record, asset, archive);
+                SavePackage(cacheDir, record, asset, archive, sha256);
                 if (report != null) report(80, "下载完成，已缓存安装包，正在准备安装。");
             }
             catch (Exception ex)
@@ -198,11 +253,10 @@ namespace CpaManager
                 {
                     Dictionary<string, object> item = kv.Value as Dictionary<string, object>;
                     if (item == null) continue;
-                    string rawRepo = JsonUtil.GetString(item, "repository", "")
-                                     ?? JsonUtil.GetString(item, "url", "")
-                                     ?? JsonUtil.GetString(item, "repo", "")
-                                     ?? kv.Key;
-                    if (string.IsNullOrEmpty(rawRepo)) rawRepo = kv.Key;
+                    string rawRepo = NonEmpty(
+                        JsonUtil.GetString(item, "repository", ""),
+                        JsonUtil.GetString(item, "url", ""),
+                        NonEmpty(JsonUtil.GetString(item, "repo", ""), kv.Key, ""));
                     string repo;
                     try { repo = RecordRepository(rawRepo); }
                     catch { continue; }
@@ -580,7 +634,17 @@ namespace CpaManager
                                     if (existed)
                                     {
                                         string bak = FileSafety.RelativeToFullPath(backup, rel);
-                                        FileSafety.AtomicReplace(bak, dst, 4);
+                                        string dstDir = Path.GetDirectoryName(dst);
+                                        string tmpDst = Path.Combine(dstDir, ".rollback-" + Guid.NewGuid().ToString("N"));
+                                        try
+                                        {
+                                            File.Copy(bak, tmpDst, true);
+                                            FileSafety.AtomicReplace(tmpDst, dst, 4);
+                                        }
+                                        finally
+                                        {
+                                            try { if (File.Exists(tmpDst)) File.Delete(tmpDst); } catch { }
+                                        }
                                     }
                                     else if (File.Exists(dst))
                                     {
@@ -801,12 +865,21 @@ namespace CpaManager
         public static Dictionary<string, object> SelectedAsset(Dictionary<string, object> profile)
         {
             Dictionary<string, object> release = JsonUtil.GetDict(profile, "release");
-            if (release == null || JsonUtil.GetList(release, "assets") == null) return null;
+            List<object> assets = JsonUtil.GetList(release, "assets");
+            if (release == null || assets == null) return null;
             string name = JsonUtil.GetString(profile, "selected_asset", "");
-            List<Dictionary<string, object>> cands = GitHubBackend.Candidates(release, "安装器");
-            for (int i = 0; i < cands.Count; i++)
+            if (string.IsNullOrEmpty(name)) return null;
+            for (int i = 0; i < assets.Count; i++)
             {
-                if (JsonUtil.GetString(cands[i], "name", "") == name) return cands[i];
+                Dictionary<string, object> a = assets[i] as Dictionary<string, object>;
+                if (a == null) continue;
+                string itemName = JsonUtil.GetString(a, "name", "");
+                if (itemName != name) continue;
+                string lower = itemName.ToLowerInvariant();
+                if (lower.EndsWith(".exe", StringComparison.Ordinal) || lower.EndsWith(".msi", StringComparison.Ordinal))
+                {
+                    return a;
+                }
             }
             return null;
         }
@@ -948,7 +1021,8 @@ namespace CpaManager
                         if (size <= 0) continue;
                         if (expected != null)
                         {
-                            if (!string.Equals(FileSafety.Sha256File(path, null), expected, StringComparison.OrdinalIgnoreCase)) continue;
+                            Action cancelCheck = cancel != null ? (Action)cancel.CheckCancel : null;
+                            if (!string.Equals(FileSafety.Sha256File(path, cancelCheck), expected, StringComparison.OrdinalIgnoreCase)) continue;
                         }
                         else if (!assetSize.HasValue || size != assetSize.Value)
                         {
@@ -997,6 +1071,11 @@ namespace CpaManager
 
         public static void RememberDownload(Dictionary<string, object> profile, Dictionary<string, object> asset, string path)
         {
+            RememberDownload(profile, asset, path, null);
+        }
+
+        public static void RememberDownload(Dictionary<string, object> profile, Dictionary<string, object> asset, string path, string knownSha256)
+        {
             List<object> history = JsonUtil.GetList(profile, "history");
             if (history == null)
             {
@@ -1012,12 +1091,18 @@ namespace CpaManager
             rec["path"] = path;
             rec["directory"] = Path.GetDirectoryName(path);
             rec["layout"] = "flat";
-            rec["sha256"] = FileSafety.Sha256File(path, null);
+            rec["sha256"] = !string.IsNullOrEmpty(knownSha256) ? knownSha256.ToLowerInvariant() : FileSafety.Sha256File(path, null);
             rec["repository"] = JsonUtil.GetString(profile, "repository", "");
             history.Add(rec);
         }
 
         public static string DownloadInstaller(Dictionary<string, object> release, Dictionary<string, object> asset, string directory, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers)
+        {
+            string unusedSha;
+            return DownloadInstaller(release, asset, directory, route, report, cancel, workers, out unusedSha);
+        }
+
+        public static string DownloadInstaller(Dictionary<string, object> release, Dictionary<string, object> asset, string directory, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers, out string computedSha256)
         {
             string root = Path.GetFullPath(directory);
             Directory.CreateDirectory(root);
@@ -1030,19 +1115,27 @@ namespace CpaManager
             }
             string tempDir = Path.Combine(Path.GetTempPath(), "github-installer-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(tempDir);
+            string stagedDest = null;
             try
             {
                 string source = Path.Combine(tempDir, "installer");
-                GitHubBackend.Download(release, asset, source, route, report, cancel, workers, null);
+                GitHubBackend.Download(release, asset, source, route, report, cancel, workers, null, out computedSha256);
                 if (cancel != null) cancel.CheckCancel();
                 if (report != null) report(80, "下载完成，正在保存安装器。");
                 string output = Path.Combine(root, "installer-" + Guid.NewGuid().ToString("N").Substring(0, 8) + "-" + filename);
+                stagedDest = Path.Combine(root, ".installer-tmp-" + Guid.NewGuid().ToString("N"));
                 if (cancel != null) cancel.BeginCommit();
-                File.Copy(source, output, false);
+                File.Copy(source, stagedDest, true);
+                FileSafety.AtomicReplace(stagedDest, output, 4);
+                stagedDest = null;
                 return output;
             }
             finally
             {
+                if (!string.IsNullOrEmpty(stagedDest))
+                {
+                    try { if (File.Exists(stagedDest)) File.Delete(stagedDest); } catch { }
+                }
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
         }
@@ -1077,8 +1170,9 @@ namespace CpaManager
                 return copy;
             }
             string folder = Path.GetFullPath(directory);
-            path = DownloadInstaller(JsonUtil.GetDict(copy, "release"), asset, folder, route, report, cancel, workers);
-            RememberDownload(copy, asset, path);
+            string computedSha256;
+            path = DownloadInstaller(JsonUtil.GetDict(copy, "release"), asset, folder, route, report, cancel, workers, out computedSha256);
+            RememberDownload(copy, asset, path, computedSha256);
             if (cancel != null) cancel.CheckCancel();
             if (report != null) report(100, "安装包已保存：" + path);
             return copy;
@@ -1107,8 +1201,13 @@ namespace CpaManager
                     string fileName = Path.GetFileName(path);
                     string ext = Path.GetExtension(path).ToLowerInvariant();
 
+                    string pathDir = Path.GetDirectoryName(path);
+                    if (string.IsNullOrEmpty(pathDir))
+                    {
+                        throw new ArgumentException("下载记录的路径缺少目录信息。");
+                    }
                     if ((!flat && Path.GetFileName(folder) != FolderName(owner)) ||
-                        !string.Equals(FileSafety.GetFinalPath(Path.GetDirectoryName(path)), FileSafety.GetFinalPath(folder), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(FileSafety.GetFinalPath(pathDir), FileSafety.GetFinalPath(folder), StringComparison.OrdinalIgnoreCase) ||
                         !fileName.StartsWith("installer-", StringComparison.Ordinal) ||
                         (ext != ".exe" && ext != ".msi") ||
                         FileSafety.IsReparsePoint(path) ||
@@ -1116,7 +1215,7 @@ namespace CpaManager
                     {
                         throw new ArgumentException("下载记录的路径不属于该软件的安装包目录。");
                     }
-                    if (flat && File.Exists(path) && FileSafety.Sha256File(path, null) != JsonUtil.GetString(rec, "sha256", ""))
+                    if (flat && File.Exists(path) && !string.Equals(FileSafety.Sha256File(path, null), JsonUtil.GetString(rec, "sha256", ""), StringComparison.OrdinalIgnoreCase))
                     {
                         throw new ArgumentException("下载包内容已改变，保留该文件。");
                     }
@@ -1168,6 +1267,7 @@ namespace CpaManager
                     cachedAssets.Add(d);
                 }
             }
+            HashSet<string> seenDiscards = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < cachedAssets.Count; i++)
             {
                 string url = JsonUtil.GetString(cachedAssets[i], "url", "");
@@ -1178,6 +1278,7 @@ namespace CpaManager
                         string id = cachedAssets[i].ContainsKey("identity")
                             ? JsonUtil.GetString(cachedAssets[i], "identity", "")
                             : GitHubBackend.AssetIdentity(cachedAssets[i]);
+                        if (!seenDiscards.Add(url + "\n" + (id ?? ""))) continue;
                         DownloadEngine.Discard(url, id, null);
                     }
                     catch (Exception ex)

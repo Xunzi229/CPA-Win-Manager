@@ -2,14 +2,43 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Notify;
 
 use crate::state::{save_config, ActiveJob, AppState, JobQueue, SavedConfig};
 
 static NEXT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct PersistentWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    diagnostics: tokio::task::JoinHandle<String>,
+}
+
+impl Drop for PersistentWorker {
+    fn drop(&mut self) {
+        self.diagnostics.abort();
+        let _ = self.child.start_kill();
+    }
+}
+
+pub fn shutdown_persistent_worker(app: &AppHandle) {
+    let worker = {
+        let state = app.state::<AppState>();
+        let mut guard = match state.persistent_worker.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        guard.take()
+    };
+    drop(worker);
+}
 
 fn worker_path(app: &AppHandle) -> Result<PathBuf, String> {
     let bundled = app.path().resource_dir().map_err(|error| error.to_string())?.join("cpa-native-worker");
@@ -26,12 +55,35 @@ fn worker_path(app: &AppHandle) -> Result<PathBuf, String> {
 pub fn request(app: &AppHandle, cfg: &SavedConfig, scope: &str, action: &str, body: Value) -> Value {
     let executable = std::env::current_exe().unwrap_or_default();
     let source = if cfg!(debug_assertions) {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
     } else {
-        executable.parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()
+        executable
+            .ancestors()
+            .nth(3)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
     };
     let _ = app;
     json!({"config": cfg, "scope": scope, "action": action, "body": body, "source_root": source})
+}
+
+fn normalize_cmp_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = crate::state::expand_tilde(trimmed);
+    let resolved = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+    let text = resolved.to_string_lossy().to_string();
+    if text.len() > 1 {
+        text.trim_end_matches('/').to_string()
+    } else {
+        text
+    }
 }
 
 fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
@@ -51,7 +103,9 @@ fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
         "project" => {
             let key = event["key"].as_str().ok_or("业务组件返回了无效项目。")?;
             let directory = if key == "cli" { &cfg.cli_directory } else { &cfg.plus_directory };
-            if crate::state::expand_tilde(directory).to_string_lossy() == event["directory"].as_str().unwrap_or("") {
+            let expected = normalize_cmp_path(directory);
+            let actual = normalize_cmp_path(event["directory"].as_str().unwrap_or(""));
+            if expected == actual {
                 let mut current = cfg.project_status.get(key).cloned().unwrap_or_else(|| json!({}));
                 if let Some(fields) = event["value"].as_object() {
                     for (field, update) in fields { current[field] = update.clone(); }
@@ -75,13 +129,46 @@ fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
     Ok(())
 }
 
+async fn handle_worker_event(app: &AppHandle, event: &Value, job_id: Option<&str>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if matches!(event["type"].as_str(), Some("record" | "project" | "download" | "done")) {
+        let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
+        apply_event(&mut cfg, event)?;
+        save_config(&cfg);
+    }
+    if matches!(event["type"].as_str(), Some("progress" | "check_finished" | "transfer")) {
+        if let Some(id) = job_id {
+            let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
+            if let Some(job) = jobs.get_mut(id).filter(|job| !job.done) {
+                if event["type"] == "transfer" {
+                    job.transfer = serde_json::from_value(event["transfer"].clone()).map_err(|e| e.to_string())?;
+                }
+                if let Some(progress) = event["progress"].as_f64() { job.progress = progress.clamp(0.0, 100.0) as u32; }
+                if let Some(line) = event["line"].as_str() { job.push_line(line.into()); }
+                if let Some(row_id) = event["id"].as_str() { job.checked_ids.push(row_id.into()); }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Value, String> {
     let mut child = tokio::process::Command::new(worker_path(app)?)
+        .kill_on_drop(true)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|error| format!("启动原生业务组件失败：{error}"))?;
     let mut input = child.stdin.take().ok_or("无法连接业务组件。")?;
-    input.write_all(format!("{request}\n").as_bytes()).await.map_err(|error| error.to_string())?;
-    let stderr = child.stderr.take().ok_or("无法读取组件诊断。")?;
+    if let Err(error) = input.write_all(format!("{request}\n").as_bytes()).await {
+        let _ = child.kill().await;
+        return Err(error.to_string());
+    }
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let _ = child.kill().await;
+            return Err("无法读取组件诊断。".into());
+        }
+    };
     let diagnostics = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut output = String::new();
@@ -90,61 +177,180 @@ async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Va
         }
         output
     });
-    let mut lines = BufReader::new(child.stdout.take().ok_or("无法读取组件输出。")?).lines();
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            diagnostics.abort();
+            let _ = child.kill().await;
+            return Err("无法读取组件输出。".into());
+        }
+    };
+    let mut lines = BufReader::new(stdout).lines();
+    let (cancel_flag, cancel_notify) = if let Some(id) = job_id {
+        let state = app.state::<AppState>();
+        let jobs = state.job.lock().map_err(|error| error.to_string())?;
+        jobs.get(id)
+            .map(|job| (Some(job.cancelled.clone()), Some(job.cancel_notify.clone())))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
     let mut result = None;
     let mut cancel_sent = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+
+    if cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        let _ = input.write_all(b"cancel\n").await;
+        cancel_sent = true;
+        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+    }
+
     loop {
+        let notify = cancel_notify.as_ref();
         tokio::select! {
             line = lines.next_line() => {
-                let Some(line) = line.map_err(|error| error.to_string())? else { break };
-                let event: Value = serde_json::from_str(&line).map_err(|error| format!("业务组件输出无效：{error}"))?;
-                let state = app.state::<AppState>();
-                if matches!(event["type"].as_str(), Some("record" | "project" | "download" | "done")) {
-                    let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
-                    apply_event(&mut cfg, &event)?;
-                    save_config(&cfg);
-                }
-                if matches!(event["type"].as_str(), Some("progress" | "check_finished" | "transfer")) {
-                    if let Some(id) = job_id {
-                        let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
-                        if let Some(job) = jobs.get_mut(id).filter(|job| !job.done) {
-                            if event["type"] == "transfer" {
-                                job.transfer = serde_json::from_value(event["transfer"].clone()).map_err(|e| e.to_string())?;
-                            }
-                            if let Some(progress) = event["progress"].as_f64() { job.progress = progress.clamp(0.0, 100.0) as u32; }
-                            if let Some(line) = event["line"].as_str() { job.lines.push(line.into()); }
-                            if let Some(row_id) = event["id"].as_str() { job.checked_ids.push(row_id.into()); }
-                        }
+                let line = match line {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) => {
+                        diagnostics.abort();
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(error.to_string());
                     }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Err(error) = handle_worker_event(app, &event, job_id).await {
+                    diagnostics.abort();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(error);
                 }
                 if event["type"] == "done" {
                     result = Some(if let Some(error) = event["error"].as_str() { Err(error.into()) } else { Ok(event["result"].clone()) });
+                    break;
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if !cancel_sent && job_id.is_some() => {
-                let cancelled = {
-                    let state = app.state::<AppState>();
-                    let jobs = state.job.lock().map_err(|error| error.to_string())?;
-                    job_id
-                        .and_then(|id| jobs.get(id))
-                        .is_some_and(|job| job.cancelled.load(Ordering::SeqCst))
-                };
-                if cancelled {
-                    input.write_all(b"cancel\n").await.map_err(|error| error.to_string())?;
-                    cancel_sent = true;
+            _ = async {
+                if let Some(n) = notify {
+                    n.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
                 }
+            }, if !cancel_sent && notify.is_some() => {
+                if cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    let _ = input.write_all(b"cancel\n").await;
+                    let _ = input.flush().await;
+                    cancel_sent = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                }
+            }
+            _ = async {
+                if let Some(deadline) = cancel_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if cancel_sent && cancel_deadline.is_some() => {
+                let _ = child.kill().await;
+                if result.is_none() {
+                    result = Some(Err("任务已取消。".into()));
+                }
+                break;
             }
         }
     }
     drop(input);
     let status = child.wait().await.map_err(|error| error.to_string())?;
     let diagnostic = diagnostics.await.unwrap_or_default();
+    if let Some(outcome) = result {
+        return outcome;
+    }
     if !status.success() { return Err(format!("业务组件异常退出：{status} {diagnostic}")); }
-    result.unwrap_or_else(|| Err(format!("业务组件未返回操作结果。{diagnostic}")))
+    Err(format!("业务组件未返回操作结果。{diagnostic}"))
+}
+
+async fn spawn_persistent_worker(app: &AppHandle) -> Result<PersistentWorker, String> {
+    let mut child = tokio::process::Command::new(worker_path(app)?)
+        .arg("--persistent")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| format!("启动原生业务组件失败：{error}"))?;
+    let stdin = child.stdin.take().ok_or("无法连接业务组件。")?;
+    let stderr = child.stderr.take().ok_or("无法读取组件诊断。")?;
+    let stdout = child.stdout.take().ok_or("无法读取组件输出。")?;
+    let diagnostics = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut output = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if output.len() < 8192 { output.push_str(&line); output.push('\n'); }
+        }
+        output
+    });
+    Ok(PersistentWorker {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout).lines(),
+        diagnostics,
+    })
+}
+
+async fn call_persistent_once(app: &AppHandle, worker: &mut PersistentWorker, request: &Value) -> Result<Value, String> {
+    let payload = format!("{request}\n");
+    worker.stdin.write_all(payload.as_bytes()).await.map_err(|e| e.to_string())?;
+    worker.stdin.flush().await.map_err(|e| e.to_string())?;
+    loop {
+        let Some(line) = worker.stdout.next_line().await.map_err(|e| e.to_string())? else {
+            return Err("原生业务组件连接已关闭。".into());
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        handle_worker_event(app, &event, None).await?;
+        if event["type"] == "done" {
+            return if let Some(error) = event["error"].as_str() {
+                Err(error.into())
+            } else {
+                Ok(event["result"].clone())
+            };
+        }
+    }
 }
 
 pub async fn call(app: &AppHandle, request: Value) -> Result<Value, String> {
-    run(app, request, None).await
+    let state = app.state::<AppState>();
+    let mut guard = state.persistent_worker.lock().await;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(spawn_persistent_worker(app).await?);
+        }
+        let worker = guard.as_mut().ok_or("原生业务组件不可用。")?;
+        match call_persistent_once(app, worker, &request).await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let worker_dead = guard.as_mut().and_then(|w| w.child.try_wait().ok().flatten()).is_some()
+                    || err.contains("连接已关闭")
+                    || err.contains("Broken pipe");
+                if worker_dead && attempt == 0 {
+                    *guard = None;
+                    continue;
+                }
+                if worker_dead {
+                    *guard = None;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err("原生业务组件无响应。".into())
 }
 
 pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value) -> Result<Option<Value>, String> {
@@ -163,6 +369,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
             lines: vec!["已加入检查队列，等待当前任务完成…".into()],
             checked_ids: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             request: Some(request),
         });
         return Ok(None);
@@ -177,6 +384,7 @@ pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value)
         lines: vec!["任务已开始。".into()],
         checked_ids: Vec::new(),
         cancelled: Arc::new(AtomicBool::new(false)),
+        cancel_notify: Arc::new(Notify::new()),
         request: None,
     });
     Ok(Some(request))
@@ -189,10 +397,10 @@ pub(crate) fn finish_and_take_next(jobs: &mut JobQueue, identity: &str, result: 
         job.request = None;
         if let Err(error) = result {
             job.error = error.clone();
-            job.lines.push(error);
+            job.push_line(error);
         } else {
             job.progress = 100;
-            job.lines.push("任务完成。".into());
+            job.push_line("任务完成。".into());
         }
     }
     jobs.prune_finished();
@@ -203,11 +411,11 @@ pub(crate) fn finish_and_take_next(jobs: &mut JobQueue, identity: &str, result: 
             job.queued = false;
             job.request = None;
             job.error = "排队检查已取消。".into();
-            job.lines.push("排队检查已取消。".into());
+            job.push_line("排队检查已取消。".into());
             continue;
         }
         job.queued = false;
-        job.lines.push("任务已开始。".into());
+        job.push_line("任务已开始。".into());
         if let Some(request) = job.request.take() {
             return Some((job.id.clone(), request));
         }
@@ -336,5 +544,29 @@ mod tests {
         assert_eq!(jobs.get("job-3").unwrap().error, "排队检查已取消。");
         assert!(finish_and_take_next(&mut jobs, "job-2", Err("任务已取消。".into())).is_none());
         assert!(!jobs.has_unfinished());
+    }
+
+    #[test]
+    fn project_events_match_trailing_slash_and_tilde() {
+        let mut cfg = SavedConfig::default();
+        let dir = format!("{}/", crate::state::expand_tilde(&cfg.cli_directory).to_string_lossy());
+        apply_event(&mut cfg, &json!({"type":"project", "key":"cli", "directory": dir, "value":{"latest":"2.0.0"}})).unwrap();
+        assert_eq!(cfg.project_status["cli"]["latest"], "2.0.0");
+    }
+
+    #[test]
+    fn config_save_atomic_and_corrupt_backup() {
+        let dir = std::env::temp_dir().join(format!("cpa-state-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_file = dir.join("tauri_state.json");
+        std::fs::write(&cfg_file, "{broken json").unwrap();
+        let loaded = crate::state::load_config_from(&cfg_file);
+        assert!(loaded.portable.is_empty());
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("tauri_state.json.corrupt."));
+        assert!(has_backup);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

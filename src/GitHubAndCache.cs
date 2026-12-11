@@ -126,7 +126,7 @@ namespace CpaManager
                 {
                     if (!maxAge.HasValue || (UnixSecondsNow() - entry.Key < maxAge.Value))
                     {
-                        if (ValidCatalog(entry.Value, repo)) return entry.Value;
+                        if (ValidCatalog(entry.Value, repo)) return new List<Dictionary<string, object>>(entry.Value);
                     }
                 }
             }
@@ -143,9 +143,10 @@ namespace CpaManager
             }
             catch { return; }
             double ts = timestamp.HasValue ? timestamp.Value : UnixSecondsNow();
+            List<Dictionary<string, object>> copy = new List<Dictionary<string, object>>(catalog);
             lock (CacheLock)
             {
-                CatalogCache[key] = new KeyValuePair<double, List<Dictionary<string, object>>>(ts, catalog);
+                CatalogCache[key] = new KeyValuePair<double, List<Dictionary<string, object>>>(ts, copy);
             }
         }
 
@@ -268,7 +269,7 @@ namespace CpaManager
         {
             string repo = RepositoryUtil.Normalize(value);
             string ownerRepo = repo.Substring("https://github.com/".Length).Trim('/');
-            string releasesUrl = "https://github.com/" + ownerRepo + "/releases";
+            string releasesUrl = "https://github.com/" + ownerRepo + "/releases/latest";
             string htmlText;
             string finalUrl;
             try
@@ -289,10 +290,10 @@ namespace CpaManager
             {
                 throw new InvalidOperationException("无法通过网页识别最新版本。");
             }
-            string tag = tagMatch.Groups[1].Value;
+            string tag = Uri.UnescapeDataString(tagMatch.Groups[1].Value);
             Match bodyM = Regex.Match(htmlText, @"data-test-selector=""body-content""[^>]*>(.*?)</div>", RegexOptions.Singleline);
             if (!bodyM.Success) bodyM = Regex.Match(htmlText, @"class=""markdown-body[^""]*""[^>]*>(.*?)</div>", RegexOptions.Singleline);
-            string notes = bodyM.Success ? Regex.Replace(bodyM.Groups[1].Value, @"<[^>]+>", "").Trim() : "暂无更新说明。";
+            string notes = bodyM.Success ? WebUtility.HtmlDecode(Regex.Replace(bodyM.Groups[1].Value, @"<[^>]+>", "")).Trim() : "暂无更新说明。";
 
             List<Dictionary<string, object>> assets = ScrapeExpandedAssets(repo, tag, route, effectiveRepo);
             if (assets.Count == 0)
@@ -509,37 +510,6 @@ namespace CpaManager
 
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
-            bool latestFailed403 = false;
-            if (!includePrerelease)
-            {
-                try
-                {
-                    Dictionary<string, object> latest = Releases(value, route);
-                    result.Add(latest);
-                    seen.Add(JsonUtil.GetString(latest, "tag", ""));
-                }
-                catch (Exception ex)
-                {
-                    if (IsRateLimited(ex))
-                    {
-                        latestFailed403 = true;
-                    }
-                    else
-                    {
-                        throw;
-                    }
-                    result.Clear();
-                    seen.Clear();
-                }
-            }
-
-            if (latestFailed403)
-            {
-                List<Dictionary<string, object>> scraped = ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
-                SetCachedCatalog(repo, scraped, includePrerelease, null);
-                return scraped;
-            }
-
             string ownerRepo = repo.Substring("https://github.com/".Length);
             List<object> data;
             try
@@ -576,6 +546,25 @@ namespace CpaManager
                     seen.Add(tagName);
                 }
                 catch { }
+            }
+
+            if (result.Count == 0 && !includePrerelease)
+            {
+                try
+                {
+                    Dictionary<string, object> latest = Releases(value, route);
+                    result.Add(latest);
+                }
+                catch (Exception ex)
+                {
+                    if (IsRateLimited(ex))
+                    {
+                        List<Dictionary<string, object>> scraped = ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
+                        SetCachedCatalog(repo, scraped, includePrerelease, null);
+                        return scraped;
+                    }
+                    throw;
+                }
             }
 
             if (result.Count == 0)
@@ -776,31 +765,35 @@ namespace CpaManager
             }
         }
 
-        private static bool Marked(string stem, string pattern)
-        {
-            return Regex.IsMatch(stem, @"(?<![a-z0-9])(?:" + pattern + @")(?![a-z0-9])");
-        }
+        private static readonly Regex TokenSplitRegex = new Regex(@"[-_\s()]+", RegexOptions.Compiled);
+        private static readonly Regex ForeignOsRegex = new Regex(@"(?<![a-z0-9])(?:linux|darwin|macos|osx|android|freebsd|ubuntu|unix)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex WindowsOsRegex = new Regex(@"(?<![a-z0-9])(?:windows|win|win32|win64)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex Arm64Regex = new Regex(@"(?<![a-z0-9])(?:arm64|aarch64|armv8a?)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex Amd64Regex = new Regex(@"(?<![a-z0-9])(?:amd64|x64|x86[_-]64|intel64|win64)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex X86Regex = new Regex(@"(?<![a-z0-9])(?:x86|i[3-6]86|ia32|x32|win32)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex Arm32Regex = new Regex(@"(?<![a-z0-9])(?:arm|armv7|armhf)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex InstallerMarkRegex = new Regex(@"(?<![a-z0-9])(?:setup|installer|install)(?![a-z0-9])", RegexOptions.Compiled);
 
         public static AssetScoreKey AssetScore(Dictionary<string, object> asset, string mode, string native)
         {
             string name = JsonUtil.GetString(asset, "name", "").ToLowerInvariant();
             int lastDot = name.LastIndexOf('.');
             string stem = lastDot > 0 ? name.Substring(0, lastDot) : name;
-            string[] splitTokens = Regex.Split(stem, @"[-_\s()]+");
+            string[] splitTokens = TokenSplitRegex.Split(stem);
             HashSet<string> tokens = new HashSet<string>(splitTokens, StringComparer.Ordinal);
 
-            bool foreign = Marked(stem, @"linux|darwin|macos|osx|android|freebsd|ubuntu|unix");
-            bool windows = Marked(stem, @"windows|win|win32|win64") || name.EndsWith(".exe", StringComparison.Ordinal) || name.EndsWith(".msi", StringComparison.Ordinal);
+            bool foreign = ForeignOsRegex.IsMatch(stem);
+            bool windows = WindowsOsRegex.IsMatch(stem) || name.EndsWith(".exe", StringComparison.Ordinal) || name.EndsWith(".msi", StringComparison.Ordinal);
 
             string architecture = null;
-            if (Marked(stem, @"arm64|aarch64|armv8a?")) architecture = "arm64";
-            else if (Marked(stem, @"amd64|x64|x86[_-]64|intel64|win64") || tokens.Contains("64") || tokens.Contains("amd")) architecture = "amd64";
-            else if (Marked(stem, @"x86|i[3-6]86|ia32|x32|win32") || tokens.Contains("86") || tokens.Contains("32")) architecture = "x86";
-            else if (Marked(stem, @"arm|armv7|armhf")) architecture = "arm32";
+            if (Arm64Regex.IsMatch(stem)) architecture = "arm64";
+            else if (Amd64Regex.IsMatch(stem) || tokens.Contains("64") || tokens.Contains("amd")) architecture = "amd64";
+            else if (X86Regex.IsMatch(stem) || tokens.Contains("86") || tokens.Contains("32")) architecture = "x86";
+            else if (Arm32Regex.IsMatch(stem)) architecture = "arm32";
 
             bool compatible = architecture == null || architecture == native || ((native == "amd64" || native == "arm64") && architecture == "x86");
             int archRank = (architecture == native) ? 0 : (architecture == null ? 1 : 2);
-            bool installer = Marked(stem, @"setup|installer|install") || name.EndsWith(".msi", StringComparison.Ordinal);
+            bool installer = InstallerMarkRegex.IsMatch(stem) || name.EndsWith(".msi", StringComparison.Ordinal);
             int packageRank = (mode == "安装器")
                 ? (installer ? 0 : 1)
                 : (installer ? 2 : (name.EndsWith(".zip", StringComparison.Ordinal) ? 0 : 1));
@@ -946,6 +939,12 @@ namespace CpaManager
 
         public static void Download(Dictionary<string, object> release, Dictionary<string, object> asset, string destination, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers, string cacheRoot)
         {
+            string unusedDigest;
+            Download(release, asset, destination, route, report, cancel, workers, cacheRoot, out unusedDigest);
+        }
+
+        public static void Download(Dictionary<string, object> release, Dictionary<string, object> asset, string destination, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers, string cacheRoot, out string computedDigest)
+        {
             List<object> relAssets = JsonUtil.GetList(release, "assets");
             bool found = false;
             if (relAssets != null)
@@ -964,7 +963,7 @@ namespace CpaManager
             }
             if (!found) throw new ArgumentException("附件不属于当前 Release。");
 
-            GitHubMirrorUtil.DownloadFallback<bool>(route, report, delegate(NetworkRoute activeRoute)
+            string downloadedDigest = GitHubMirrorUtil.DownloadFallback<string>(route, report, delegate(NetworkRoute activeRoute)
             {
                 string assetName = JsonUtil.GetString(asset, "name", "");
                 string assetUrl = JsonUtil.GetString(asset, "url", "");
@@ -999,7 +998,7 @@ namespace CpaManager
                     }
                     if (sums.Count == 1)
                     {
-                        string text = HttpEngine.ReadText(JsonUtil.GetString(sums[0], "url", ""), activeRoute, "CLIProxyAPI-Updater/1.0");
+                        string text = HttpEngine.ReadText(JsonUtil.GetString(sums[0], "url", ""), activeRoute, "CLIProxyAPI-Updater/1.0", cancel);
                         MatchCollection matches = Regex.Matches(text, @"^([a-fA-F0-9]{64})\s+\*?(?:\./)?" + Regex.Escape(assetName) + @"\s*$", RegexOptions.Multiline);
                         if (matches.Count != 1)
                         {
@@ -1022,8 +1021,9 @@ namespace CpaManager
                 {
                     report(75.0, expected != null ? "SHA256 校验通过。" : "发布者未提供可识别的 SHA256，已完成下载。");
                 }
-                return true;
+                return digest;
             });
+            computedDigest = downloadedDigest;
         }
     }
 
@@ -1036,10 +1036,11 @@ namespace CpaManager
         }
 
         public string DirectoryPath { get; private set; }
+        private readonly object _lock = new object();
         private readonly Dictionary<string, CacheItem> _items = new Dictionary<string, CacheItem>(StringComparer.Ordinal);
         private readonly HashSet<string> _dirty = new HashSet<string>(StringComparer.Ordinal);
 
-        public bool IsDirty { get { return _dirty.Count > 0; } }
+        public bool IsDirty { get { lock (_lock) { return _dirty.Count > 0; } } }
 
         public ReleaseCache(string directory)
         {
@@ -1068,50 +1069,53 @@ namespace CpaManager
             try { key = Key(repo, includePrerelease); }
             catch { return new List<Dictionary<string, object>>(); }
 
-            CacheItem item;
-            if (!_items.TryGetValue(key, out item))
+            lock (_lock)
             {
-                item = new CacheItem();
-                item.Timestamp = 0;
-                item.Catalog = new List<Dictionary<string, object>>();
-                if (!string.IsNullOrEmpty(DirectoryPath))
+                CacheItem item;
+                if (!_items.TryGetValue(key, out item))
                 {
-                    string file = FilePathForKey(key);
-                    try
+                    item = new CacheItem();
+                    item.Timestamp = 0;
+                    item.Catalog = new List<Dictionary<string, object>>();
+                    if (!string.IsNullOrEmpty(DirectoryPath))
                     {
-                        if (File.Exists(file))
+                        string file = FilePathForKey(key);
+                        try
                         {
-                            object parsed = JsonUtil.Parse(File.ReadAllText(file, Encoding.UTF8));
-                            double ts = 0;
-                            List<object> rawCatalog = null;
-                            Dictionary<string, object> dict = parsed as Dictionary<string, object>;
-                            if (dict != null && dict.ContainsKey("catalog"))
+                            if (File.Exists(file))
                             {
-                                rawCatalog = JsonUtil.GetList(dict, "catalog");
-                                ts = JsonUtil.GetDouble(dict, "timestamp") ?? 0.0;
-                            }
-                            else if (parsed is List<object>)
-                            {
-                                rawCatalog = (List<object>)parsed;
-                            }
-                            if (rawCatalog != null && GitHubBackend.ValidCatalog(rawCatalog, repo))
-                            {
-                                List<Dictionary<string, object>> cat = new List<Dictionary<string, object>>(rawCatalog.Count);
-                                for (int i = 0; i < rawCatalog.Count; i++) cat.Add((Dictionary<string, object>)rawCatalog[i]);
-                                item.Timestamp = ts;
-                                item.Catalog = cat;
+                                object parsed = JsonUtil.Parse(File.ReadAllText(file, Encoding.UTF8));
+                                double ts = 0;
+                                List<object> rawCatalog = null;
+                                Dictionary<string, object> dict = parsed as Dictionary<string, object>;
+                                if (dict != null && dict.ContainsKey("catalog"))
+                                {
+                                    rawCatalog = JsonUtil.GetList(dict, "catalog");
+                                    ts = JsonUtil.GetDouble(dict, "timestamp") ?? 0.0;
+                                }
+                                else if (parsed is List<object>)
+                                {
+                                    rawCatalog = (List<object>)parsed;
+                                }
+                                if (rawCatalog != null && GitHubBackend.ValidCatalog(rawCatalog, repo))
+                                {
+                                    List<Dictionary<string, object>> cat = new List<Dictionary<string, object>>(rawCatalog.Count);
+                                    for (int i = 0; i < rawCatalog.Count; i++) cat.Add((Dictionary<string, object>)rawCatalog[i]);
+                                    item.Timestamp = ts;
+                                    item.Catalog = cat;
+                                }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
+                    _items[key] = item;
                 }
-                _items[key] = item;
+                if (maxAge.HasValue && (UnixNow() - item.Timestamp > maxAge.Value))
+                {
+                    return new List<Dictionary<string, object>>();
+                }
+                return new List<Dictionary<string, object>>(item.Catalog);
             }
-            if (maxAge.HasValue && (UnixNow() - item.Timestamp > maxAge.Value))
-            {
-                return new List<Dictionary<string, object>>();
-            }
-            return item.Catalog;
         }
 
         public bool Put(string repo, List<Dictionary<string, object>> catalog, bool includePrerelease, double? timestamp)
@@ -1119,18 +1123,17 @@ namespace CpaManager
             if (!GitHubBackend.ValidCatalog(catalog, repo)) return false;
             string key = Key(repo, includePrerelease);
             double ts = timestamp.HasValue ? timestamp.Value : UnixNow();
-            List<Dictionary<string, object>> oldData = Get(repo, includePrerelease, null);
-            List<object> oldObjs = ToObjList(oldData);
-            List<object> newObjs = ToObjList(catalog);
-            if (!JsonUtil.JsonEquals(oldObjs, newObjs))
+            List<Dictionary<string, object>> copy = new List<Dictionary<string, object>>(catalog);
+            lock (_lock)
             {
+                Get(repo, includePrerelease, null);
                 _dirty.Add(key);
+                CacheItem item = new CacheItem();
+                item.Timestamp = ts;
+                item.Catalog = copy;
+                _items[key] = item;
+                return true;
             }
-            CacheItem item = new CacheItem();
-            item.Timestamp = ts;
-            item.Catalog = catalog;
-            _items[key] = item;
-            return true;
         }
 
         private static List<object> ToObjList(List<Dictionary<string, object>> list)
@@ -1142,42 +1145,53 @@ namespace CpaManager
 
         public void Clear()
         {
-            _items.Clear();
-            _dirty.Clear();
-            if (!string.IsNullOrEmpty(DirectoryPath) && Directory.Exists(DirectoryPath))
+            lock (_lock)
             {
-                string[] files = Directory.GetFiles(DirectoryPath, "*.json");
-                for (int i = 0; i < files.Length; i++)
+                _items.Clear();
+                _dirty.Clear();
+                if (!string.IsNullOrEmpty(DirectoryPath) && Directory.Exists(DirectoryPath))
                 {
-                    try { File.Delete(files[i]); } catch { }
+                    string[] files = Directory.GetFiles(DirectoryPath, "*.json");
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try { File.Delete(files[i]); } catch { }
+                    }
                 }
             }
         }
 
         public void Flush()
         {
-            if (string.IsNullOrEmpty(DirectoryPath) || _dirty.Count == 0) return;
-            Directory.CreateDirectory(DirectoryPath);
-            List<string> keys = new List<string>(_dirty);
-            for (int i = 0; i < keys.Count; i++)
+            if (string.IsNullOrEmpty(DirectoryPath)) return;
+            lock (_lock)
             {
-                string key = keys[i];
-                CacheItem item;
-                if (!_items.TryGetValue(key, out item)) continue;
-                string target = FilePathForKey(key);
-                string temp = Path.ChangeExtension(target, "." + Guid.NewGuid().ToString("N") + ".tmp");
-                try
+                if (_dirty.Count == 0) return;
+                Directory.CreateDirectory(DirectoryPath);
+                List<string> keys = new List<string>(_dirty);
+                for (int i = 0; i < keys.Count; i++)
                 {
-                    Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
-                    payload["timestamp"] = item.Timestamp;
-                    payload["catalog"] = ToObjList(item.Catalog);
-                    File.WriteAllText(temp, JsonUtil.Stringify(payload, false), new UTF8Encoding(false));
-                    FileSafety.AtomicReplace(temp, target, 4);
-                    _dirty.Remove(key);
-                }
-                finally
-                {
-                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                    string key = keys[i];
+                    CacheItem item;
+                    if (!_items.TryGetValue(key, out item))
+                    {
+                        _dirty.Remove(key);
+                        continue;
+                    }
+                    string target = FilePathForKey(key);
+                    string temp = Path.ChangeExtension(target, "." + Guid.NewGuid().ToString("N") + ".tmp");
+                    try
+                    {
+                        Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
+                        payload["timestamp"] = item.Timestamp;
+                        payload["catalog"] = ToObjList(item.Catalog);
+                        File.WriteAllText(temp, JsonUtil.Stringify(payload, false), new UTF8Encoding(false));
+                        FileSafety.AtomicReplace(temp, target, 4);
+                        _dirty.Remove(key);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                    }
                 }
             }
         }

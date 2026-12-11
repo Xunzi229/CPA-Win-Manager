@@ -5,10 +5,8 @@ mod native_tasks;
 mod state;
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .manage(state::AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
@@ -26,6 +24,12 @@ pub fn run() {
             commands::get_catalog,
             commands::check_manager_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            native_tasks::shutdown_persistent_worker(app_handle);
+        }
+    });
 }

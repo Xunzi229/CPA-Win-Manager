@@ -11,7 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cpa_mac import native_worker as worker
-from cpa_mac.backends import github, service, software
+from cpa_mac.backends import github, release_selection, service, software
 from cpa_mac.config import PROJECTS
 
 
@@ -38,20 +38,6 @@ class NativeWorkerTests(unittest.TestCase):
             with patch.object(service, "running_processes", return_value=[object()]):
                 with self.assertRaisesRegex(RuntimeError, "监听地址"):
                     worker.execute(request, lambda event: None)
-
-    def test_web_key_reader_returns_the_same_status(self):
-        from types import SimpleNamespace
-        from cpa_mac.webapp import Handler
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            service.save_admin_key(root, "fixture-web-key")
-            store = SimpleNamespace(data={"plus": {"directory": str(root)}})
-            handler = object.__new__(Handler)
-            result = handler._project("plus", "read-key", {}, store)
-            self.assertEqual(result["admin_key"], "fixture-web-key")
-            self.assertEqual(result["directory"], str(root))
-            with self.assertRaises(ValueError):
-                handler._project("cli", "read-key", {}, store)
 
     def project_request(self, root, action):
         request = self.request(root)
@@ -120,8 +106,10 @@ class NativeWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             request = self.request(Path(folder))
             events = []
-            release = {"tag": "v2.0.0", "assets": [{"name": "tool-windows-x64.exe"}, {"name": "tool-macos-arm64.dmg"}]}
-            with patch.object(github, "fetch_latest", return_value=release), patch.object(worker, "host_architecture", return_value="arm64"):
+            release = {"repository": "https://github.com/example/test", "tag": "v2.0.0",
+                       "assets": [{"name": "tool-windows-x64.exe"}, {"name": "tool-macos-arm64.dmg"}]}
+            with patch.object(release_selection, "fetch_catalog", return_value=[release]), \
+                 patch.object(worker, "host_architecture", return_value="arm64"):
                 worker.execute(request, events.append)
             record = next(event for event in events if event["type"] == "record")
             self.assertEqual(record["mode"], "package")
@@ -134,9 +122,11 @@ class NativeWorkerTests(unittest.TestCase):
             request["body"] = {"all": True, "force": True}
             packages = request["config"]["packages"]
             packages.append(dict(packages[0], id="failed", name="Failed", repository="example/failed"))
-            release = {"tag": "v2.0.0", "assets": [{"name": "tool-macos-arm64.dmg"}]}
+            release = {"repository": "https://github.com/example/test", "tag": "v2.0.0",
+                       "assets": [{"name": "tool-macos-arm64.dmg"}]}
             events = []
-            with patch.object(github, "fetch_latest", side_effect=[release, RuntimeError("检查失败")]), \
+            with patch.object(release_selection, "fetch_catalog", side_effect=[[release], RuntimeError("检查失败")]), \
+                 patch.object(github, "fetch_latest", side_effect=RuntimeError("检查失败")), \
                  patch.object(worker, "host_architecture", return_value="arm64"):
                 with self.assertRaisesRegex(RuntimeError, "部分操作失败"):
                     worker.execute(request, events.append)
@@ -243,7 +233,7 @@ class NativeWorkerTests(unittest.TestCase):
                         install.assert_called_once_with(path, target_dir=Path.home() / "Applications", report=unittest.mock.ANY)
                         opened.assert_not_called()
                     else:
-                        opened.assert_called_once_with(["open", str(path)], capture_output=True, text=True)
+                        opened.assert_called_once_with(["open", str(path)], capture_output=True, text=True, timeout=30)
                         install.assert_not_called()
 
     def test_package_downloads_missing_empty_or_checksum_mismatched_file(self):
@@ -395,53 +385,37 @@ class NativeWorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "记录"):
                 worker.execute(request, lambda event: None)
 
-    def test_webapp_store_queues_checks_in_order_and_cancels_queued_items(self):
-        from cpa_mac.webapp import Store
-        with patch("cpa_mac.webapp.load_data", return_value={"proxy_enabled": False, "proxy": "", "download_workers": 4}):
-            store = Store()
-        gate = threading.Event()
-        started_first = threading.Event()
-        finished_all = threading.Event()
-        order = []
+    def test_persistent_worker_handles_multiple_requests_and_brew_conf(self):
+        import io
+        req1 = json.dumps({"scope": "system", "action": "version", "source_root": "/tmp", "config": {}})
+        req2 = json.dumps({"scope": "system", "action": "version", "source_root": "/tmp", "config": {}})
+        fake_in = io.StringIO(req1 + "\n" + req2 + "\n")
+        fake_out = io.StringIO()
+        with patch.object(sys, "argv", ["cpa-native-worker", "--persistent"]), \
+             patch.object(sys, "stdin", fake_in), \
+             patch.object(sys, "stdout", fake_out):
+            worker.main()
+        lines = [json.loads(line) for line in fake_out.getvalue().strip().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["type"], "done")
+        self.assertEqual(lines[1]["type"], "done")
 
-        def first_task(report):
-            report(40, "任务1执行中")
-            started_first.set()
-            gate.wait(timeout=5)
-            order.append("first")
+        with self.assertRaises(ValueError):
+            software.install_dmg_to_applications("/tmp", "../evil.dmg")
 
-        def second_check(report):
-            report(70, "检查2执行中")
-            order.append("second")
-
-        def third_check(report):
-            order.append("third")
-            finished_all.set()
-
-        id1 = store.start(first_task)
-        self.assertTrue(started_first.wait(timeout=3))
-        with self.assertRaisesRegex(RuntimeError, "已有任务"):
-            store.start(lambda report: None, allow_queue=False)
-
-        id2 = store.start(second_check, allow_queue=True)
-        id3 = store.start(third_check, allow_queue=True)
-        id4 = store.start(lambda report: order.append("fourth"), allow_queue=True)
-        self.assertTrue(store.get_job(id2).snapshot()["queued"])
-        self.assertTrue(store.get_job(id3).snapshot()["queued"])
-
-        store.get_job(id4).cancel.set()
-        gate.set()
-        self.assertTrue(finished_all.wait(timeout=5))
-        for _ in range(50):
-            if not store.has_unfinished():
-                break
-            threading.Event().wait(0.02)
-
-        self.assertEqual(order, ["first", "second", "third"])
-        self.assertTrue(store.get_job(id1).snapshot()["done"])
-        self.assertTrue(store.get_job(id2).snapshot()["done"])
-        self.assertTrue(store.get_job(id3).snapshot()["done"])
-        self.assertEqual(store.get_job(id4).snapshot()["error"], "排队检查已取消。")
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder)
+            etc = prefix / "etc"
+            etc.mkdir()
+            (etc / "cliproxyapi.conf").write_text("server:\n  host: 127.0.0.1\n  port: 9317\n", encoding="utf-8")
+            with patch.object(service, "cliproxyapi_paths", return_value=(etc / "cliproxyapi.conf", prefix / "missing.yaml")), \
+                 patch.object(service, "is_brew_installed", return_value=True), \
+                 patch.object(service, "is_cliproxyapi_installed", return_value=False), \
+                 patch.object(service, "cliproxyapi_service_status", return_value=("未安装", False)), \
+                 patch.object(service, "cliproxyapi_local_version", return_value=""), \
+                 patch.object(service, "cliproxyapi_port_conflict", return_value=None):
+                status = worker.project_status({"plus_directory": str(prefix / "plus")})
+            self.assertEqual(status["cli"]["endpoint"], "http://127.0.0.1:9317/management.html")
 
 
 if __name__ == "__main__":

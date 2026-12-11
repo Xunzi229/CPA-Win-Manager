@@ -43,6 +43,11 @@ def sample_catalog():
 
 
 class TestMacReleaseCache(unittest.TestCase):
+    def setUp(self):
+        self._prev_cache = release_selection.get_release_cache()
+
+    def tearDown(self):
+        release_selection.set_release_cache(self._prev_cache)
     def test_cache_validation(self):
         catalog = sample_catalog()
         self.assertTrue(valid_catalog(catalog, "https://github.com/2dust/v2rayN"))

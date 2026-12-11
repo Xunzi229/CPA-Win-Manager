@@ -56,11 +56,56 @@ namespace CpaManager
         public static readonly Color SelectedFgColor = (Color)ColorConverter.ConvertFromString("#0B5E45");
         public static readonly Color FeatureOnBgColor = (Color)ColorConverter.ConvertFromString("#E4F4EC");
 
+        private static readonly object _brushLock = new object();
+        private static readonly Dictionary<Color, SolidColorBrush> _brushCache = new Dictionary<Color, SolidColorBrush>();
+
         public static SolidColorBrush Brush(Color c)
         {
-            SolidColorBrush b = new SolidColorBrush(c);
-            b.Freeze();
-            return b;
+            lock (_brushLock)
+            {
+                SolidColorBrush cached;
+                if (_brushCache.TryGetValue(c, out cached)) return cached;
+                SolidColorBrush b = new SolidColorBrush(c);
+                b.Freeze();
+                _brushCache[c] = b;
+                return b;
+            }
+        }
+
+        public static void ApplyStyle(FrameworkElement element, string key)
+        {
+            if (element == null || string.IsNullOrEmpty(key) || Application.Current == null) return;
+            object style = Application.Current.TryFindResource(key);
+            if (style is Style) element.Style = (Style)style;
+        }
+
+        public static bool SafeShellOpen(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target)) return false;
+            string trimmed = target.Trim();
+            Uri uri;
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out uri))
+            {
+                if (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                        return true;
+                    }
+                    catch { return false; }
+                }
+            }
+            if (File.Exists(trimmed) || Directory.Exists(trimmed))
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(trimmed) { UseShellExecute = true });
+                    return true;
+                }
+                catch { return false; }
+            }
+            return false;
         }
 
         private const string ThemeXaml = @"
@@ -1163,9 +1208,12 @@ namespace CpaManager
 
         public static string PickFolder(Window owner, string title, string initialDirectory)
         {
+            IFileDialog dialog = null;
+            IShellItem folderItem = null;
+            IShellItem result = null;
             try
             {
-                IFileDialog dialog = (IFileDialog)new FileOpenDialogRCW();
+                dialog = (IFileDialog)new FileOpenDialogRCW();
                 uint options;
                 dialog.GetOptions(out options);
                 dialog.SetOptions(options | 0x00000020 /* FOS_PICKFOLDERS */ | 0x00000040 /* FOS_FORCEFILESYSTEM */ | 0x00000008 /* FOS_NOCHANGEDIR */);
@@ -1173,7 +1221,6 @@ namespace CpaManager
                 if (!string.IsNullOrEmpty(initialDirectory) && Directory.Exists(initialDirectory))
                 {
                     Guid shellItemGuid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
-                    IShellItem folderItem;
                     if (SHCreateItemFromParsingName(Path.GetFullPath(initialDirectory), IntPtr.Zero, ref shellItemGuid, out folderItem) == 0 && folderItem != null)
                     {
                         dialog.SetFolder(folderItem);
@@ -1183,7 +1230,6 @@ namespace CpaManager
                 int hr = dialog.Show(hwnd);
                 if (hr == 0)
                 {
-                    IShellItem result;
                     dialog.GetResult(out result);
                     string path;
                     result.GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, out path);
@@ -1206,6 +1252,12 @@ namespace CpaManager
                     }
                     return null;
                 }
+            }
+            finally
+            {
+                if (result != null) { try { Marshal.ReleaseComObject(result); } catch { } }
+                if (folderItem != null) { try { Marshal.ReleaseComObject(folderItem); } catch { } }
+                if (dialog != null) { try { Marshal.ReleaseComObject(dialog); } catch { } }
             }
         }
     }
@@ -1230,6 +1282,33 @@ namespace CpaManager
                 _hostPanel = hostPanel;
             }
             FlushPending();
+        }
+
+        public static void Detach()
+        {
+            Panel oldHost;
+            lock (_sync)
+            {
+                oldHost = _hostPanel;
+                _hostPanel = null;
+                _pending.Clear();
+            }
+            if (oldHost != null)
+            {
+                try
+                {
+                    for (int i = 0; i < oldHost.Children.Count; i++)
+                    {
+                        FrameworkElement child = oldHost.Children[i] as FrameworkElement;
+                        if (child != null && child.Tag is DispatcherTimer)
+                        {
+                            ((DispatcherTimer)child.Tag).Stop();
+                        }
+                    }
+                    oldHost.Children.Clear();
+                }
+                catch { }
+            }
         }
 
         public static void FlushPending()
@@ -1326,6 +1405,11 @@ namespace CpaManager
             {
                 while (host.Children.Count >= 4)
                 {
+                    FrameworkElement evicted = host.Children[0] as FrameworkElement;
+                    if (evicted != null && evicted.Tag is DispatcherTimer)
+                    {
+                        ((DispatcherTimer)evicted.Tag).Stop();
+                    }
                     host.Children.RemoveAt(0);
                 }
 
@@ -1448,6 +1532,7 @@ namespace CpaManager
 
                 bool closing = false;
                 DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(durationSec) };
+                wrap.Tag = timer;
                 Action dismiss = delegate
                 {
                     if (closing) return;

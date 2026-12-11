@@ -94,21 +94,26 @@ def download_fallback(operation):
         try:
             return operation(*bound.args, **bound.kwargs)
         except urllib.error.HTTPError as error:
-            if (not mirror or not error.geturl().startswith(mirror)
+            if (not mirror
                     or error.code not in (401, 403, 404, 408, 410, 429, 500, 502, 503, 504)):
                 raise
-            code = error.code
+            reason = f"HTTP {error.code}"
             error.close()
-        report(None, f"GitHub 镜像 {urllib.parse.urlsplit(mirror).hostname} 返回 HTTP {code}，正在回退 GitHub 官方源（保留当前 HTTP/HTTPS 代理）…")
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, RuntimeError) as error:
+            msg = str(error)
+            if not mirror or "任务已取消" in msg or "SHA256 校验失败" in msg or "校验文件" in msg:
+                raise
+            reason = msg or type(error).__name__
+        report(None, f"GitHub 镜像 {urllib.parse.urlsplit(mirror).hostname} 下载异常（{reason}），正在回退 GitHub 官方源（保留当前 HTTP/HTTPS 代理）…")
         bound.arguments["proxy"] = logged_route(NetworkRoute(str(proxy), report=proxy.report), report)
         try:
             return operation(*bound.args, **bound.kwargs)
         except urllib.error.HTTPError as error:
             detail = f"HTTP {error.code}"
             error.close()
-            raise RuntimeError(f"镜像下载失败（HTTP {code}），回退 GitHub 官方源仍失败（{detail}）。请检查网络代理或更换下载源。") from error
+            raise RuntimeError(f"镜像下载失败（{reason}），回退 GitHub 官方源仍失败（{detail}）。请检查网络代理或更换下载源。") from error
         except urllib.error.URLError as error:
-            raise RuntimeError(f"镜像下载失败（HTTP {code}），回退 GitHub 官方源仍无法连接。请检查网络代理或更换下载源。") from error
+            raise RuntimeError(f"镜像下载失败（{reason}），回退 GitHub 官方源仍无法连接。请检查网络代理或更换下载源。") from error
 
     return run
 

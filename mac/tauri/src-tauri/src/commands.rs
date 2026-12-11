@@ -1,18 +1,7 @@
-fn is_brew_available() -> bool {
-    if std::path::Path::new("/opt/homebrew/bin/brew").is_file()
-        || std::path::Path::new("/usr/local/bin/brew").is_file() {
-        return true;
-    }
-    std::process::Command::new("which")
-        .arg("brew")
-        .output()
-        .map(|out| out.status.success() && !out.stdout.is_empty())
-        .unwrap_or(false)
-}
-
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tauri::State;
 use serde_json::json;
 
@@ -20,9 +9,28 @@ use crate::installed_apps;
 use crate::github_search;
 use crate::native_tasks;
 use crate::state::{
-    default_visible_tabs, expand_tilde, normalize_visible_tabs, save_config, AppState, CatalogItem, FullState, JobSnapshot,
+    default_visible_tabs, expand_tilde, normalize_visible_tabs, save_config, AppState, FullState, JobSnapshot,
     ProjectInfo, SoftwareRecord,
 };
+
+const INSTALLED_APPS_CACHE_TTL: Duration = Duration::from_secs(15);
+
+async fn get_cached_installed_apps(state: &AppState, force: bool) -> Result<Vec<installed_apps::InstalledApp>, String> {
+    if !force {
+        let cache = state.installed_apps_cache.lock().map_err(|e| e.to_string())?;
+        if let Some((ts, apps)) = cache.as_ref() {
+            if ts.elapsed() < INSTALLED_APPS_CACHE_TTL {
+                return Ok(apps.clone());
+            }
+        }
+    }
+    let scanned = tokio::task::spawn_blocking(installed_apps::scan)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut cache = state.installed_apps_cache.lock().map_err(|e| e.to_string())?;
+    *cache = Some((Instant::now(), scanned.clone()));
+    Ok(scanned)
+}
 
 fn normalize_github_mirror(value: &str) -> Result<String, String> {
     let value = value.trim();
@@ -41,7 +49,7 @@ fn normalize_github_mirror(value: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<FullState, String> {
-    let apps = installed_apps::scan();
+    let apps = get_cached_installed_apps(&state, false).await?;
     let mut cfg = {
         let mut lock = state.config.lock().map_err(|e| e.to_string())?;
         if installed_apps::refresh_records(&mut lock.packages, &apps) {
@@ -59,86 +67,57 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
     }
     let mut projects = HashMap::new();
 
-    // 1. CLIProxyAPI
-    {
-        let brew_installed = is_brew_available();
-        let prefix = if std::path::Path::new("/opt/homebrew/bin/brew").exists() {
-            "/opt/homebrew"
-        } else {
-            "/usr/local"
-        };
-        let binary_path = std::path::Path::new(prefix).join("bin/cliproxyapi");
-        let installed = brew_installed && binary_path.is_file();
-        let (is_running, service_str) = if !brew_installed {
-            (false, "未检测到 Homebrew".to_string())
-        } else if installed {
-            (false, "已安装".to_string())
-        } else {
-            (false, "未安装".to_string())
-        };
-        projects.insert(
-            "cli".to_string(),
-            ProjectInfo {
-                key: "cli".to_string(),
-                title: "CLIProxyAPI".to_string(),
-                repo: "https://github.com/router-for-me/CLIProxyAPI".to_string(),
-                binary: "cliproxyapi".to_string(),
-                config: "config.yaml".to_string(),
-                directory: String::new(),
-                latest: "".to_string(),
-                asset: "".to_string(),
-                local: "".to_string(),
-                update: false,
-                installed,
-                service: service_str,
-                is_running,
-                endpoint: "http://127.0.0.1:8317/management.html".to_string(),
-                admin_key: String::new(),
-                admin_key_note: String::new(),
-                backup_count: 0,
-                brew_missing: !brew_installed,
-                port_info: None,
-                last_check: 0.0,
-            },
-        );
-    }
+    projects.insert(
+        "cli".to_string(),
+        ProjectInfo {
+            key: "cli".to_string(),
+            title: "CLIProxyAPI".to_string(),
+            repo: "https://github.com/router-for-me/CLIProxyAPI".to_string(),
+            binary: "cliproxyapi".to_string(),
+            config: "config.yaml".to_string(),
+            directory: String::new(),
+            latest: String::new(),
+            asset: String::new(),
+            local: String::new(),
+            update: false,
+            installed: false,
+            service: "未安装".to_string(),
+            is_running: false,
+            endpoint: "http://127.0.0.1:8317/management.html".to_string(),
+            admin_key: String::new(),
+            admin_key_note: String::new(),
+            backup_count: 0,
+            brew_missing: false,
+            port_info: None,
+            last_check: 0.0,
+        },
+    );
 
-    // 2. CPA-Manager-Plus
-    {
-        let root = expand_tilde(&cfg.plus_directory);
-        let binary_path = root.join("cpa-manager-plus");
-        let installed = binary_path.is_file();
-        let (is_running, service_str) = if installed {
-            (false, "正在读取状态".to_string())
-        } else {
-            (false, "未安装".to_string())
-        };
-        projects.insert(
-            "plus".to_string(),
-            ProjectInfo {
-                key: "plus".to_string(),
-                title: "CPA-Manager-Plus".to_string(),
-                repo: "https://github.com/seakee/CPA-Manager-Plus".to_string(),
-                binary: "cpa-manager-plus".to_string(),
-                config: "config.json".to_string(),
-                directory: cfg.plus_directory.clone(),
-                latest: "".to_string(),
-                asset: "".to_string(),
-                local: "".to_string(),
-                update: false,
-                installed,
-                service: service_str,
-                is_running,
-                endpoint: "http://127.0.0.1:18317/management.html".to_string(),
-                admin_key: String::new(),
-                admin_key_note: String::new(),
-                backup_count: 0,
-                brew_missing: false,
-                port_info: None,
-                last_check: 0.0,
-            },
-        );
-    }
+    projects.insert(
+        "plus".to_string(),
+        ProjectInfo {
+            key: "plus".to_string(),
+            title: "CPA-Manager-Plus".to_string(),
+            repo: "https://github.com/seakee/CPA-Manager-Plus".to_string(),
+            binary: "cpa-manager-plus".to_string(),
+            config: "config.json".to_string(),
+            directory: cfg.plus_directory.clone(),
+            latest: String::new(),
+            asset: String::new(),
+            local: String::new(),
+            update: false,
+            installed: false,
+            service: "未安装".to_string(),
+            is_running: false,
+            endpoint: "http://127.0.0.1:18317/management.html".to_string(),
+            admin_key: String::new(),
+            admin_key_note: String::new(),
+            backup_count: 0,
+            brew_missing: false,
+            port_info: None,
+            last_check: 0.0,
+        },
+    );
 
     for (key, project) in projects.iter_mut() {
         if let Some(status) = statuses.get(key) {
@@ -154,39 +133,6 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
         let job_lock = state.job.lock().map_err(|e| e.to_string())?;
         job_lock.current_snapshot()
     };
-
-    let catalog = vec![
-        CatalogItem {
-            mode: "免安装".to_string(),
-            name: "ripgrep".to_string(),
-            description: "高速文本正则搜索工具 (rg)".to_string(),
-            repository: "BurntSushi/ripgrep".to_string(),
-        },
-        CatalogItem {
-            mode: "免安装".to_string(),
-            name: "fd".to_string(),
-            description: "快速文件查找工具".to_string(),
-            repository: "sharkdp/fd".to_string(),
-        },
-        CatalogItem {
-            mode: "免安装".to_string(),
-            name: "jq".to_string(),
-            description: "轻量级命令行 JSON 处理器".to_string(),
-            repository: "jqlang/jq".to_string(),
-        },
-        CatalogItem {
-            mode: "安装包".to_string(),
-            name: "WezTerm".to_string(),
-            description: "GPU 加速跨平台终端模拟器".to_string(),
-            repository: "wez/wezterm".to_string(),
-        },
-        CatalogItem {
-            mode: "安装包".to_string(),
-            name: "Alacritty".to_string(),
-            description: "高性能 GPU 渲染极简终端".to_string(),
-            repository: "alacritty/alacritty".to_string(),
-        },
-    ];
 
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/Users/Shared"));
     let apps_dir = home.join("Applications").to_string_lossy().to_string();
@@ -209,7 +155,7 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
         portable: cfg.portable.clone(),
         packages: cfg.packages.clone(),
         apps_directory: apps_dir,
-        catalog,
+        catalog: Vec::new(),
         categories: vec![
             "全部".to_string(),
             "macOS / 系统增强".to_string(),
@@ -227,6 +173,7 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub async fn save_settings(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -278,30 +225,53 @@ pub async fn open_path(path: String) -> Result<serde_json::Value, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() { return Err("路径不能为空。".into()); }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = tauri::Url::parse(trimmed).map_err(|_| "链接地址无效。".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("仅支持打开 HTTP/HTTPS 链接。".into());
+        }
         #[cfg(target_os = "macos")]
         {
-            let status = Command::new("open").arg(trimmed).status().map_err(|error| format!("打开系统默认浏览器失败：{error}"))?;
+            let status = tokio::process::Command::new("open")
+                .arg(parsed.as_str())
+                .status()
+                .await
+                .map_err(|error| format!("打开系统默认浏览器失败：{error}"))?;
             if !status.success() { return Err("调用系统默认浏览器失败。".into()); }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = Command::new("explorer").arg(trimmed).spawn();
+            let _ = tokio::process::Command::new("explorer").arg(parsed.as_str()).spawn();
         }
         return Ok(json!({ "ok": true }));
     }
     let resolved = expand_tilde(trimmed);
     if !resolved.is_absolute() { return Err("请使用绝对路径。".into()); }
-    if !resolved.exists() {
-        std::fs::create_dir_all(&resolved).map_err(|error| format!("创建目录失败：{error}"))?;
-    }
+    let target = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        if !resolved.exists() {
+            if resolved.extension().is_some() {
+                return Err("目标文件不存在。".into());
+            }
+            std::fs::create_dir_all(&resolved).map_err(|error| format!("创建目录失败：{error}"))?;
+        }
+        Ok(resolved)
+    }).await.map_err(|e| e.to_string())??;
+    let is_dir = target.is_dir();
+    let blocked_exec = !is_dir && target.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "command" | "sh" | "zsh" | "bash" | "scpt" | "applescript"));
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("open").arg(&resolved).output().map_err(|error| error.to_string())?;
+        let mut cmd = tokio::process::Command::new("open");
+        if blocked_exec {
+            cmd.arg("-R");
+        }
+        let output = cmd.arg(&target).output().await.map_err(|error| error.to_string())?;
         if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into()); }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = Command::new("explorer").arg(&resolved).spawn();
+        let _ = blocked_exec;
+        let _ = tokio::process::Command::new("explorer").arg(&target).spawn();
     }
     Ok(json!({ "ok": true }))
 }
@@ -333,6 +303,16 @@ pub async fn project_action(
     native_tasks::call(&app, request).await
 }
 
+fn is_loopback_management_url(url: &tauri::Url) -> bool {
+    url.scheme() == "http"
+        && url.path() == "/management.html"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 #[tauri::command]
 pub async fn open_project_page(
     app: tauri::AppHandle,
@@ -346,14 +326,13 @@ pub async fn open_project_page(
     let result = native_tasks::call(&app, request).await?;
     let url: tauri::Url = result["url"].as_str().ok_or("服务未返回后台地址。")?
         .parse().map_err(|_| "后台地址无效。")?;
-    if url.scheme() != "http" || url.path() != "/management.html"
-        || !url.username().is_empty() || url.password().is_some()
-        || url.query().is_some() || url.fragment().is_some() {
+    if !is_loopback_management_url(&url) {
         return Err("后台地址无效。".into());
     }
-    let status = std::process::Command::new("open")
+    let status = tokio::process::Command::new("open")
         .arg(url.as_str())
         .status()
+        .await
         .map_err(|error| format!("打开系统默认浏览器失败：{error}"))?;
     if !status.success() {
         return Err("调用系统默认浏览器失败。".into());
@@ -382,9 +361,13 @@ pub async fn copy_text(text: String) -> Result<serde_json::Value, String> {
     Ok(json!({"ok": true}))
 }
 
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn rand_u128() -> u128 {
     use std::time::SystemTime;
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    (nanos << 16) ^ seq
 }
 
 fn normalize_repository(value: &str) -> Result<String, String> {
@@ -432,6 +415,21 @@ pub async fn software_action(
         }
         return native_tasks::call(&app, request).await;
     }
+    let scanned_apps = if !is_portable && matches!(action.as_str(), "add" | "edit") {
+        Some(get_cached_installed_apps(&state, false).await?)
+    } else {
+        None
+    };
+    let bound_app = if action == "bind_installed" {
+        let directory = body["app_dir"].as_str().filter(|value| !value.trim().is_empty()).ok_or("请选择已安装软件。")?.to_string();
+        let app_info = tokio::task::spawn_blocking(move || installed_apps::read_app(&expand_tilde(&directory)))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("所选应用已不存在，请重新扫描。")?;
+        Some(app_info)
+    } else {
+        None
+    };
     let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
     match action.as_str() {
         "add" => {
@@ -460,7 +458,9 @@ pub async fn software_action(
             };
             if is_portable { cfg.portable.push(record); }
             else {
-                installed_apps::refresh_records(std::slice::from_mut(&mut record), &installed_apps::scan());
+                if let Some(ref apps) = scanned_apps {
+                    installed_apps::refresh_records(std::slice::from_mut(&mut record), apps);
+                }
                 cfg.packages.push(record);
             }
         }
@@ -504,16 +504,18 @@ pub async fn software_action(
                 }
                 if let Some(p) = preserve { record.preserve = p; }
                 if !is_portable {
-                    installed_apps::refresh_records(std::slice::from_mut(record), &installed_apps::scan());
+                    if let Some(ref apps) = scanned_apps {
+                        installed_apps::refresh_records(std::slice::from_mut(record), apps);
+                    }
                 }
             }
         }
         "bind_installed" => {
             let id = body["id"].as_str().ok_or("请选择软件记录。")?;
-            let directory = body["app_dir"].as_str().filter(|value| !value.trim().is_empty()).ok_or("请选择已安装软件。")?;
             let record = cfg.packages.iter_mut().find(|record| record.id == id).ok_or("软件记录不存在。")?;
-            let app = installed_apps::read_app(&expand_tilde(directory)).ok_or("所选应用已不存在，请重新扫描。")?;
-            installed_apps::associate(record, &app);
+            if let Some(ref app) = bound_app {
+                installed_apps::associate(record, app);
+            }
         }
         "toggle_pin" | "toggle-pin" => {
             let id = body["id"].as_str().ok_or("请选择软件记录。")?;
@@ -559,8 +561,9 @@ pub async fn macos_doctor(app: tauri::AppHandle, state: State<'_, AppState>) -> 
 
 
 #[tauri::command]
-pub async fn scan_installed_apps() -> Result<serde_json::Value, String> {
-    Ok(json!({ "apps": installed_apps::scan() }))
+pub async fn scan_installed_apps(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let apps = get_cached_installed_apps(&state, true).await?;
+    Ok(json!({ "apps": apps }))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -750,6 +753,24 @@ mod tests {
         assert_eq!(normalize_repository("https://github.com/2dust/v2rayN/releases").unwrap(), "https://github.com/2dust/v2rayN");
         for value in ["", "../repo", "https://evil.example/owner/repo", "owner"] {
             assert!(normalize_repository(value).is_err());
+        }
+    }
+
+    #[test]
+    fn loopback_management_urls_reject_external_hosts() {
+        assert!(is_loopback_management_url(&"http://127.0.0.1:8317/management.html".parse().unwrap()));
+        assert!(is_loopback_management_url(&"http://localhost:18317/management.html".parse().unwrap()));
+        assert!(is_loopback_management_url(&"http://[::1]:18317/management.html".parse().unwrap()));
+        assert!(!is_loopback_management_url(&"http://evil.example:8317/management.html".parse().unwrap()));
+        assert!(!is_loopback_management_url(&"https://127.0.0.1:8317/management.html".parse().unwrap()));
+        assert!(!is_loopback_management_url(&"http://127.0.0.1:8317/other".parse().unwrap()));
+    }
+
+    #[test]
+    fn rand_u128_never_collides_in_tight_loop() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(rand_u128()));
         }
     }
 }

@@ -54,7 +54,9 @@ function Invoke-ManagerBuild {
         Write-Host 'Closing the running manager before rebuilding...'
         foreach ($managerProcess in $runningManagers) {
             if (-not $managerProcess.HasExited) {
-                $null = $managerProcess.CloseMainWindow()
+                if (-not $managerProcess.CloseMainWindow() -and -not $managerProcess.HasExited) {
+                    Write-Warning "CloseMainWindow returned false for PID $($managerProcess.Id); waiting up to ${ShutdownTimeoutSeconds}s."
+                }
             }
         }
         $deadline = [DateTime]::UtcNow.AddSeconds($ShutdownTimeoutSeconds)
@@ -135,6 +137,12 @@ if (-not $Platform) {
 
 $version = Resolve-BuildVersion -AppVersionCs (Join-Path $srcDir 'AppVersion.cs')
 $numericVersion = ($version -split '[-+]')[0]
+foreach ($seg in ($numericVersion -split '\.')) {
+    $segInt = 0
+    if (-not [int]::TryParse($seg, [ref]$segInt) -or $segInt -lt 0 -or $segInt -gt 65535) {
+        throw "AssemblyVersion segment out of range (0..65535): $numericVersion"
+    }
+}
 $asmInfoPath = Join-Path $buildRoot 'AssemblyInfo.g.cs'
 $asmInfoContent = @"
 using System.Reflection;
@@ -167,29 +175,43 @@ $references = @(
 
 $targetExe = Join-Path $distRoot 'CPA-Unified-Manager.exe'
 $tempOut = Join-Path $buildRoot 'CPA-Unified-Manager.tmp.exe'
+$cscArgs = @(
+    '/nologo',
+    '/utf8output',
+    '/codepage:65001',
+    '/optimize+',
+    '/target:winexe',
+    "/platform:$Platform",
+    "/out:$tempOut",
+    "/win32icon:$icon",
+    "/win32manifest:$manifest",
+    "/resource:$icon,CpaManager.app-icon.ico"
+)
+foreach ($ref in $references) {
+    $cscArgs += "/r:$ref"
+}
+$cscArgs += $sourceFiles
 
-Invoke-ManagerBuild -TargetExecutable $targetExe -Build {
-    $cscArgs = @(
-        '/nologo',
-        '/utf8output',
-        '/codepage:65001',
-        '/optimize+',
-        '/target:winexe',
-        "/platform:$Platform",
-        "/out:$tempOut",
-        "/win32icon:$icon",
-        "/win32manifest:$manifest",
-        "/resource:$icon,CpaManager.app-icon.ico"
-    )
-    foreach ($ref in $references) {
-        $cscArgs += "/r:$ref"
-    }
-    $cscArgs += $sourceFiles
-
+try {
     & $csc @cscArgs
     if ($LASTEXITCODE -ne 0) {
         throw 'Build failed. See the csc.exe compiler output for details.'
     }
-    Move-Item -LiteralPath $tempOut -Destination $targetExe -Force
+
+    Invoke-ManagerBuild -TargetExecutable $targetExe -Build {
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            try {
+                Move-Item -LiteralPath $tempOut -Destination $targetExe -Force
+                break
+            } catch {
+                if ($attempt -eq 9) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+    Write-Host "Built $targetExe (v$version, platform=$Platform)"
+} finally {
+    if (Test-Path -LiteralPath $tempOut -PathType Leaf) {
+        Remove-Item -LiteralPath $tempOut -Force -ErrorAction SilentlyContinue
+    }
 }
-Write-Host "Built $targetExe (v$version, platform=$Platform)"

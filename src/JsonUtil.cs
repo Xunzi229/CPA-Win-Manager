@@ -307,7 +307,7 @@ namespace CpaManager
                         else topPortInvalid = true;
                     }
                 }
-                else if (inServer)
+                else if (inServer && indent <= serverIndent + 4)
                 {
                     if (key == "host")
                     {
@@ -387,6 +387,13 @@ namespace CpaManager
             }
         }
 
+        private static bool IsEscapedQuote(string text, int index)
+        {
+            int slashes = 0;
+            for (int i = index - 1; i >= 0 && text[i] == '\\'; i--) slashes++;
+            return (slashes % 2) == 1;
+        }
+
         private static string StripYamlComment(string line)
         {
             bool inSingle = false;
@@ -400,7 +407,7 @@ namespace CpaManager
                 }
                 else if (c == '"' && !inSingle)
                 {
-                    if (i == 0 || line[i - 1] != '\\') inDouble = !inDouble;
+                    if (!IsEscapedQuote(line, i)) inDouble = !inDouble;
                 }
                 else if (c == '#' && !inSingle && !inDouble)
                 {
@@ -421,7 +428,7 @@ namespace CpaManager
             {
                 char c = text[i];
                 if (c == '\'' && !inDouble) inSingle = !inSingle;
-                else if (c == '"' && !inSingle && (i == 0 || text[i - 1] != '\\')) inDouble = !inDouble;
+                else if (c == '"' && !inSingle && !IsEscapedQuote(text, i)) inDouble = !inDouble;
                 else if (c == ':' && !inSingle && !inDouble)
                 {
                     if (i + 1 == text.Length || char.IsWhiteSpace(text[i + 1])) return i;
@@ -446,10 +453,19 @@ namespace CpaManager
             {
                 return false;
             }
-            if ((raw[0] == '"' && raw[raw.Length - 1] == '"') || (raw[0] == '\'' && raw[raw.Length - 1] == '\''))
+            if (raw.Length >= 2 && ((raw[0] == '"' && raw[raw.Length - 1] == '"') || (raw[0] == '\'' && raw[raw.Length - 1] == '\'')))
             {
                 value = raw.Substring(1, raw.Length - 2);
                 return true;
+            }
+            if (raw == "\"\"" || raw == "''")
+            {
+                value = "";
+                return true;
+            }
+            if (raw == "\"" || raw == "'")
+            {
+                return false;
             }
             if (raw == "true" || raw == "false" || raw == "True" || raw == "False")
             {
@@ -636,6 +652,9 @@ namespace CpaManager
                 }
             }
 
+            private const int MaxDepth = 64;
+            private int _depth;
+
             public object ParseValue()
             {
                 SkipWhitespace();
@@ -653,64 +672,80 @@ namespace CpaManager
 
             private Dictionary<string, object> ParseObject()
             {
-                Index++; // {
-                Dictionary<string, object> dict = new Dictionary<string, object>(StringComparer.Ordinal);
-                SkipWhitespace();
-                if (!AtEnd && _s[Index] == '}')
+                if (++_depth > MaxDepth) throw new FormatException("JSON 嵌套层级过深。");
+                try
                 {
-                    Index++;
-                    return dict;
-                }
-                while (true)
-                {
+                    Index++; // {
+                    Dictionary<string, object> dict = new Dictionary<string, object>(StringComparer.Ordinal);
                     SkipWhitespace();
-                    if (AtEnd || _s[Index] != '"')
-                    {
-                        throw new FormatException("JSON 对象键必须是字符串，位置 " + Index);
-                    }
-                    string key = ParseString();
-                    SkipWhitespace();
-                    if (AtEnd || _s[Index] != ':')
-                    {
-                        throw new FormatException("JSON 缺少冒号，位置 " + Index);
-                    }
-                    Index++;
-                    object val = ParseValue();
-                    dict[key] = val;
-                    SkipWhitespace();
-                    if (AtEnd) throw new FormatException("JSON 对象未闭合。");
-                    if (_s[Index] == '}')
+                    if (!AtEnd && _s[Index] == '}')
                     {
                         Index++;
                         return dict;
                     }
-                    if (_s[Index] != ',') throw new FormatException("JSON 对象缺少逗号，位置 " + Index);
-                    Index++;
+                    while (true)
+                    {
+                        SkipWhitespace();
+                        if (AtEnd || _s[Index] != '"')
+                        {
+                            throw new FormatException("JSON 对象键必须是字符串，位置 " + Index);
+                        }
+                        string key = ParseString();
+                        SkipWhitespace();
+                        if (AtEnd || _s[Index] != ':')
+                        {
+                            throw new FormatException("JSON 缺少冒号，位置 " + Index);
+                        }
+                        Index++;
+                        object val = ParseValue();
+                        dict[key] = val;
+                        SkipWhitespace();
+                        if (AtEnd) throw new FormatException("JSON 对象未闭合。");
+                        if (_s[Index] == '}')
+                        {
+                            Index++;
+                            return dict;
+                        }
+                        if (_s[Index] != ',') throw new FormatException("JSON 对象缺少逗号，位置 " + Index);
+                        Index++;
+                    }
+                }
+                finally
+                {
+                    _depth--;
                 }
             }
 
             private List<object> ParseArray()
             {
-                Index++; // [
-                List<object> list = new List<object>();
-                SkipWhitespace();
-                if (!AtEnd && _s[Index] == ']')
+                if (++_depth > MaxDepth) throw new FormatException("JSON 嵌套层级过深。");
+                try
                 {
-                    Index++;
-                    return list;
-                }
-                while (true)
-                {
-                    list.Add(ParseValue());
+                    Index++; // [
+                    List<object> list = new List<object>();
                     SkipWhitespace();
-                    if (AtEnd) throw new FormatException("JSON 数组未闭合。");
-                    if (_s[Index] == ']')
+                    if (!AtEnd && _s[Index] == ']')
                     {
                         Index++;
                         return list;
                     }
-                    if (_s[Index] != ',') throw new FormatException("JSON 数组缺少逗号，位置 " + Index);
-                    Index++;
+                    while (true)
+                    {
+                        list.Add(ParseValue());
+                        SkipWhitespace();
+                        if (AtEnd) throw new FormatException("JSON 数组未闭合。");
+                        if (_s[Index] == ']')
+                        {
+                            Index++;
+                            return list;
+                        }
+                        if (_s[Index] != ',') throw new FormatException("JSON 数组缺少逗号，位置 " + Index);
+                        Index++;
+                    }
+                }
+                finally
+                {
+                    _depth--;
                 }
             }
 

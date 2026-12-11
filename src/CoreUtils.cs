@@ -209,11 +209,24 @@ namespace CpaManager
             string full = Path.GetFullPath(path);
             if (!File.Exists(full) && !Directory.Exists(full))
             {
-                string parent = Path.GetDirectoryName(full);
-                string name = Path.GetFileName(full);
-                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                Stack<string> tail = new Stack<string>();
+                string cur = full;
+                while (!string.IsNullOrEmpty(cur))
                 {
-                    return Path.Combine(GetFinalPath(parent), name);
+                    string parent = Path.GetDirectoryName(cur);
+                    string name = Path.GetFileName(cur);
+                    if (string.IsNullOrEmpty(parent) || string.IsNullOrEmpty(name)) break;
+                    tail.Push(name);
+                    cur = parent;
+                    if (Directory.Exists(cur))
+                    {
+                        string resolvedBase = GetFinalPath(cur);
+                        while (tail.Count > 0)
+                        {
+                            resolvedBase = Path.Combine(resolvedBase, tail.Pop());
+                        }
+                        return resolvedBase;
+                    }
                 }
                 return full;
             }
@@ -621,6 +634,8 @@ namespace CpaManager
         }
 
         private static readonly Regex SizeRegex = new Regex(@"^(\d+(?:\.\d+)?)\s*(B|K[i]?B|M[i]?B|G[i]?B|T[i]?B)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex LeadingVRegex = new Regex(@"^[vV](?=\d)", RegexOptions.Compiled);
+        private static readonly Regex DigitSplitRegex = new Regex(@"(\d+)", RegexOptions.Compiled);
 
         public static int CompareTableCell(string a, string b, string column)
         {
@@ -646,8 +661,8 @@ namespace CpaManager
 
             if (column == "local" || column == "latest" || column == "version" || column == "downloaded")
             {
-                ta = Regex.Replace(ta, @"^[vV](?=\d)", "");
-                tb = Regex.Replace(tb, @"^[vV](?=\d)", "");
+                ta = LeadingVRegex.Replace(ta, "");
+                tb = LeadingVRegex.Replace(tb, "");
             }
 
             return NaturalCompare(ta, tb);
@@ -672,8 +687,8 @@ namespace CpaManager
 
         public static int NaturalCompare(string a, string b)
         {
-            string[] pa = Regex.Split(a, @"(\d+)");
-            string[] pb = Regex.Split(b, @"(\d+)");
+            string[] pa = DigitSplitRegex.Split(a);
+            string[] pb = DigitSplitRegex.Split(b);
             int ia = 0, ib = 0;
             while (ia < pa.Length && ib < pb.Length)
             {
@@ -755,13 +770,13 @@ namespace CpaManager
             Directory.CreateDirectory(root);
             string lockPath = Path.Combine(root, "update.lock");
             _stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
-            if (_stream.Length == 0)
-            {
-                _stream.WriteByte((byte)'0');
-                _stream.Flush();
-            }
             try
             {
+                if (_stream.Length == 0)
+                {
+                    _stream.WriteByte((byte)'0');
+                    _stream.Flush();
+                }
                 _stream.Lock(0, 1);
                 _locked = true;
             }
@@ -906,6 +921,12 @@ namespace CpaManager
         {
             try
             {
+                string currentExe = Path.GetFullPath(AppPaths.ExecutablePath);
+                string targetExe = ProcessServiceHelper.TryGetProcessImagePath(pid);
+                if (!string.IsNullOrEmpty(targetExe) && !string.Equals(Path.GetFullPath(targetExe), currentExe, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
                 using (Process p = Process.GetProcessById(pid))
                 {
                     if (!p.WaitForExit(timeoutSeconds * 1000))
@@ -962,21 +983,28 @@ namespace CpaManager
             string resolved = Path.GetFullPath(executablePath).ToLowerInvariant();
             string name = "Local\\CPA-Unified-Manager-" + FileSafety.Sha256Hex(Encoding.UTF8.GetBytes(resolved));
             _handle = CreateMutexW(IntPtr.Zero, false, name);
+            int lastErr = Marshal.GetLastWin32Error();
             if (_handle == IntPtr.Zero)
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (lastErr == 5)
+                {
+                    IsFirst = false;
+                    return;
+                }
+                throw new Win32Exception(lastErr);
             }
-            IsFirst = Marshal.GetLastWin32Error() != ERROR_ALREADY_EXISTS;
+            IsFirst = lastErr != ERROR_ALREADY_EXISTS;
         }
 
         public static bool FocusExistingWindow(string executablePath, double timeoutSeconds)
         {
             string target = Path.GetFullPath(executablePath).ToLowerInvariant();
+            string procName = Path.GetFileNameWithoutExtension(target);
             Stopwatch sw = Stopwatch.StartNew();
             while (true)
             {
                 HashSet<uint> pids = new HashSet<uint>();
-                Process[] all = Process.GetProcesses();
+                Process[] all = string.IsNullOrEmpty(procName) ? Process.GetProcesses() : Process.GetProcessesByName(procName);
                 for (int i = 0; i < all.Length; i++)
                 {
                     try
@@ -1174,6 +1202,7 @@ namespace CpaManager
                     if (machine == 0x014c)
                     {
                         // Check if managed AnyCPU PE (PE32 with CLR header and ILONLY without 32BITREQUIRED)
+                        ushort numSections = BitConverter.ToUInt16(peHeader, 6);
                         if (optSize >= 216)
                         {
                             byte[] opt = new byte[optSize];
@@ -1187,8 +1216,15 @@ namespace CpaManager
                                     uint clrSize = BitConverter.ToUInt32(opt, ddOffset + 14 * 8 + 4);
                                     if (clrRva != 0 && clrSize >= 20)
                                     {
-                                        // AnyCPU .NET IL assembly can run natively on x64 and arm64
-                                        return "anycpu";
+                                        uint cor20Flags = ReadCor20Flags(fs, peOffset + 24 + optSize, numSections, clrRva);
+                                        bool ilOnly = (cor20Flags & 0x00000001u) != 0;
+                                        bool req32 = (cor20Flags & 0x00000002u) != 0;
+                                        if (ilOnly && !req32)
+                                        {
+                                            // AnyCPU .NET IL assembly can run natively on x64 and arm64
+                                            return "anycpu";
+                                        }
+                                        return "x86";
                                     }
                                 }
                             }
@@ -1202,6 +1238,39 @@ namespace CpaManager
             {
                 return null;
             }
+        }
+
+        private static uint ReadCor20Flags(FileStream fs, long sectionTableOffset, ushort numSections, uint clrRva)
+        {
+            try
+            {
+                fs.Seek(sectionTableOffset, SeekOrigin.Begin);
+                byte[] sec = new byte[40];
+                for (int i = 0; i < numSections && i < 96; i++)
+                {
+                    if (fs.Read(sec, 0, 40) != 40) return 0;
+                    uint virtSize = BitConverter.ToUInt32(sec, 8);
+                    uint virtAddr = BitConverter.ToUInt32(sec, 12);
+                    uint rawSize = BitConverter.ToUInt32(sec, 16);
+                    uint rawPtr = BitConverter.ToUInt32(sec, 20);
+                    uint span = virtSize > rawSize ? virtSize : rawSize;
+                    if (clrRva >= virtAddr && clrRva < virtAddr + span && rawPtr != 0)
+                    {
+                        long fileOffset = (long)rawPtr + (long)(clrRva - virtAddr);
+                        fs.Seek(fileOffset, SeekOrigin.Begin);
+                        byte[] cor20 = new byte[20];
+                        if (fs.Read(cor20, 0, 20) == 20)
+                        {
+                            return BitConverter.ToUInt32(cor20, 16);
+                        }
+                        return 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return 0;
         }
 
         public static bool ArchitectureCompatible(string path)
@@ -1529,11 +1598,22 @@ namespace CpaManager
                         }
                     }
                 }
-                else if (isWow64)
+                else if (isWow64 || !Environment.Is64BitProcess)
                 {
-                    IntPtr peb32;
+                    IntPtr peb32 = IntPtr.Zero;
                     int retLen;
-                    if (NtQueryInformationProcess(h, 26, out peb32, IntPtr.Size, out retLen) == 0 && peb32 != IntPtr.Zero)
+                    bool gotPeb = false;
+                    if (isWow64)
+                    {
+                        gotPeb = NtQueryInformationProcess(h, 26, out peb32, IntPtr.Size, out retLen) == 0 && peb32 != IntPtr.Zero;
+                    }
+                    else
+                    {
+                        PROCESS_BASIC_INFORMATION pbi32 = new PROCESS_BASIC_INFORMATION();
+                        gotPeb = NtQueryInformationProcess(h, 0, ref pbi32, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out retLen) == 0 && pbi32.PebBaseAddress != IntPtr.Zero;
+                        peb32 = pbi32.PebBaseAddress;
+                    }
+                    if (gotPeb)
                     {
                         uint procParams = ReadUInt32(h, new IntPtr(peb32.ToInt64() + 0x10));
                         if (procParams != 0)
@@ -1574,8 +1654,11 @@ namespace CpaManager
                 {
                     foreach (ManagementObject obj in results)
                     {
-                        object val = obj["CommandLine"];
-                        if (val != null) return val.ToString();
+                        using (obj)
+                        {
+                            object val = obj["CommandLine"];
+                            if (val != null) return val.ToString();
+                        }
                     }
                 }
             }
@@ -1637,9 +1720,25 @@ namespace CpaManager
         {
             Dictionary<string, string> dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             byte[] data = new byte[maxBytes];
-            int read;
-            if (!ReadProcessMemory(hProcess, envPtr, data, maxBytes, out read) || read < 4) return dict;
-            string all = Encoding.Unicode.GetString(data, 0, read - (read % 2));
+            int totalRead = 0;
+            const int chunk = 4096;
+            while (totalRead < maxBytes)
+            {
+                int toRead = Math.Min(chunk, maxBytes - totalRead);
+                byte[] buf = new byte[toRead];
+                int read;
+                if (!ReadProcessMemory(hProcess, new IntPtr(envPtr.ToInt64() + totalRead), buf, toRead, out read) || read <= 0)
+                {
+                    break;
+                }
+                Buffer.BlockCopy(buf, 0, data, totalRead, read);
+                totalRead += read;
+                string partial = Encoding.Unicode.GetString(data, 0, totalRead - (totalRead % 2));
+                if (partial.IndexOf("\0\0", StringComparison.Ordinal) >= 0) break;
+                if (read < toRead) break;
+            }
+            if (totalRead < 4) return dict;
+            string all = Encoding.Unicode.GetString(data, 0, totalRead - (totalRead % 2));
             int doubleNull = all.IndexOf("\0\0", StringComparison.Ordinal);
             if (doubleNull >= 0) all = all.Substring(0, doubleNull);
             string[] entries = all.Split('\0');
@@ -1767,8 +1866,9 @@ namespace CpaManager
                     }
                     catch (Win32Exception ex)
                     {
+                        int failedPid = proc.Id;
                         DisposeProcessList(matched);
-                        throw new InvalidOperationException("无法结束占用安装目录的进程 PID " + proc.Id + "，请以相同权限运行管理器。", ex);
+                        throw new InvalidOperationException("无法结束占用安装目录的进程 PID " + failedPid + "，请以相同权限运行管理器。", ex);
                     }
                     catch (InvalidOperationException)
                     {
@@ -1850,49 +1950,55 @@ namespace CpaManager
 
         private static void CollectTcpListeners(int af, List<TcpListenerInfo> result)
         {
-            int size = 0;
-            uint err = GetExtendedTcpTable(IntPtr.Zero, ref size, true, af, 5 /* TCP_TABLE_OWNER_PID_LISTENER */, 0);
-            if (err != 122 && err != 0) return; // ERROR_INSUFFICIENT_BUFFER = 122
-            if (size <= 0) return;
-            IntPtr buf = Marshal.AllocHGlobal(size);
-            try
+            for (int retry = 0; retry < 3; retry++)
             {
-                if (GetExtendedTcpTable(buf, ref size, true, af, 5, 0) != 0) return;
-                int count = Marshal.ReadInt32(buf);
-                IntPtr rowPtr = new IntPtr(buf.ToInt64() + 4);
-                int rowSize = (af == 2) ? Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID)) : Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
-                for (int i = 0; i < count; i++)
+                int size = 0;
+                uint err = GetExtendedTcpTable(IntPtr.Zero, ref size, true, af, 5 /* TCP_TABLE_OWNER_PID_LISTENER */, 0);
+                if (err != 122 && err != 0) return; // ERROR_INSUFFICIENT_BUFFER = 122
+                if (size <= 0) return;
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try
                 {
-                    if (af == 2)
+                    uint rc = GetExtendedTcpTable(buf, ref size, true, af, 5, 0);
+                    if (rc == 122) continue;
+                    if (rc != 0) return;
+                    int count = Marshal.ReadInt32(buf);
+                    IntPtr rowPtr = new IntPtr(buf.ToInt64() + 4);
+                    int rowSize = (af == 2) ? Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID)) : Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
+                    for (int i = 0; i < count; i++)
                     {
-                        MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
-                        if (row.state == 2)
+                        if (af == 2)
                         {
-                            TcpListenerInfo info = new TcpListenerInfo();
-                            info.Pid = row.owningPid;
-                            info.Address = new IPAddress(row.localAddr);
-                            info.Port = ((int)(row.localPort & 0xFF) << 8) | ((int)(row.localPort >> 8) & 0xFF);
-                            result.Add(info);
+                            MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                            if (row.state == 2)
+                            {
+                                TcpListenerInfo info = new TcpListenerInfo();
+                                info.Pid = row.owningPid;
+                                info.Address = new IPAddress(row.localAddr);
+                                info.Port = ((int)(row.localPort & 0xFF) << 8) | ((int)(row.localPort >> 8) & 0xFF);
+                                result.Add(info);
+                            }
                         }
-                    }
-                    else
-                    {
-                        MIB_TCP6ROW_OWNER_PID row = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCP6ROW_OWNER_PID));
-                        if (row.state == 2)
+                        else
                         {
-                            TcpListenerInfo info = new TcpListenerInfo();
-                            info.Pid = row.owningPid;
-                            info.Address = new IPAddress(row.localAddr);
-                            info.Port = ((int)(row.localPort & 0xFF) << 8) | ((int)(row.localPort >> 8) & 0xFF);
-                            result.Add(info);
+                            MIB_TCP6ROW_OWNER_PID row = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCP6ROW_OWNER_PID));
+                            if (row.state == 2)
+                            {
+                                TcpListenerInfo info = new TcpListenerInfo();
+                                info.Pid = row.owningPid;
+                                info.Address = new IPAddress(row.localAddr);
+                                info.Port = ((int)(row.localPort & 0xFF) << 8) | ((int)(row.localPort >> 8) & 0xFF);
+                                result.Add(info);
+                            }
                         }
+                        rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
                     }
-                    rowPtr = new IntPtr(rowPtr.ToInt64() + rowSize);
+                    return;
                 }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buf);
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
             }
         }
 
@@ -2030,17 +2136,30 @@ namespace CpaManager
             {
                 _report = report;
                 List<string> matches = MatchingServices(root, relativeFiles);
-                for (int i = 0; i < matches.Count; i++)
+                try
                 {
-                    string name = matches[i];
-                    ChangeService(name, "stop", 30);
-                    _stopped.Add(name);
-                    if (_report != null) _report(81, "已停止占用安装目录的服务：" + name);
+                    for (int i = 0; i < matches.Count; i++)
+                    {
+                        string name = matches[i];
+                        ChangeService(name, "stop", 30);
+                        _stopped.Add(name);
+                        if (_report != null) _report(81, "已停止占用安装目录的服务：" + name);
+                    }
+                }
+                catch
+                {
+                    for (int i = _stopped.Count - 1; i >= 0; i--)
+                    {
+                        try { ChangeService(_stopped[i], "start", 15); } catch { }
+                    }
+                    _stopped.Clear();
+                    throw;
                 }
             }
 
             public void Dispose()
             {
+                bool unwinding = Marshal.GetExceptionPointers() != IntPtr.Zero || Marshal.GetExceptionCode() != 0;
                 List<string> failures = new List<string>();
                 for (int i = _stopped.Count - 1; i >= 0; i--)
                 {
@@ -2055,7 +2174,7 @@ namespace CpaManager
                         failures.Add(ex.Message);
                     }
                 }
-                if (failures.Count > 0)
+                if (failures.Count > 0 && !unwinding)
                 {
                     throw new InvalidOperationException(string.Join("；", failures));
                 }
@@ -2094,16 +2213,19 @@ namespace CpaManager
                     {
                         foreach (ManagementObject obj in results)
                         {
-                            try
+                            using (obj)
                             {
-                                string name = Convert.ToString(obj["Name"]);
-                                string binPath = ExtractServiceExecutable(Convert.ToString(obj["PathName"]));
-                                if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(binPath)) continue;
-                                string resolved = FileSafety.GetFinalPath(binPath);
-                                bool hit = (targets == null) ? FileSafety.IsWithinRoot(resolvedRoot, resolved) : targets.Contains(resolved);
-                                if (hit) matches.Add(name);
+                                try
+                                {
+                                    string name = Convert.ToString(obj["Name"]);
+                                    string binPath = ExtractServiceExecutable(Convert.ToString(obj["PathName"]));
+                                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(binPath)) continue;
+                                    string resolved = FileSafety.GetFinalPath(binPath);
+                                    bool hit = (targets == null) ? FileSafety.IsWithinRoot(resolvedRoot, resolved) : targets.Contains(resolved);
+                                    if (hit) matches.Add(name);
+                                }
+                                catch { }
                             }
-                            catch { }
                         }
                     }
                 }
@@ -2122,20 +2244,12 @@ namespace CpaManager
 
             private static void ChangeService(string name, string action, int timeoutSeconds)
             {
-                ProcessStartInfo psi = new ProcessStartInfo("sc.exe", action + " \"" + name + "\"");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                int exitCode;
-                using (Process p = Process.Start(psi))
-                {
-                    if (!p.WaitForExit(15000))
-                    {
-                        try { p.Kill(); } catch { }
-                    }
-                    exitCode = p.ExitCode;
-                }
+                string scExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "sc.exe");
+                if (!File.Exists(scExe)) scExe = "sc.exe";
+                string outStr;
+                string errStr;
+                bool timedOut;
+                int exitCode = ProcessRunner.Run(scExe, action + " \"" + name + "\"", null, 15000, Encoding.Default, out outStr, out errStr, out timedOut);
                 string expected = action == "stop" ? "Stopped" : "Running";
                 if (string.Equals(GetServiceState(name), expected, StringComparison.OrdinalIgnoreCase)) return;
                 if (exitCode != 0)
@@ -2253,7 +2367,17 @@ namespace CpaManager
                             using (Stream src = entry.Open())
                             using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
                             {
-                                src.CopyTo(dst);
+                                byte[] buf = new byte[65536];
+                                int read;
+                                while ((read = src.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    actualTotal += read;
+                                    if (maxTotalBytes > 0 && actualTotal > maxTotalBytes)
+                                    {
+                                        throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
+                                    }
+                                    dst.Write(buf, 0, read);
+                                }
                             }
                         }
                         catch (InvalidDataException)
@@ -2276,66 +2400,15 @@ namespace CpaManager
             }
         }
 
-        private static string ResolveTarExecutable()
+        private static int RunTar(string tarExe, string arguments, string workingDir, int timeoutMs, out string stdout, out string stderr)
         {
-            string sysTar = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
-            if (File.Exists(sysTar)) return sysTar;
-            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-            string[] dirs = pathEnv.Split(new char[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < dirs.Length; i++)
+            bool timedOut;
+            int code = ProcessRunner.Run(tarExe, arguments, workingDir, timeoutMs, Encoding.UTF8, out stdout, out stderr, out timedOut);
+            if (timedOut)
             {
-                try
-                {
-                    string cand = Path.Combine(dirs[i].Trim(), "tar.exe");
-                    if (File.Exists(cand)) return cand;
-                }
-                catch { }
+                throw new InvalidOperationException("解压压缩包超时。");
             }
-            return null;
-        }
-
-        private static void RecreateEmptyDirectory(string dir)
-        {
-            if (Directory.Exists(dir))
-            {
-                Directory.Delete(dir, true);
-            }
-            Directory.CreateDirectory(dir);
-        }
-
-        private static int RunTar(string tarExe, string arguments, int timeoutMs, out string stdout, out string stderr)
-        {
-            ProcessStartInfo psi = new ProcessStartInfo(tarExe, arguments);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            psi.StandardOutputEncoding = Encoding.UTF8;
-            psi.StandardErrorEncoding = Encoding.UTF8;
-
-            string outStr = "";
-            string errStr = "";
-            using (Process p = Process.Start(psi))
-            {
-                Thread errReader = new Thread(delegate()
-                {
-                    try { errStr = p.StandardError.ReadToEnd(); } catch { }
-                });
-                errReader.IsBackground = true;
-                errReader.Start();
-
-                outStr = p.StandardOutput.ReadToEnd();
-                if (!p.WaitForExit(timeoutMs))
-                {
-                    try { p.Kill(); } catch { }
-                    errReader.Join(1000);
-                    throw new InvalidOperationException("解压压缩包超时。");
-                }
-                errReader.Join(1000);
-                stdout = outStr ?? "";
-                stderr = errStr ?? "";
-                return p.ExitCode;
-            }
+            return code;
         }
 
         private static void ExtractWithSystemTar(string archivePath, string stageDir, int maxEntries, long maxTotalBytes)
@@ -2349,15 +2422,28 @@ namespace CpaManager
             RecreateEmptyDirectory(stageDir);
 
             string cleanArchive = Path.GetFullPath(archivePath);
-            string cleanStage = Path.GetFullPath(stageDir).TrimEnd('\\', '/');
-            if (cleanStage.Length == 2 && cleanStage[1] == ':')
+            string cleanStage = Path.GetFullPath(stageDir);
+
+            string detailOut;
+            string detailErr;
+            int detailRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-tvf \"{0}\"", cleanArchive), null, 60000, out detailOut, out detailErr);
+            if (detailRc == 0 && !string.IsNullOrEmpty(detailOut))
             {
-                cleanStage = cleanStage + "\\";
+                string[] detailLines = detailOut.Replace("\r\n", "\n").Split('\n');
+                for (int i = 0; i < detailLines.Length; i++)
+                {
+                    string dl = detailLines[i].TrimStart();
+                    if (string.IsNullOrEmpty(dl)) continue;
+                    if (dl[0] == 'l' || dl[0] == 'h')
+                    {
+                        throw new InvalidOperationException("压缩包包含不安全的链接条目：" + dl);
+                    }
+                }
             }
 
             string listOut;
             string listErr;
-            int listRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-tf \"{0}\"", cleanArchive), 60000, out listOut, out listErr);
+            int listRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-tf \"{0}\"", cleanArchive), null, 60000, out listOut, out listErr);
             if (listRc != 0)
             {
                 string detail = string.IsNullOrWhiteSpace(listErr) ? listOut.Trim() : listErr.Trim();
@@ -2393,7 +2479,7 @@ namespace CpaManager
 
             string exOut;
             string exErr;
-            int exRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-xf \"{0}\" -C \"{1}\"", cleanArchive, cleanStage), 300000, out exOut, out exErr);
+            int exRc = RunTar(tarExe, string.Format(CultureInfo.InvariantCulture, "-xf \"{0}\"", cleanArchive), cleanStage, 300000, out exOut, out exErr);
             if (exRc != 0)
             {
                 RecreateEmptyDirectory(stageDir);
@@ -2414,8 +2500,16 @@ namespace CpaManager
                     RecreateEmptyDirectory(stageDir);
                     throw new InvalidOperationException("压缩包包含不安全的链接或目录：" + d);
                 }
-                string rel = Path.GetFullPath(d).Substring(basePrefix.Length + 1).Replace('\\', '/');
-                FileSafety.SafeRelative(rel);
+                try
+                {
+                    string rel = Path.GetFullPath(d).Substring(basePrefix.Length + 1).Replace('\\', '/');
+                    FileSafety.SafeRelative(rel);
+                }
+                catch
+                {
+                    RecreateEmptyDirectory(stageDir);
+                    throw;
+                }
             }
 
             string[] files = Directory.GetFiles(stageDir, "*", SearchOption.AllDirectories);
@@ -2433,14 +2527,87 @@ namespace CpaManager
                     RecreateEmptyDirectory(stageDir);
                     throw new InvalidOperationException("压缩包包含不安全的链接或文件：" + f);
                 }
-                string rel = Path.GetFullPath(f).Substring(basePrefix.Length + 1).Replace('\\', '/');
-                FileSafety.SafeRelative(rel);
+                try
+                {
+                    string rel = Path.GetFullPath(f).Substring(basePrefix.Length + 1).Replace('\\', '/');
+                    FileSafety.SafeRelative(rel);
+                }
+                catch
+                {
+                    RecreateEmptyDirectory(stageDir);
+                    throw;
+                }
                 extractedTotal += new FileInfo(f).Length;
                 if (maxTotalBytes > 0 && extractedTotal > maxTotalBytes)
                 {
                     RecreateEmptyDirectory(stageDir);
                     throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
                 }
+            }
+        }
+    }
+
+    public static class ProcessRunner
+    {
+        public static int Run(
+            string fileName,
+            string arguments,
+            string workingDirectory,
+            int timeoutMs,
+            Encoding encoding,
+            out string stdout,
+            out string stderr,
+            out bool timedOut)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(fileName, arguments ?? "");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            if (!string.IsNullOrEmpty(workingDirectory))
+            {
+                psi.WorkingDirectory = workingDirectory;
+            }
+            if (encoding != null)
+            {
+                psi.StandardOutputEncoding = encoding;
+                psi.StandardErrorEncoding = encoding;
+            }
+
+            string outStr = "";
+            string errStr = "";
+            timedOut = false;
+            using (Process p = Process.Start(psi))
+            {
+                Thread outReader = new Thread(delegate()
+                {
+                    try { outStr = p.StandardOutput.ReadToEnd(); } catch { }
+                });
+                Thread errReader = new Thread(delegate()
+                {
+                    try { errStr = p.StandardError.ReadToEnd(); } catch { }
+                });
+                outReader.IsBackground = true;
+                errReader.IsBackground = true;
+                outReader.Start();
+                errReader.Start();
+
+                if (!p.WaitForExit(timeoutMs))
+                {
+                    timedOut = true;
+                    try { p.Kill(); } catch { }
+                    try { p.WaitForExit(3000); } catch { }
+                    outReader.Join(1000);
+                    errReader.Join(1000);
+                    stdout = outStr ?? "";
+                    stderr = errStr ?? "";
+                    return -1;
+                }
+                outReader.Join(2000);
+                errReader.Join(2000);
+                stdout = outStr ?? "";
+                stderr = errStr ?? "";
+                return p.ExitCode;
             }
         }
     }

@@ -5,6 +5,9 @@ if (-not (Test-Path (Join-Path $fxDir 'csc.exe'))) {
     $fxDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319'
 }
 $csc = Join-Path $fxDir 'csc.exe'
+if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+    throw 'Could not locate .NET Framework 4.x csc.exe.'
+}
 $wpfDir = Join-Path $fxDir 'WPF'
 $buildDir = Join-Path $PSScriptRoot '.build\tests'
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
@@ -106,6 +109,13 @@ Write-Host '[PASS] BuildLifecycleTests (5 modes)'
 Write-Host '4. Running smoke test against built CPA-Unified-Manager.exe...'
 $exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { Join-Path $PSScriptRoot 'CPA-Unified-Manager.exe' }
 if (-not (Test-Path -LiteralPath $exeToTest -PathType Leaf)) { throw "Executable not found: $exeToTest" }
+if (-not $env:CPA_TEST_FROZEN_EXE) {
+    $exeTime = (Get-Item -LiteralPath $exeToTest).LastWriteTimeUtc
+    $newerSrc = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Where-Object { $_.LastWriteTimeUtc -gt $exeTime } | Select-Object -First 1
+    if ($newerSrc) {
+        Write-Warning "Executable $exeToTest is older than $($newerSrc.Name); run build.ps1 before trusting smoke results."
+    }
+}
 
 $smokeDir = Join-Path $env:TEMP ('cpa-smoke-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
@@ -116,7 +126,11 @@ try {
     $smokeSettings = '{"visible_tabs":["cli","plus","portable","package"]}'
     Set-Content -LiteralPath (Join-Path $smokeDir 'manager-settings.json') -Value $smokeSettings -Encoding UTF8
     $reportPath = Join-Path $smokeDir 'smoke.json'
-    $proc = Start-Process -FilePath $smokeExe -ArgumentList @('--smoke-report', $reportPath) -Wait -PassThru
+    $proc = Start-Process -FilePath $smokeExe -ArgumentList @('--smoke-report', $reportPath) -PassThru
+    if (-not $proc.WaitForExit(30000)) {
+        try { $proc.Kill() } catch {}
+        throw 'Smoke test timed out after 30s.'
+    }
     if ($proc.ExitCode -ne 0) { throw "Smoke process exited with code $($proc.ExitCode)" }
     $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $report.frozen) { throw 'Smoke report frozen != true' }

@@ -1,1 +1,0 @@
-"""Mac manager interface helpers."""

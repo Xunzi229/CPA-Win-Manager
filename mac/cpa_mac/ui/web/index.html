@@ -27,11 +27,11 @@
 <main>
   <div class="workspace-shell">
     <div class="nav-wrap">
-      <nav class="main-tabs">
-        <button type="button" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli" aria-hidden="true"></span></button>
-        <button type="button" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus" aria-hidden="true"></span></button>
-        <button type="button" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable" aria-hidden="true"></span></button>
-        <button type="button" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package" aria-hidden="true"></span></button>
+      <nav class="main-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected="true" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli" aria-hidden="true"></span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus" aria-hidden="true"></span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable" aria-hidden="true"></span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package" aria-hidden="true"></span></button>
       </nav>
     </div>
 
@@ -72,7 +72,7 @@
 
   <!-- 1. 设置模态弹窗 -->
   <div id="settings-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog modal-settings">
+    <div class="modal-dialog modal-settings" role="dialog" aria-modal="true" aria-label="设置">
       <div class="modal-header">
         <h3>设置</h3>
         <button type="button" class="modal-close-x" id="settings-close-x" aria-label="关闭">✕</button>
@@ -120,7 +120,7 @@
           <div class="stepper-row">
             <div class="stepper-control">
               <button type="button" id="workers-minus" class="stepper-btn">-</button>
-              <input type="text" id="download-workers" value="8" class="stepper-input">
+              <input type="text" id="download-workers" value="4" class="stepper-input">
               <button type="button" id="workers-plus" class="stepper-btn">+</button>
             </div>
             <span class="stepper-unit">分块</span>
@@ -165,7 +165,7 @@
           <div class="row-flex" style="margin-top: 10px;">
             <button id="check-manager-update" type="button" class="btn-default">检查更新</button>
             <button id="upgrade-manager-btn" type="button" class="btn-default" disabled>前往下载更新</button>
-            <a id="manager-releases-link" href="https://github.com/Xunzi229/CPA-Win-Manager/releases" target="_blank" class="btn-default link-btn">发布页面</a>
+            <a id="manager-releases-link" href="https://github.com/Xunzi229/CPA-Win-Manager/releases" target="_blank" rel="noopener noreferrer" class="btn-default link-btn">发布页面</a>
           </div>
         </div>
       </div>
@@ -178,7 +178,7 @@
 
   <!-- 2. 软件库模态弹窗 -->
   <div id="library-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog modal-library">
+    <div class="modal-dialog modal-library" role="dialog" aria-modal="true" aria-label="软件库">
       <div class="modal-header">
         <h3>软件库</h3>
         <button type="button" class="modal-close-x" id="library-close-x" aria-label="关闭">✕</button>
@@ -228,7 +228,7 @@
 
   <!-- 3. 关联已安装软件模态弹窗 -->
   <div id="associate-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog modal-associate">
+    <div class="modal-dialog modal-associate" role="dialog" aria-modal="true" aria-label="关联已安装软件">
       <div class="modal-header">
         <h3 id="associate-modal-title">关联已安装软件</h3>
         <button type="button" class="modal-close-x" id="associate-close-x" aria-label="关闭">✕</button>
@@ -259,7 +259,7 @@
 
   <!-- 4. Mac 健康自检弹窗 -->
   <div id="doctor-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-label="macOS 环境健康自检">
       <div class="modal-header">
         <h3>macOS 环境健康自检</h3>
         <button type="button" class="modal-close-x" id="doctor-modal-close" aria-label="关闭">✕</button>
@@ -273,7 +273,7 @@
 
   <!-- 5. 自定义操作确认弹窗 -->
   <div id="confirm-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog modal-confirm">
+    <div class="modal-dialog modal-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
       <div class="modal-header">
         <div class="confirm-title-wrap">
           <span id="confirm-modal-badge" class="confirm-badge" aria-hidden="true">?</span>
@@ -292,7 +292,7 @@
   </div>
 
   <div id="input-modal" class="modal-backdrop hidden">
-    <div class="modal-dialog modal-confirm">
+    <div class="modal-dialog modal-confirm" role="dialog" aria-modal="true" aria-label="输入信息">
       <div class="modal-header"><h3>输入信息</h3></div>
       <div class="modal-body">
         <p id="input-modal-message" class="confirm-modal-text"></p>
