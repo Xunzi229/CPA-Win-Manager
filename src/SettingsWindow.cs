@@ -328,7 +328,7 @@ namespace CpaManager
             footer.Children.Add(_noticeText);
 
             Button doneBtn = new Button { Content = "完成", MinWidth = 84 };
-            if (primaryStyle is Style) doneBtn.Style = (Style)primaryStyle;
+            AppTheme.ApplyStyle(doneBtn, "PrimaryButton");
             doneBtn.Click += delegate { CloseWithCheck(true); };
             Grid.SetColumn(doneBtn, 1);
             footer.Children.Add(doneBtn);

@@ -101,21 +101,18 @@ namespace CpaManager
             {
                 if (e.Key == Key.Return) { Add(null, null, true); e.Handled = true; }
             };
-            _toolbarWidgets.Add(_repoInput);
             Grid.SetColumn(_repoInput, 1);
             addRow.Children.Add(_repoInput);
 
             Button addBtn = new Button { Content = "添加软件", Margin = new Thickness(8, 0, 0, 0) };
             ApplyStyle(addBtn, "PrimaryButton");
             addBtn.Click += delegate { Add(null, null, true); };
-            _toolbarWidgets.Add(addBtn);
             Grid.SetColumn(addBtn, 2);
             addRow.Children.Add(addBtn);
 
             Button libBtn = new Button { Content = "软件库", Margin = new Thickness(8, 0, 0, 0) };
             ApplyStyle(libBtn, "SoftAccentButton");
             libBtn.Click += delegate { OpenSoftwareLibrary(); };
-            _toolbarWidgets.Add(libBtn);
             Grid.SetColumn(libBtn, 3);
             addRow.Children.Add(libBtn);
             _rootPanel.Children.Add(addRow);

@@ -2349,6 +2349,7 @@ namespace CpaManager
                 }
 
                 // Phase A2: try managed ZipArchive extraction
+                long actualTotal = 0;
                 for (int i = 0; i < validated.Count; i++)
                 {
                     ZipArchiveEntry entry = validated[i].Key;
@@ -2398,6 +2399,33 @@ namespace CpaManager
             {
                 ExtractWithSystemTar(archivePath, stageDir, maxEntries, maxTotalBytes);
             }
+        }
+
+        private static string ResolveTarExecutable()
+        {
+            string sysTar = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
+            if (File.Exists(sysTar)) return sysTar;
+            string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+            string[] dirs = pathEnv.Split(new char[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < dirs.Length; i++)
+            {
+                try
+                {
+                    string cand = Path.Combine(dirs[i].Trim(), "tar.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static void RecreateEmptyDirectory(string dir)
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, true);
+            }
+            Directory.CreateDirectory(dir);
         }
 
         private static int RunTar(string tarExe, string arguments, string workingDir, int timeoutMs, out string stdout, out string stderr)
