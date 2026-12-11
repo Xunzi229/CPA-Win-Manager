@@ -941,12 +941,14 @@ namespace CpaManager
                         </Grid.RowDefinitions>
                         <TabPanel x:Name=""HeaderPanel"" Grid.Row=""0"" IsItemsHost=""True"" Background=""Transparent"" Panel.ZIndex=""1"" Margin=""0,0,0,-1""/>
                         <Grid Grid.Row=""1"">
-                            <Border Background=""{TemplateBinding Background}""
+                            <Border x:Name=""ShadowBorder""
+                                    Background=""{TemplateBinding Background}""
                                     BorderBrush=""{TemplateBinding BorderBrush}""
                                     BorderThickness=""{TemplateBinding BorderThickness}""
                                     CornerRadius=""0,12,12,12""
                                     Effect=""{StaticResource CardShadow}""/>
-                            <Border Background=""{TemplateBinding Background}""
+                            <Border x:Name=""ContentBorder""
+                                    Background=""{TemplateBinding Background}""
                                     BorderBrush=""{TemplateBinding BorderBrush}""
                                     BorderThickness=""{TemplateBinding BorderThickness}""
                                     CornerRadius=""0,12,12,12""
@@ -955,6 +957,13 @@ namespace CpaManager
                             </Border>
                         </Grid>
                     </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property=""Tag"" Value=""SingleTab"">
+                            <Setter TargetName=""HeaderPanel"" Property=""Visibility"" Value=""Collapsed""/>
+                            <Setter TargetName=""ShadowBorder"" Property=""CornerRadius"" Value=""12""/>
+                            <Setter TargetName=""ContentBorder"" Property=""CornerRadius"" Value=""12""/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

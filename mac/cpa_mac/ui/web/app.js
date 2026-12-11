@@ -1619,6 +1619,9 @@ function selectTab(key) {
 
 function applyVisibleTabs() {
   const visible = visibleTabs();
+  const singleTab = visible.length <= 1;
+  document.getElementById("workspace-shell")?.classList.toggle("single-tab", singleTab);
+  document.getElementById("nav-wrap")?.classList.toggle("hidden", singleTab);
   document.querySelectorAll(".main-tabs button").forEach(b => b.classList.toggle("hidden", !visible.includes(b.dataset.tab)));
   TAB_KEYS.forEach(tab => {
     const box = document.getElementById(`tab-visible-${tab}`);

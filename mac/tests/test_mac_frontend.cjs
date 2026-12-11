@@ -1492,12 +1492,39 @@ for (const relative of ["cpa_mac/ui/web"]) {
   });
 
   test(`${relative}: 取消勾选页面时保存显示列表，不能全部取消`, async () => {
-    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"]});
+    let currentVisible = ["cli", "plus"];
+    let cachedState = null;
+    const app = await loadFrontend(directory, true, {
+      visibleTabs: currentVisible,
+      invoke: async (command, args) => {
+        if (command === "save_settings") {
+          currentVisible = Array.from(args.visible_tabs);
+          return {...cachedState, visible_tabs: currentVisible};
+        }
+        if (command === "get_state") {
+          cachedState = {
+            version: "1.5.24", proxy_enabled: false, proxy: "", github_mirror: "", mirror_use_proxy: false,
+            download_directory: "/tmp/downloads", download_workers: 4, prerelease: false, visible_tabs: currentVisible,
+            manager_update: {current: "1.5.24", latest: "1.5.24", has_update: false, checked: true},
+            projects: {
+              cli: {key: "cli", title: "CLIProxyAPI", executable: "cli-proxy-api", installed: false, local: "", latest: "1.0.0", update: false, running: false, brew_installed: false, brew_conf: "", can_edit_directory: false, directory: "", admin_key: "", key_error: ""},
+              plus: {key: "plus", title: "CPA-Manager-Plus", executable: "cpa-manager-plus", installed: false, local: "", latest: "1.0.0", update: false, running: false, brew_installed: false, brew_conf: "", can_edit_directory: true, directory: "/tmp/plus", admin_key: "", key_error: ""}
+            },
+            portable: [], packages: [], categories: ["全部"], catalog: []
+          };
+          return cachedState;
+        }
+      }
+    });
+    assert.equal(app.nodes["workspace-shell"].classList.contains("single-tab"), false);
+    assert.equal(app.nodes["nav-wrap"].classList.contains("hidden"), false);
     const plus = app.nodes["tab-visible-plus"];
     plus.checked = false;
     await plus.listeners.change({target: plus});
     const save = app.calls.filter(call => call.command === "save_settings").pop();
     assert.deepEqual(Array.from(save.args.visible_tabs), ["cli"]);
+    assert.equal(app.nodes["workspace-shell"].classList.contains("single-tab"), true);
+    assert.equal(app.nodes["nav-wrap"].classList.contains("hidden"), true);
 
     const cli = app.nodes["tab-visible-cli"];
     const before = app.calls.length;
@@ -1506,6 +1533,40 @@ for (const relative of ["cpa_mac/ui/web"]) {
     await cli.listeners.change({target: cli});
     assert.equal(cli.checked, true, "最后一个页面不能取消勾选");
     assert.equal(app.calls.slice(before).filter(call => call.command === "save_settings").length, 0);
+  });
+
+  test(`${relative}: 仅保留单个页面时隐藏顶部 Tab 栏并支持恢复多页`, async () => {
+    let currentVisible = ["package"];
+    let cachedState = null;
+    const app = await loadFrontend(directory, true, {
+      visibleTabs: currentVisible,
+      invoke: async (command, args) => {
+        if (command === "save_settings") {
+          currentVisible = Array.from(args.visible_tabs);
+          return {...cachedState, visible_tabs: currentVisible};
+        }
+        if (command === "get_state") {
+          cachedState = {
+            version: "1.5.24", proxy_enabled: false, proxy: "", github_mirror: "", mirror_use_proxy: false,
+            download_directory: "/tmp/downloads", download_workers: 4, prerelease: false, visible_tabs: currentVisible,
+            manager_update: {current: "1.5.24", latest: "1.5.24", has_update: false, checked: true},
+            projects: {
+              cli: {key: "cli", title: "CLIProxyAPI", executable: "cli-proxy-api", installed: false, local: "", latest: "1.0.0", update: false, running: false, brew_installed: false, brew_conf: "", can_edit_directory: false, directory: "", admin_key: "", key_error: ""},
+              plus: {key: "plus", title: "CPA-Manager-Plus", executable: "cpa-manager-plus", installed: false, local: "", latest: "1.0.0", update: false, running: false, brew_installed: false, brew_conf: "", can_edit_directory: true, directory: "/tmp/plus", admin_key: "", key_error: ""}
+            },
+            portable: [], packages: [], categories: ["全部"], catalog: []
+          };
+          return cachedState;
+        }
+      }
+    });
+    assert.equal(app.nodes["workspace-shell"].classList.contains("single-tab"), true);
+    assert.equal(app.nodes["nav-wrap"].classList.contains("hidden"), true);
+    const cli = app.nodes["tab-visible-cli"];
+    cli.checked = true;
+    await cli.listeners.change({target: cli});
+    assert.equal(app.nodes["workspace-shell"].classList.contains("single-tab"), false);
+    assert.equal(app.nodes["nav-wrap"].classList.contains("hidden"), false);
   });
 
   test(`${relative}: 多个检查依次完成，排队时保留取消按钮并隐藏下载条`, async () => {

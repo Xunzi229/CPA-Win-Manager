@@ -663,14 +663,20 @@ namespace CpaManager
         public void ApplyVisibleTabs()
         {
             TabItem firstVisible = null;
+            int visibleCount = 0;
             for (int i = 0; i < AppConfig.TabKeys.Length; i++)
             {
                 string key = AppConfig.TabKeys[i];
                 bool vis = VisibleTabs.Contains(key);
                 TabItem item = _tabItems[key];
                 item.Visibility = vis ? Visibility.Visible : Visibility.Collapsed;
-                if (vis && firstVisible == null) firstVisible = item;
+                if (vis)
+                {
+                    visibleCount++;
+                    if (firstVisible == null) firstVisible = item;
+                }
             }
+            _notebook.Tag = visibleCount <= 1 ? "SingleTab" : null;
             TabItem selected = _notebook.SelectedItem as TabItem;
             if (selected == null || selected.Visibility != Visibility.Visible)
             {

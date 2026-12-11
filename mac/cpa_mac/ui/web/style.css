@@ -361,6 +361,14 @@ main {
   z-index: 1;
 }
 
+.workspace-shell.single-tab .nav-wrap {
+  display: none;
+}
+
+.workspace-shell.single-tab .panel-section {
+  border-radius: var(--radius-card);
+}
+
 /* ========================================================================== */
 /* 内容分层卡片（无叠阴影） */
 /* ========================================================================== */
