@@ -657,6 +657,8 @@ namespace CpaManager
         {
             public int Mismatch;
             public int ArchRank;
+            public int Auxiliary;
+            public int PortableHint;
             public int PackageRank;
             public int PlatformRank;
             public bool IsPortable;
@@ -668,6 +670,8 @@ namespace CpaManager
                 if (IsPortable)
                 {
                     if (ArchRank != other.ArchRank) return ArchRank.CompareTo(other.ArchRank);
+                    if (Auxiliary != other.Auxiliary) return Auxiliary.CompareTo(other.Auxiliary);
+                    if (PortableHint != other.PortableHint) return PortableHint.CompareTo(other.PortableHint);
                     if (PackageRank != other.PackageRank) return PackageRank.CompareTo(other.PackageRank);
                     if (PlatformRank != other.PlatformRank) return PlatformRank.CompareTo(other.PlatformRank);
                 }
@@ -689,6 +693,8 @@ namespace CpaManager
         private static readonly Regex X86Regex = new Regex(@"(?<![a-z0-9])(?:x86|i[3-6]86|ia32|x32|win32)(?![a-z0-9])", RegexOptions.Compiled);
         private static readonly Regex Arm32Regex = new Regex(@"(?<![a-z0-9])(?:arm|armv7|armhf)(?![a-z0-9])", RegexOptions.Compiled);
         private static readonly Regex InstallerMarkRegex = new Regex(@"(?<![a-z0-9])(?:setup|installer|install)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex AuxiliaryBundleRegex = new Regex(@"(?<![a-z0-9])(?:plugin|browser)(?![a-z0-9])", RegexOptions.Compiled);
+        private static readonly Regex PortableNameRegex = new Regex(@"(?<![a-z0-9])portable(?![a-z0-9])", RegexOptions.Compiled);
 
         public static AssetScoreKey AssetScore(Dictionary<string, object> asset, string mode, string native)
         {
@@ -710,16 +716,22 @@ namespace CpaManager
             bool compatible = architecture == null || architecture == native || ((native == "amd64" || native == "arm64") && architecture == "x86");
             int archRank = (architecture == native) ? 0 : (architecture == null ? 1 : 2);
             bool installer = InstallerMarkRegex.IsMatch(stem) || name.EndsWith(".msi", StringComparison.Ordinal);
+            bool portableMode = mode == "便携安装";
             int packageRank = (mode == "安装器")
                 ? (installer ? 0 : 1)
                 : (installer ? 2 : (name.EndsWith(".zip", StringComparison.Ordinal) ? 0 : 1));
+            // 浏览器静态包和插件包不是便携程序。同架构时优先名字里带 portable 的压缩包。
+            int auxiliary = portableMode && AuxiliaryBundleRegex.IsMatch(stem) ? 1 : 0;
+            int portableHint = portableMode && !PortableNameRegex.IsMatch(stem) ? 1 : 0;
 
             AssetScoreKey key = new AssetScoreKey();
             key.Mismatch = (foreign || !compatible) ? 1 : 0;
             key.ArchRank = archRank;
+            key.Auxiliary = auxiliary;
+            key.PortableHint = portableHint;
             key.PackageRank = packageRank;
             key.PlatformRank = windows ? 0 : 1;
-            key.IsPortable = (mode == "便携安装");
+            key.IsPortable = portableMode;
             key.Name = name;
             return key;
         }
