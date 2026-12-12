@@ -179,6 +179,9 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("InstallerReuseAndClearHistory", TestInstallerBackend),
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
                 new KeyValuePair<string, Action>("SoftwareTaskBatches", TestSoftwareTaskBatches),
+                new KeyValuePair<string, Action>("TypedTaskCancellation", TestTypedTaskCancellation),
+                new KeyValuePair<string, Action>("TypedProfileRoundTrip", TestTypedProfileRoundTrip),
+                new KeyValuePair<string, Action>("TypedReleaseCompatibility", TestTypedReleaseCompatibility),
                 new KeyValuePair<string, Action>("SoftwareProfileLookup", TestSoftwareProfileLookup),
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
                 new KeyValuePair<string, Action>("SoftwarePageProgressAndAutoSave", TestSoftwarePageProgressAndAutoSave),
@@ -685,13 +688,13 @@ namespace CpaManager.Tests
                 var rows = new List<Dictionary<string, object>> { profile };
                 var batch = new SoftwareTaskBatch(tasks, "installers", rows, releases, null, 4, false);
                 InstallerDownloadResult download = null;
-                batch.RunInstaller(profile, "install", dlDir, new List<InstalledRecord>(),
-                    delegate(SoftwareJob job, string kind, object value, Dictionary<string, object> current)
+                batch.RunInstaller(new SoftwareProfile(profile), InstallerAction.Install, dlDir, new List<InstalledRecord>(),
+                    delegate(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile current)
                     {
-                        if (kind == "error") throw new Exception("Unexpected installer error: " + value);
-                        if (kind != "downloaded") return;
-                        Assert.IsTrue(ReferenceEquals(profile, current), "same row after preference change");
-                        download = (InstallerDownloadResult)value;
+                        if (message.Kind == SoftwareEventKind.Error) throw new Exception("Unexpected installer error: " + message.Text);
+                        if (message.Kind != SoftwareEventKind.Downloaded) return;
+                        Assert.IsTrue(ReferenceEquals(profile, current.Data), "same row after preference change");
+                        download = message.Download;
                     });
                 var empty = new List<Dictionary<string, object>>();
                 releases.SavePreferences(true, empty, empty, rows, delegate { });
@@ -715,9 +718,9 @@ namespace CpaManager.Tests
 
             SoftwareTasks tasks = new SoftwareTasks(2);
             bool completed = false;
-            tasks.Submit("p", "r1", "check",
-                delegate(Action<string, object> emit, DownloadControl ctrl) { emit("ok", "done"); },
-                delegate(SoftwareJob job, string ev, object val) { if (ev == "ok") completed = true; });
+            tasks.Submit("p", "r1", SoftwareJobKind.Check,
+                delegate(Action<SoftwareTaskEvent> emit, DownloadControl ctrl) { emit(SoftwareTaskEvent.Log("ok")); },
+                delegate(SoftwareJob job, SoftwareTaskEvent message) { if (message.Kind == SoftwareEventKind.Log && message.Text == "ok") completed = true; });
             for (int i = 0; i < 40 && !completed; i++)
             {
                 Thread.Sleep(25);
@@ -752,48 +755,139 @@ namespace CpaManager.Tests
             var custom = new List<Dictionary<string, object>> { portable };
             var installers = new List<Dictionary<string, object>> { installer };
             var installed = new List<InstalledRecord>();
-            var events = new List<string>();
-            SoftwareTaskHandler handle = delegate(SoftwareJob job, string kind, object value, Dictionary<string, object> current)
+            var portableProfile = new SoftwareProfile(portable);
+            var installerProfile = new SoftwareProfile(installer);
+            var portableEvents = new List<SoftwareEventKind>();
+            var installerEvents = new List<SoftwareEventKind>();
+            SoftwareTaskHandler handle = delegate(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile current)
             {
-                if (kind == "error") throw new Exception("Unexpected software task error: " + value);
-                if (kind == "catalog") Assert.IsTrue(ReferenceEquals(current, portable), "resolved portable row");
-                if (kind == "profile")
+                if (message.Kind == SoftwareEventKind.Error) throw new Exception("Unexpected software task error: " + message.Text);
+                if (message.Kind == SoftwareEventKind.Catalog)
                 {
-                    Assert.IsTrue(ReferenceEquals(current, installer), "resolved installer row");
-                    Assert.Equal("v1", JsonUtil.GetString((Dictionary<string, object>)value, "selected_version", ""), "installer selection");
+                    Assert.IsTrue(ReferenceEquals(current.Data, portable), "resolved portable row");
+                    Assert.Equal("v1", message.Catalog.Tags()[0], "portable catalog payload");
                 }
-                events.Add(job.Page + ":" + kind);
+                if (message.Kind == SoftwareEventKind.InstallerRefresh)
+                {
+                    Assert.IsTrue(ReferenceEquals(current.Data, installer), "resolved installer row");
+                    Assert.Equal("v1", message.Refresh.Selection.Tag, "installer selection");
+                }
+                if (message.Kind == SoftwareEventKind.StaleRelease)
+                    Assert.IsTrue(message.Catalog == null && message.Refresh == null, "stale event cannot carry release data");
+                (job.Page == "custom" ? portableEvents : installerEvents).Add(message.Kind);
             };
             var portableBatch = new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, true);
             var installerBatch = new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, true);
-            Assert.IsTrue(portableBatch.CheckPortable(portable, handle), "first row accepted");
-            Assert.IsFalse(portableBatch.CheckPortable(portable, handle), "duplicate rejected");
-            Assert.IsTrue(installerBatch.RunInstaller(installer, "check", "", installed, handle), "same id on other page accepted");
+            Assert.IsTrue(portableBatch.CheckPortable(portableProfile, handle), "first row accepted");
+            Assert.IsFalse(portableBatch.CheckPortable(portableProfile, handle), "duplicate rejected");
+            Assert.IsTrue(installerBatch.RunInstaller(installerProfile, InstallerAction.Check, "", installed, handle), "same id on other page accepted");
             DrainSoftwareTasks(tasks);
             Assert.Equal(1, requests, "batch checks share the release cache");
-            Assert.IsTrue(events.Contains("custom:catalog") && events.Contains("installers:profile"), "both results delivered");
+            Assert.IsTrue(portableEvents.Contains(SoftwareEventKind.Catalog) && installerEvents.Contains(SoftwareEventKind.InstallerRefresh), "both results delivered");
             Assert.IsFalse(installer.ContainsKey("release"), "worker never mutates the UI profile");
 
-            events.Clear();
-            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, false).CheckPortable(portable, handle);
-            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, false).RunInstaller(installer, "check", "", installed, handle);
+            portableEvents.Clear();
+            installerEvents.Clear();
+            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, false).CheckPortable(portableProfile, handle);
+            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, false).RunInstaller(installerProfile, InstallerAction.Check, "", installed, handle);
             var projects = new List<Dictionary<string, object>>();
             releases.SavePreferences(true, projects, custom, installers, delegate { });
             releases.SavePreferences(false, projects, custom, installers, delegate { });
             DrainSoftwareTasks(tasks);
             Assert.Equal(3, requests, "individual checks bypass the cache");
-            Assert.IsTrue(events.Contains("custom:stale_release") && events.Contains("installers:stale_release"), "reject both old sessions");
-            Assert.IsFalse(events.Contains("custom:catalog") || events.Contains("installers:profile"), "no stale payload reaches pages");
-            Assert.IsTrue(events.Contains("custom:done") && events.Contains("installers:done"), "stale jobs still finish");
+            Assert.IsTrue(portableEvents.Contains(SoftwareEventKind.StaleRelease) && installerEvents.Contains(SoftwareEventKind.StaleRelease), "reject both old sessions");
+            Assert.IsFalse(portableEvents.Contains(SoftwareEventKind.Catalog) || installerEvents.Contains(SoftwareEventKind.InstallerRefresh), "no stale payload reaches pages");
+            Assert.IsTrue(portableEvents.Contains(SoftwareEventKind.Done) && installerEvents.Contains(SoftwareEventKind.Done), "stale jobs still finish");
 
-            events.Clear();
-            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, true).CheckPortable(portable, handle);
-            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, true).RunInstaller(installer, "check", "", installed, handle);
+            portableEvents.Clear();
+            installerEvents.Clear();
+            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, true).CheckPortable(portableProfile, handle);
+            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, true).RunInstaller(installerProfile, InstallerAction.Check, "", installed, handle);
             portable["repository"] = "https://github.com/owner/other";
             tasks.CancelPage("installers");
             DrainSoftwareTasks(tasks);
-            Assert.IsTrue(events.Contains("custom:stale_release") && !events.Contains("custom:catalog"), "reject changed repository");
-            Assert.IsTrue(events.Contains("installers:cancelled") && !events.Contains("installers:started"), "queued cancellation is page-local");
+            Assert.IsTrue(portableEvents.Contains(SoftwareEventKind.StaleRelease) && !portableEvents.Contains(SoftwareEventKind.Catalog), "reject changed repository");
+            Assert.IsTrue(installerEvents.Contains(SoftwareEventKind.Cancelled) && !installerEvents.Contains(SoftwareEventKind.Started), "queued cancellation is page-local");
+        }
+
+        private static void TestTypedTaskCancellation()
+        {
+            var tasks = new SoftwareTasks(1);
+            var events = new List<SoftwareEventKind>();
+            var result = new InstallerDownloadResult(new Dictionary<string, object>(), "cached.exe", false);
+            tasks.Submit("installers", "row", SoftwareJobKind.Download,
+                delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
+                {
+                    control.RequestCancel();
+                    emit(SoftwareTaskEvent.Progress(50, "late progress"));
+                    emit(SoftwareTaskEvent.Downloaded(result));
+                    control.CheckCancel();
+                },
+                delegate(SoftwareJob job, SoftwareTaskEvent message)
+                {
+                    events.Add(message.Kind);
+                    if (message.Kind == SoftwareEventKind.Downloaded)
+                        Assert.IsTrue(ReferenceEquals(result, message.Download), "completed download retains typed payload");
+                });
+            DrainSoftwareTasks(tasks);
+            Assert.Equal(5, events.Count, "suppress cancelled progress only");
+            Assert.IsTrue(events[0] == SoftwareEventKind.Queued && events[1] == SoftwareEventKind.Started, "queue lifecycle order");
+            Assert.IsTrue(events[2] == SoftwareEventKind.Downloaded && events[3] == SoftwareEventKind.Cancelled &&
+                events[4] == SoftwareEventKind.Done, "committed result arrives before cancellation and cleanup");
+        }
+
+        private static void TestTypedProfileRoundTrip()
+        {
+            const string repo = "https://github.com/owner/tool";
+            var source = new Dictionary<string, object>
+            {
+                { "name", "Tool" }, { "id", "row" }, { "repository", repo }, { "pinned", "true" },
+                { "extension", new List<object> { "preserve" } }, { "history", new List<object>() }
+            };
+            SoftwareProfile profile = SoftwareProfile.FromCustomSettings(source);
+            Assert.IsFalse(profile.Pinned, "pin must be an actual boolean");
+            profile.SelectPortable("v2-beta", true, "tool.zip");
+            SoftwareProfile snapshot = profile.Snapshot();
+            snapshot.History.Add("worker");
+            snapshot.SelectPortable("v1", false, "old.zip");
+            Assert.IsTrue(profile.History.Count == 0 && profile.SelectedPrerelease && profile.SelectedVersion == "v2-beta", "snapshot is isolated");
+            Assert.IsFalse(source.ContainsKey("selected_version"), "loading a profile does not modify the parsed file");
+            var installers = InstallerBackend.LoadProfiles(new List<object> { source }, null);
+            var settings = new Dictionary<string, object>();
+            using (var temp = new TempDir())
+            {
+                var store = new SoftwareProfileStore(temp.Path);
+                store.WriteTo(settings, new List<Dictionary<string, object>> { profile.Data }, new List<Dictionary<string, object>>(), installers, false);
+            }
+            var saved = JsonUtil.ParseDict(JsonUtil.Stringify(settings, false));
+            var restored = SoftwareProfile.FromCustomSettings(JsonUtil.GetList(saved, "custom_software")[0]);
+            Assert.IsTrue(restored.SelectedPrerelease && restored.SelectedAsset == "tool.zip", "portable selection round trip");
+            var installer = InstallerBackend.LoadProfiles(JsonUtil.GetList(saved, "installer_software"), null)[0];
+            Assert.IsTrue(JsonUtil.JsonEquals(source["extension"], restored.Data["extension"]) &&
+                JsonUtil.JsonEquals(source["extension"], installer["extension"]), "unknown fields survive both profile formats");
+            source["directory"] = 123L;
+            Assert.IsTrue(SoftwareProfile.FromCustomSettings(source) == null, "invalid optional field rejected");
+        }
+
+        private static void TestTypedReleaseCompatibility()
+        {
+            var legacy = new List<object> { "v1", "package.zip", "SHA256SUMS.txt" };
+            var saved = new Dictionary<string, object> { { "manager_release", legacy } };
+            var state = new ReleaseState(saved, null);
+            Assert.Equal("package.zip", state.ManagerRelease.PackageUrl, "package URL is not the checksums URL");
+            Assert.Equal("SHA256SUMS.txt", state.ManagerRelease.ChecksumsUrl, "checksums URL preserved");
+            state.WriteTo(saved);
+            Assert.IsTrue(JsonUtil.JsonEquals(legacy, saved["manager_release"]), "manager release keeps the original JSON layout");
+            Assert.IsTrue(ManagerReleaseInfo.FromSettings(new List<object> { "v1", "url" }) == null, "truncated release ignored");
+            Assert.IsTrue(ManagerReleaseInfo.FromSettings(new List<object> { "v1", 42L, "sums" }) == null, "invalid release field ignored");
+            var session = new ReleaseSession(false, delegate
+            {
+                return new List<Dictionary<string, object>> { MakeDummyRelease("v1", false, "tool.zip") };
+            });
+            Assert.Throws(typeof(InvalidOperationException), delegate
+            {
+                session.Catalog("https://github.com/other/repo", null, true);
+            }, "reject catalog for another repository before publishing a result");
         }
 
         private static void TestSoftwareProfileLookup()
@@ -1055,14 +1149,14 @@ namespace CpaManager.Tests
             AppTheme.ApplyToApplication(app);
 
             LogPanelControl panel = new LogPanelControl(null, AppConfig.DefaultLogLines, AppConfig.DefaultLogLines);
-            SoftwareJob job = new SoftwareJob { Kind = "download" };
+            SoftwareJob job = new SoftwareJob { Kind = SoftwareJobKind.Download };
             var root = (System.Windows.Controls.Grid)panel.Content;
             var meter = (System.Windows.Controls.Grid)root.Children[0];
             var bar = (System.Windows.Controls.ProgressBar)meter.Children[2];
             Assert.Equal(Visibility.Collapsed, meter.Visibility, "no space reserved when idle");
-            panel.UpdateDownload(job, "started", null, "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.Started, "示例软件");
             Assert.Equal(Visibility.Collapsed, meter.Visibility, "cache lookup does not show a download");
-            panel.UpdateDownload(job, "transfer_progress", new DownloadProgress(3, 4), "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.TransferProgress(new DownloadProgress(3, 4)), "示例软件");
             Assert.Equal(Visibility.Visible, meter.Visibility, "active transfer shows the meter");
             panel.Measure(new Size(1000, 480));
             panel.Arrange(new Rect(0, 0, 1000, 480));
@@ -1070,12 +1164,12 @@ namespace CpaManager.Tests
             Assert.IsTrue(bar.ActualWidth >= 990 && bar.ActualHeight >= 12, "download meter spans the log panel");
             var fill = (FrameworkElement)bar.Template.FindName("PART_Indicator", bar);
             Assert.IsTrue(Math.Abs(fill.ActualWidth - bar.ActualWidth * 0.75) <= 2, "visible fill matches received bytes");
-            panel.UpdateDownload(job, "transfer_progress", null, "示例软件");
-            panel.UpdateDownload(job, "done", null, "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.TransferProgress(null), "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.Done, "示例软件");
             Assert.Equal(Visibility.Collapsed, meter.Visibility, "meter hidden after transfer");
-            panel.UpdateDownload(job, "transfer_progress", new DownloadProgress(3, 0), "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.TransferProgress(new DownloadProgress(3, 0)), "示例软件");
             Assert.IsTrue(bar.IsIndeterminate, "unknown size uses an indeterminate meter");
-            panel.UpdateDownload(job, "cancelled", null, "示例软件");
+            panel.UpdateDownload(job, SoftwareTaskEvent.Cancelled(""), "示例软件");
             Assert.Equal(Visibility.Collapsed, meter.Visibility, "cancelled download hides the whole meter");
             Assert.IsFalse(panel.PauseButtonVisible, "pause button hidden initially");
             Assert.IsFalse(panel.StopButtonVisible, "stop button hidden initially");
@@ -1229,11 +1323,16 @@ namespace CpaManager.Tests
                 { "selected_version", "v2-beta" }, { "selected_prerelease", true }, { "selected_asset", "beta.zip" },
                 { "preferred_asset", "tool.zip" }, { "local_version", "v1" }, { "latest_version", "v2-beta" }
             };
-            Dictionary<string, object> installer = InstallerBackend.Refresh(new Dictionary<string, object>
+            Dictionary<string, object> installer = new Dictionary<string, object>
             {
                 { "repository", repo }, { "history", new List<object> { "download" } }, { "installed_id", "id" }
-            }, null, initial, false);
-            object originalCatalog = installer["release_catalog"];
+            };
+            SoftwareProfile profile = new SoftwareProfile(installer);
+            InstallerRefresh refresh = InstallerBackend.Refresh(profile, null, initial, false);
+            refresh.ApplyTo(profile);
+            Assert.IsFalse(installer.ContainsKey("release_catalog"), "refresh does not embed catalog in live profile");
+            object originalCatalog = new List<object>(refresh.Catalog.Records);
+            installer["release_catalog"] = originalCatalog;
             initial.Catalog(repo, null, false);
             Assert.Equal(1, requests, "installer and portable share session cache");
             bool persisted = false;
@@ -1249,7 +1348,7 @@ namespace CpaManager.Tests
                 });
             }, "propagate settings write failure");
             Assert.IsTrue(state.Current == initial && state.ManagerLastCheck == 123.0, "restore session and check time");
-            Assert.Equal("v2-beta", state.ManagerRelease[0], "restore manager version");
+            Assert.Equal("v2-beta", state.ManagerRelease.Tag, "restore manager version");
             Assert.Equal("yesterday", (string)project["checks"], "restore project checks");
             Assert.Equal("beta.zip", (string)portable["selected_asset"], "restore portable selection");
             Assert.IsTrue(ReferenceEquals(originalCatalog, installer["release_catalog"]), "restore installer catalog");
@@ -1262,7 +1361,7 @@ namespace CpaManager.Tests
             Assert.IsFalse(installer.ContainsKey("release_catalog") || installer.ContainsKey("release") || installer.ContainsKey("selected_asset"), "clear installer selection");
             Assert.Equal("id", (string)installer["installed_id"], "retain installed association");
             Assert.Equal(1, JsonUtil.GetList(installer, "history").Count, "retain download history");
-            Assert.Equal("v1", (string)state.Current.Catalog(repo, null, false)[0]["tag"], "stable lookup");
+            Assert.Equal("v1", state.Current.Catalog(repo, null, false).Tags()[0], "stable lookup");
             state.SavePreferences(true, new[] { project }, new[] { portable }, new[] { installer }, save);
             initial.Catalog(repo, null, true);
             Assert.IsFalse(initial == state.Current, "old result stays stale after switching back");
@@ -1316,8 +1415,9 @@ namespace CpaManager.Tests
                 offline.Restore(pending, restored, false);
                 Assert.IsFalse(offline.HasLegacy || offline.IsDirty, "reload does not rewrite cached catalogs");
                 Assert.Equal("v3", (string)offline.Portable.Get(repo, false, null)[0]["tag"], "same repo portable is isolated");
-                Assert.Equal(0, offline.InstallerCatalog(restored[0], true).Count, "prerelease cache isolated");
-                Assert.Equal(2, offline.InstallerCatalog(restored[0], false).Count, "selection outside old catalog retained");
+                SoftwareProfile restoredProfile = new SoftwareProfile(restored[0]);
+                Assert.Equal(0, offline.InstallerCatalog(restoredProfile, true).Count, "prerelease cache isolated");
+                Assert.Equal(2, offline.InstallerCatalog(restoredProfile, false).Count, "selection outside old catalog retained");
                 Assert.Equal("v1", JsonUtil.GetString(JsonUtil.GetDict(restored[0], "release"), "tag", ""), "older selection restored offline");
                 Assert.Equal(assetName, (string)InstallerBackend.SelectedAsset(restored[0])["name"], "installer asset restored offline");
                 Assert.Equal("installed", (string)restored[0]["installed_id"], "installed association retained");
@@ -1331,9 +1431,10 @@ namespace CpaManager.Tests
                 Assert.IsTrue(InstallerBackend.SelectedAsset(profiles[0]) == null, "corrupt cache is not trusted");
                 Assert.Equal("v1", (string)profiles[0]["selected_version"], "retain tag on cache miss");
                 var session = new ReleaseSession(false, delegate { return new List<Dictionary<string, object>> { newest }; });
+                var installerProfile = new SoftwareProfile(profiles[0]);
                 Assert.Throws(typeof(InvalidOperationException), delegate
                 {
-                    InstallerBackend.Refresh(profiles[0], null, session, false, true);
+                    InstallerBackend.Refresh(installerProfile, null, session, false, true);
                 }, "missing selected version cannot silently install another");
                 var changed = new ReleaseSession(false, delegate
                 {
@@ -1341,10 +1442,10 @@ namespace CpaManager.Tests
                 });
                 Assert.Throws(typeof(InvalidOperationException), delegate
                 {
-                    InstallerBackend.Refresh(profiles[0], null, changed, false, true);
+                    InstallerBackend.Refresh(installerProfile, null, changed, false, true);
                 }, "missing asset cannot silently select another");
-                var updated = InstallerBackend.Refresh(profiles[0], null, session, false);
-                Assert.IsTrue(missing.ApplyInstaller(profiles[0], updated, false), "explicit refresh repairs catalog");
+                var updated = InstallerBackend.Refresh(installerProfile, null, session, false);
+                Assert.IsTrue(missing.ApplyInstaller(installerProfile, updated, false), "explicit refresh repairs catalog");
                 Assert.Equal("", missing.Flush(), "flush refreshed catalog");
                 Assert.Equal("v2", (string)profiles[0]["selected_version"], "new selection replaces old tag");
             }

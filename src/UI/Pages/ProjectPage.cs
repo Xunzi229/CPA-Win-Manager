@@ -17,9 +17,11 @@ namespace CpaManager
 {
     public sealed class ProjectPage : IManagerPage
     {
+        private enum PageEventKind { Snapshot, Checked, Progress, AdminKey, Versions, Done, Cancelled, Error }
+
         private sealed class PageEvent
         {
-            public string Kind;
+            public PageEventKind Kind;
             public int Generation;
             public ReleaseSession Session;
             public string TargetKey;
@@ -614,7 +616,7 @@ namespace CpaManager
                 catch { }
             }
             PageEvent ev = new PageEvent();
-            ev.Kind = "snapshot";
+            ev.Kind = PageEventKind.Snapshot;
             ev.Generation = generation;
             ev.Running = running;
             ev.Service = service;
@@ -641,7 +643,7 @@ namespace CpaManager
                 {
                     _events.Enqueue(new PageEvent
                     {
-                        Kind = "snapshot",
+                        Kind = PageEventKind.Snapshot,
                         Generation = gen,
                         Running = null,
                         Service = "状态检测失败，将自动重试",
@@ -652,7 +654,7 @@ namespace CpaManager
                 }
                 finally
                 {
-                    _events.Enqueue(new PageEvent { Kind = "checked", Generation = gen });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Checked, Generation = gen });
                 }
             });
             t.IsBackground = true;
@@ -759,7 +761,7 @@ namespace CpaManager
                 {
                     Action<double?, string> report = delegate(double? val, string text)
                     {
-                        _events.Enqueue(new PageEvent { Kind = "progress", Progress = val, Text = text });
+                        _events.Enqueue(new PageEvent { Kind = PageEventKind.Progress, Progress = val, Text = text });
                     };
                     if (action == "start" || action == "stop" || action == "restart")
                     {
@@ -773,7 +775,7 @@ namespace CpaManager
                     {
                         report(null, "正在重置管理员登录 Key…");
                         string newKey = ProjectBackends.ResetAdminKey(target, report);
-                        _events.Enqueue(new PageEvent { Kind = "admin_key", Generation = generation, Text = newKey });
+                        _events.Enqueue(new PageEvent { Kind = PageEventKind.AdminKey, Generation = generation, Text = newKey });
                         report(100, "管理员密码重置成功，新 Key 已加密保存，可点击“复制 Key”使用。");
                     }
                     else
@@ -784,7 +786,7 @@ namespace CpaManager
                             {
                                 _events.Enqueue(new PageEvent
                                 {
-                                    Kind = "versions",
+                                    Kind = PageEventKind.Versions,
                                     Generation = generation,
                                     Session = session,
                                     TargetKey = target.ToLowerInvariant(),
@@ -794,18 +796,18 @@ namespace CpaManager
                             }, session.IncludePrerelease, workers, control);
                     }
                     _events.Enqueue(CaptureSnapshot(target, generation));
-                    _events.Enqueue(new PageEvent { Kind = "done" });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Done });
                 }
                 catch (DownloadCancelled cex)
                 {
                     try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
-                    _events.Enqueue(new PageEvent { Kind = "cancelled", Text = cex.Message });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cancelled, Text = cex.Message });
                 }
                 catch (Exception ex)
                 {
                     try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
                     string sanitized = Regex.Replace(ex.Message, @"(https?://)[^/@\s]+@", "$1***@");
-                    _events.Enqueue(new PageEvent { Kind = "error", Text = sanitized });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Error, Text = sanitized });
                 }
             });
             t.IsBackground = true;
@@ -817,12 +819,12 @@ namespace CpaManager
             PageEvent ev;
             while (_events.TryDequeue(out ev))
             {
-                if (ev.Kind == "checked")
+                if (ev.Kind == PageEventKind.Checked)
                 {
                     _checking = false;
                     continue;
                 }
-                if (ev.Kind == "admin_key")
+                if (ev.Kind == PageEventKind.AdminKey)
                 {
                     if (ev.Generation == _generation)
                     {
@@ -833,7 +835,7 @@ namespace CpaManager
                     }
                     continue;
                 }
-                if (ev.Kind == "snapshot")
+                if (ev.Kind == PageEventKind.Snapshot)
                 {
                     if (ev.Generation == _generation)
                     {
@@ -853,7 +855,7 @@ namespace CpaManager
                     }
                     continue;
                 }
-                if (ev.Kind == "versions")
+                if (ev.Kind == PageEventKind.Versions)
                 {
                     if (ev.Session != _app.Releases.Current) continue;
                     if (!string.IsNullOrEmpty(ev.Latest))
@@ -891,7 +893,7 @@ namespace CpaManager
                     }
                     continue;
                 }
-                if (ev.Kind == "progress")
+                if (ev.Kind == PageEventKind.Progress)
                 {
                     string msg = ev.Text ?? "";
                     if (_control.IsCancelled || _control.IsPaused) continue;
@@ -937,11 +939,11 @@ namespace CpaManager
                     _progressBar.Visibility = Visibility.Collapsed;
                     UpdateButtonStates();
                     _app.RefreshLogTaskControls();
-                    if (ev.Kind == "cancelled")
+                    if (ev.Kind == PageEventKind.Cancelled)
                     {
                         _statusText.Text = ev.Text ?? "任务已取消。";
                     }
-                    else if (ev.Kind == "error")
+                    else if (ev.Kind == PageEventKind.Error)
                     {
                         _statusText.Text = "操作失败，请查看日志。";
                         PromptHelper.Error(_app, _backend.DisplayName + " 操作失败", ev.Text ?? "");

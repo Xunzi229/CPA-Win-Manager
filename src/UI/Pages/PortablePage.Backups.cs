@@ -56,7 +56,7 @@ namespace CpaManager
                     }
                     labels[id] = text;
                 }
-                _events.Enqueue(new PageEvent { Kind = "backups", Token = gen, BackupLabels = labels, AnyBackup = any });
+                _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, BackupLabels = labels, AnyBackup = any });
             });
             t.IsBackground = true;
             t.Start();
@@ -118,12 +118,9 @@ namespace CpaManager
                 true))
             {
                 HashSet<string> confirmed = new HashSet<string>(backups, StringComparer.OrdinalIgnoreCase);
-                StartSingleTask(delegate(Action<string, object> emit, DownloadControl ctrl)
+                StartBackupCleanup(delegate(Action<double?, string> report, DownloadControl ctrl)
                 {
-                    BackupManager.ClearBackups(target, "portable", delegate(double? p, string text)
-                    {
-                        emit("progress", new KeyValuePair<double?, string>(p, text));
-                    }, ctrl, repo, legacy, confirmed);
+                    BackupManager.ClearBackups(target, "portable", report, ctrl, repo, legacy, confirmed);
                 });
             }
         }
@@ -185,7 +182,7 @@ namespace CpaManager
             {
                 return;
             }
-            StartSingleTask(delegate(Action<string, object> emit, DownloadControl ctrl)
+            StartBackupCleanup(delegate(Action<double?, string> report, DownloadControl ctrl)
             {
                 ctrl.BeginCommit();
                 int deleted = 0;
@@ -193,7 +190,7 @@ namespace CpaManager
                 int idx = 0;
                 foreach (KeyValuePair<string, HashSet<string>> kv in planned)
                 {
-                    emit("progress", new KeyValuePair<double?, string>(100.0 * idx / planned.Count, "正在清理安装备份：" + kv.Key));
+                    report(100.0 * idx / planned.Count, "正在清理安装备份：" + kv.Key);
                     try
                     {
                         deleted += BackupManager.ClearBackups(kv.Key, "portable", null, null, null, false, kv.Value);
@@ -210,7 +207,7 @@ namespace CpaManager
                     idx++;
                 }
                 if (errors.Count > 0) throw new BackupCleanupError(deleted, errors);
-                emit("progress", new KeyValuePair<double?, string>(100.0, string.Format(CultureInfo.InvariantCulture, "已清理 {0} 个安装备份。", deleted)));
+                report(100.0, string.Format(CultureInfo.InvariantCulture, "已清理 {0} 个安装备份。", deleted));
             });
         }
     }

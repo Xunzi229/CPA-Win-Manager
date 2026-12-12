@@ -11,9 +11,11 @@ namespace CpaManager
 {
     public sealed partial class InstallerPage : IManagerPage
     {
+        private enum PageEventKind { Installed, InstalledError, Cleared }
+
         private sealed class PageEvent
         {
-            public string Kind;
+            public PageEventKind Kind;
             public List<InstalledRecord> Records;
             public bool Silent;
             public string Text;
@@ -52,8 +54,8 @@ namespace CpaManager
 
         public string PageKey { get { return "installers"; } }
         public bool Busy { get { return _clearing; } }
-        public bool Checking { get { return _tasks.HasPage(PageKey, "check"); } }
-        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, "download"); } }
+        public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
+        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
         public bool CanPause { get { return _pauseBtn.Visibility == Visibility.Visible && _control.Phase != "committing"; } }
         public bool IsPaused { get { return _control.IsPaused; } }
         public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
@@ -73,9 +75,9 @@ namespace CpaManager
 
             // Toolbar
             WrapPanel toolbar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
-            AddToolbarButton(toolbar, "全部检查", false, delegate { Run("check", true); });
+            AddToolbarButton(toolbar, "全部检查", false, delegate { Run(InstallerAction.Check, true); });
             AddToolbarButton(toolbar, "刷新本地版本", false, delegate { RefreshInstalled(false); });
-            AddToolbarButton(toolbar, "下载全部待更新", true, delegate { Run("download", true); });
+            AddToolbarButton(toolbar, "下载全部待更新", true, delegate { Run(InstallerAction.Download, true); });
             AddToolbarButton(toolbar, "清空全部下载包", false, delegate { Clear(true); });
             AddToolbarButton(toolbar, "打开下载目录", false, delegate { OpenFolder(); });
             AddToolbarButton(toolbar, "移除记录", false, delegate { Remove(); });
@@ -302,9 +304,9 @@ namespace CpaManager
         private string ActionLabel(string rowId, string action, string defaultLabel)
         {
             SoftwareJob job = _tasks.GetJob(PageKey, rowId);
-            if (job != null && action == (job.Kind == "check" ? "check" : "install"))
+            if (job != null && action == (job.Kind == SoftwareJobKind.Check ? "check" : "install"))
             {
-                return job.Kind == "check" ? "检查中" : (job.Started ? "下载中" : "排队中");
+                return job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
             }
             if (action == "install")
             {
@@ -321,7 +323,9 @@ namespace CpaManager
             if (Busy || RowPending(rowId) || _app.ManagerBusy || _app.IsClosing) return;
             if (FindProfileById(rowId) == null) return;
             _grid.SelectRow(rowId);
-            Run(action, false);
+            if (action == "check") Run(InstallerAction.Check, false);
+            else if (action == "install") Run(InstallerAction.Install, false);
+            else if (action == "uninstall") Run(InstallerAction.Uninstall, false);
         }
 
         private void OnContextMenu(string rowId, MouseButtonEventArgs e)
@@ -337,11 +341,11 @@ namespace CpaManager
                     _grid.AddPinMenuItem(menu, rowId);
 
                     MenuItem checkItem = new MenuItem { Header = "检查此行" };
-                    checkItem.Click += delegate { Run("check", false); };
+                    checkItem.Click += delegate { Run(InstallerAction.Check, false); };
                     menu.Items.Add(checkItem);
 
                     MenuItem installItem = new MenuItem { Header = ActionLabel(rowId, "install", "安装") };
-                    installItem.Click += delegate { Run("install", false); };
+                    installItem.Click += delegate { Run(InstallerAction.Install, false); };
                     menu.Items.Add(installItem);
 
                     object dangerMenuStyle = Application.Current != null ? Application.Current.TryFindResource("MenuItemDanger") : null;
@@ -349,7 +353,7 @@ namespace CpaManager
                     {
                         MenuItem uninstItem = new MenuItem { Header = "卸载" };
                         if (dangerMenuStyle is Style) uninstItem.Style = (Style)dangerMenuStyle;
-                        uninstItem.Click += delegate { Run("uninstall", false); };
+                        uninstItem.Click += delegate { Run(InstallerAction.Uninstall, false); };
                         menu.Items.Add(uninstItem);
                     }
 

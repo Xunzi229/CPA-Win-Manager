@@ -173,11 +173,11 @@ namespace CpaManager
             AppTheme.ApplyStyle(btn, key);
         }
 
-        public void UpdateDownload(SoftwareJob job, string ev, object value, string name)
+        internal void UpdateDownload(SoftwareJob job, SoftwareTaskEvent message, string name)
         {
-            if (ev == "transfer_progress" && value != null)
+            if (message.Kind == SoftwareEventKind.TransferProgress && message.Bytes != null)
             {
-                DownloadProgress progress = (DownloadProgress)value;
+                DownloadProgress progress = message.Bytes;
                 _downloadJob = job;
                 _downloadTitle.Text = "正在下载 · " + name;
                 string received = DownloadEngine.SizeText(progress.Received);
@@ -187,7 +187,8 @@ namespace CpaManager
                 _downloadBar.Value = progress.Percent;
                 _downloadMeter.Visibility = Visibility.Visible;
             }
-            else if (job == _downloadJob && (ev == "transfer_progress" || ev == "cancelled" || ev == "error" || ev == "done"))
+            else if (job == _downloadJob && (message.Kind == SoftwareEventKind.TransferProgress ||
+                message.Kind == SoftwareEventKind.Cancelled || message.Kind == SoftwareEventKind.Error || message.Kind == SoftwareEventKind.Done))
             {
                 _downloadMeter.Visibility = Visibility.Collapsed;
                 _downloadBar.IsIndeterminate = false;

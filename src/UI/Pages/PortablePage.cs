@@ -17,9 +17,11 @@ namespace CpaManager
             public string Version;
         }
 
+        private enum PageEventKind { Backups, Progress, Cancelled, Error, Done }
+
         private sealed class PageEvent
         {
-            public string Kind;
+            public PageEventKind Kind;
             public int Token;
             public double? Progress;
             public string Text;
@@ -32,7 +34,7 @@ namespace CpaManager
         private readonly SoftwareTasks _tasks;
         private readonly ReleaseCache _cache;
         private readonly ConcurrentQueue<PageEvent> _events = new ConcurrentQueue<PageEvent>();
-        private readonly Dictionary<string, List<Dictionary<string, object>>> _rowCatalogs = new Dictionary<string, List<Dictionary<string, object>>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ReleaseCatalog> _rowCatalogs = new Dictionary<string, ReleaseCatalog>(StringComparer.Ordinal);
         private readonly Dictionary<string, LocalCacheItem> _localVersions = new Dictionary<string, LocalCacheItem>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _rowBackupLabels = new Dictionary<string, string>(StringComparer.Ordinal);
         private bool _anyBackupAvailable;
@@ -62,7 +64,7 @@ namespace CpaManager
         private readonly Button _cancelBtn;
 
         private Dictionary<string, object> _profile;
-        private List<Dictionary<string, object>> _catalog = new List<Dictionary<string, object>>();
+        private ReleaseCatalog _catalog = new ReleaseCatalog(new List<Dictionary<string, object>>());
         private Dictionary<string, object> _release;
         private List<Dictionary<string, object>> _assets = new List<Dictionary<string, object>>();
         private string _selectedVersionTag = "";
@@ -80,8 +82,8 @@ namespace CpaManager
 
         public string PageKey { get { return "custom"; } }
         public bool Busy { get { return _busy; } }
-        public bool Checking { get { return _tasks.HasPage(PageKey, "check"); } }
-        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, "download"); } }
+        public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
+        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
         public bool CanPause { get { return _downloading && _pauseBtn.Visibility == Visibility.Visible && _cancelEvent.Phase != "committing"; } }
         public bool IsPaused { get { return _cancelEvent.IsPaused; } }
         public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
@@ -118,13 +120,14 @@ namespace CpaManager
                 if (!prof.ContainsKey("directory") || !(prof["directory"] is string)) prof["directory"] = "";
                 if (!prof.ContainsKey("repository") || !(prof["repository"] is string)) prof["repository"] = "";
                 if (!prof.ContainsKey("preserve") || !(prof["preserve"] is string)) prof["preserve"] = "";
+                SoftwareProfile profile = new SoftwareProfile(prof);
                 if (!prof.ContainsKey("preferred_asset"))
-                    GitHubBackend.RememberAsset(prof, JsonUtil.GetString(prof, "selected_asset", ""), JsonUtil.GetString(prof, "selected_version", ""));
-                List<Dictionary<string, object>> cached = _cache.Get(JsonUtil.GetString(prof, "repository", ""), prerelease, null);
+                    GitHubBackend.RememberAsset(prof, profile.SelectedAsset, profile.SelectedVersion);
+                ReleaseCatalog cached = new ReleaseCatalog(_cache.Get(profile.Repository, prerelease, null));
                 if (cached.Count > 0)
                 {
-                    _rowCatalogs[JsonUtil.GetString(prof, "id", "")] = cached;
-                    prof["latest_version"] = JsonUtil.GetString(GitHubBackend.SelectPreferredRelease(cached, "便携安装", prof), "tag", "");
+                    _rowCatalogs[profile.Id] = cached;
+                    profile.LatestVersion = JsonUtil.GetString(cached.PreferredPortable(profile), "tag", "");
                 }
             }
             _savedProfilesSnapshot = CloneProfiles(app.CustomProfiles);
@@ -400,9 +403,9 @@ namespace CpaManager
                 return _rowBackupLabels.TryGetValue(rowId, out cachedLabel) ? cachedLabel : "清空安装备份";
             }
             SoftwareJob job = _tasks.GetJob(PageKey, rowId);
-            if (job != null && action == (job.Kind == "check" ? "check" : "install"))
+            if (job != null && action == (job.Kind == SoftwareJobKind.Check ? "check" : "install"))
             {
-                return job.Kind == "check" ? "检查中" : (job.Started ? "下载中" : "排队中");
+                return job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
             }
             if (action == "install")
             {

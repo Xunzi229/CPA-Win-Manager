@@ -23,11 +23,11 @@ namespace CpaManager
                 try
                 {
                     List<InstalledRecord> records = InstalledSoftware.ScanInstalled();
-                    _events.Enqueue(new PageEvent { Kind = "installed", Records = records, Silent = silent });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Installed, Records = records, Silent = silent });
                 }
                 catch (Exception ex)
                 {
-                    _events.Enqueue(new PageEvent { Kind = "installed_error", Text = ex.Message });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.InstalledError, Text = ex.Message });
                 }
             });
             t.IsBackground = true;
@@ -235,35 +235,33 @@ namespace CpaManager
 
         private void UpdateRow(Dictionary<string, object> prof, bool deferOrder)
         {
-            string id = JsonUtil.GetString(prof, "id", "");
-            Dictionary<string, object> release = JsonUtil.GetDict(prof, "release");
+            SoftwareProfile profile = new SoftwareProfile(prof);
+            Dictionary<string, object> release = profile.Release;
             Dictionary<string, object> asset = InstallerBackend.SelectedAsset(prof);
             string pkg = asset != null ? JsonUtil.GetString(asset, "name", "—") :
-                (string.IsNullOrEmpty(JsonUtil.GetString(prof, "preferred_asset", "")) ? "—" : "未找到同类型附件");
+                (string.IsNullOrEmpty(profile.PreferredAsset) ? "—" : "未找到同类型附件");
             InstalledRecord installed = InstalledSoftware.MatchInstalled(prof, _installedIndex);
             string local;
             if (!_localScanned) local = "检测中…";
             else if (installed != null) local = !string.IsNullOrEmpty(installed.Version) ? installed.Version : "版本未知";
-            else local = !string.IsNullOrEmpty(JsonUtil.GetString(prof, "installed_id", "")) ? "未检测到" : "未关联";
+            else local = !string.IsNullOrEmpty(profile.InstalledId) ? "未检测到" : "未关联";
 
             string[] values = new string[]
             {
-                JsonUtil.GetString(prof, "name", ""),
-                JsonUtil.GetString(prof, "repository", ""),
+                profile.Name,
+                profile.Repository,
                 local,
                 release != null ? JsonUtil.GetString(release, "tag", "—") : "—",
                 pkg,
                 asset != null ? DownloadEngine.SizeText(JsonUtil.GetLong(asset, "size")) : "—"
             };
 
-            List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
-            Dictionary<string, object> latest = cat.Count > 0 ? cat[0] : release;
+            ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+            Dictionary<string, object> latest = catalog.Latest ?? release;
             bool hasNewer = installed != null && latest != null &&
                             VersionUtil.InstalledUpdateAvailable(installed.Version, JsonUtil.GetString(latest, "tag", ""));
-            bool pinned;
-            bool isPinned = JsonUtil.TryGetExactBool(prof, "pinned", out pinned) && pinned;
             bool isPreview = release != null && GitHubBackend.IsReleasePreview(release, JsonUtil.GetString(release, "tag", ""));
-            _grid.UpsertRow(id, values, installed != null, isPinned, hasNewer, isPreview, deferOrder);
+            _grid.UpsertRow(profile.Id, values, installed != null, profile.Pinned, hasNewer, isPreview, deferOrder);
             if (!deferOrder) _grid.ApplyOrder();
         }
 
@@ -279,11 +277,9 @@ namespace CpaManager
 
             if (colKey == "version")
             {
-                List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
-                List<string> tags = new List<string>(cat.Count);
-                for (int i = 0; i < cat.Count; i++) tags.Add(JsonUtil.GetString(cat[i], "tag", ""));
-                Dictionary<string, object> rel = JsonUtil.GetDict(prof, "release");
-                return new KeyValuePair<List<string>, string>(tags, rel != null ? JsonUtil.GetString(rel, "tag", "") : "");
+                SoftwareProfile profile = new SoftwareProfile(prof);
+                ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+                return new KeyValuePair<List<string>, string>(catalog.Tags(), JsonUtil.GetString(profile.Release, "tag", ""));
             }
             Dictionary<string, object> curRel = JsonUtil.GetDict(prof, "release") ?? new Dictionary<string, object>(StringComparer.Ordinal);
             List<Dictionary<string, object>> assets = GitHubBackend.Candidates(curRel, "安装器");
@@ -301,19 +297,13 @@ namespace CpaManager
 
             if (colKey == "version")
             {
-                List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
-                Dictionary<string, object> rel = null;
-                for (int i = 0; i < cat.Count; i++)
-                {
-                    if (JsonUtil.GetString(cat[i], "tag", "") == value) { rel = cat[i]; break; }
-                }
+                SoftwareProfile profile = new SoftwareProfile(prof);
+                ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+                Dictionary<string, object> rel = catalog.Find(value);
                 if (rel == null) return;
-                Dictionary<string, object> prev = (Dictionary<string, object>)JsonUtil.DeepClone(prof);
-                List<Dictionary<string, object>> assets = GitHubBackend.Candidates(rel, "安装器");
-                Dictionary<string, object> chosen = GitHubBackend.SelectAsset(prof, rel, assets, "安装器");
-                prof["release"] = JsonUtil.DeepClone(rel);
-                prof["selected_version"] = value;
-                prof["selected_asset"] = chosen != null ? JsonUtil.GetString(chosen, "name", "") : "";
+                Dictionary<string, object> prev = profile.Snapshot().Data;
+                ReleaseSelection selection = ReleaseSelection.Installer(profile, rel);
+                profile.SelectInstaller((Dictionary<string, object>)JsonUtil.DeepClone(rel), selection.AssetName);
                 if (!Persist(false))
                 {
                     prof.Clear();
@@ -387,7 +377,7 @@ namespace CpaManager
             _repoInput.Text = "";
             if (Persist(false))
             {
-                if (check) Run("check", false);
+                if (check) Run(InstallerAction.Check, false);
                 return true;
             }
             if (created)

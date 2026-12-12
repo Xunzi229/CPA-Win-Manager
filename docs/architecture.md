@@ -8,6 +8,7 @@ src/
   AppVersion.cs                 # 源码及编译注入版本号
   Program.cs                    # [STAThread] 入口、参数解析与单实例互斥锁
   Core/                         # JSON/YAML 解析、仓库地址、版本比较、内置软件目录
+    Models/                     # 软件配置视图、管理器发布信息与旧格式转换
   Infrastructure/
     Network/                    # 网络路由、HTTP、断点下载、GitHub Release 查询与校验
     Storage/                    # 文件安全与锁、解压、配置读写、版本及磁盘缓存
@@ -36,10 +37,17 @@ mac/                            # macOS 独立实现
 - 独立职责按类型拆分，小型配套类型可与主要类型同文件。`PortablePage` 和 `InstallerPage` 使用 `partial`：主文件保留字段、构造及界面初始化，`.Profiles.cs` 处理条目编辑与保存，`.Tasks.cs` 处理任务和事件，`PortablePage.Backups.cs` 负责备份列表和清理。
 - 配置文件读写在 `Infrastructure/Storage/SettingsStore.cs`，版本目录落盘在 `Infrastructure/Storage/ReleaseCache.cs`。跨两者的迁移和恢复由 `Services/Configuration/SoftwareProfileStore.cs` 协调，查询会话由 `Services/ReleaseState.cs` 管理。
 
+## 数据模型与兼容边界
+
+- `SoftwareProfile` 是原始配置字典的强类型视图，提供软件标识、安装目录、版本选择和历史记录等字段。界面操作使用当前记录，后台安装使用 `Snapshot()` 深拷贝。原始配置仍由 `SoftwareProfileStore` 投影保存，不直接序列化模型实例。已有软件记录中未识别的字段随配置保留，旧版跨类型迁移仍只导入已知字段。
+- `ManagerReleaseInfo` 用 `Tag`、`PackageUrl` 和 `ChecksumsUrl` 表示管理器发布信息。只有读写设置时才转换为原有的 `manager_release` 三元素数组。缺项或字段类型错误时忽略该条缓存。
+- `ReleaseCatalog` 提供版本查找和标签列表，`ReleaseSelection` 记录版本和附件选择，`InstallerRefresh` 将目录与选择一起交给界面。检查结果不再借用软件配置中的 `release_catalog` 字段传递。GitHub 原始响应、缓存记录和部分后端接口仍使用字典，磁盘格式不变。
+- `SoftwareJobKind` 描述队列类型，`InstallerAction` 描述安装操作，`SoftwareTaskEvent` 用工厂方法构造带类型的事件。进度、版本结果和已完成的下载使用各自的字段传递。各页面独有的扫描、备份和自更新事件使用局部枚举，表格动作字符串只在界面入口解析。
+
 ## 软件页面共享流程
 
 - `MainWindow.CreateSoftwareBatch` 为每次操作捕获页面、版本会话、网络路由和下载并发数。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。
-- 工作线程只使用提交时的参数和快照。回调在界面线程上用 `SoftwareProfiles` 核对行 ID 和原仓库地址，旧会话的版本结果转为 `stale_release`，但仍处理 `done`。`InstallerDownloadResult` 只携带历史、文件路径和启动意图，不回写旧版本或附件选择。
+- 工作线程只使用提交时的参数和快照。回调在界面线程上用 `SoftwareProfiles` 核对行 ID 和原仓库地址，旧会话的版本结果转为 `StaleRelease`，但仍处理 `Done`。`InstallerDownloadResult` 只携带历史、文件路径和启动意图，不回写旧版本或附件选择。
 - `SoftwareProfiles.FindByRepository` 对新增和编辑的软件源做规范化查重。`ProfileAutoSave` 合并 600 毫秒内的保存请求，页面或管理器忙时延后；显式保存和页面销毁时停止计时。页面各自保留输入校验、失败提示和安装确认。
 - `SoftwarePageProgress` 统一暂停、继续、进度显示和下载日志节流。进度照常刷新，仅重复下载日志按 1.5 秒间隔输出。
 

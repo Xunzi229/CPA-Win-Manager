@@ -19,7 +19,7 @@ namespace CpaManager
         {
             _release = null;
             _assets = new List<Dictionary<string, object>>();
-            _catalog = new List<Dictionary<string, object>>();
+            _catalog = new ReleaseCatalog(new List<Dictionary<string, object>>());
             _versionChoices = new List<string>();
             _selectedVersionTag = "";
             _suppressAssetChanged = true;
@@ -83,11 +83,7 @@ namespace CpaManager
                 return;
             }
             if (!ClearDownloadState()) return;
-            Dictionary<string, object> rel = null;
-            for (int i = 0; i < _catalog.Count; i++)
-            {
-                if (JsonUtil.GetString(_catalog[i], "tag", "") == _selectedVersionTag) { rel = _catalog[i]; break; }
-            }
+            Dictionary<string, object> rel = _catalog.Find(_selectedVersionTag);
             if (rel != null)
             {
                 DisplayRelease(rel);
@@ -97,26 +93,22 @@ namespace CpaManager
 
         private void DisplayRelease(Dictionary<string, object> release)
         {
-            _release = release;
-            string tag = JsonUtil.GetString(release, "tag", "");
-            _selectedVersionTag = tag;
-            _assets = GitHubBackend.Candidates(release, "便携安装");
+            if (_profile == null || release == null) return;
+            SoftwareProfile profile = new SoftwareProfile(_profile);
+            ReleaseSelection selection = ReleaseSelection.Portable(profile, release);
+            _release = selection.Release;
+            _selectedVersionTag = selection.Tag;
+            _assets = selection.Candidates;
             _suppressAssetChanged = true;
             _assetCombo.Items.Clear();
             for (int i = 0; i < _assets.Count; i++) _assetCombo.Items.Add(JsonUtil.GetString(_assets[i], "name", ""));
-            Dictionary<string, object> selected = GitHubBackend.SelectAsset(_profile, release, _assets, "便携安装");
-            _assetCombo.SelectedIndex = selected != null ? _assets.IndexOf(selected) : -1;
+            _assetCombo.SelectedIndex = selection.AssetIndex;
             _suppressAssetChanged = false;
 
-            if (_profile != null)
-            {
-                _profile["selected_version"] = tag;
-                _profile["selected_prerelease"] = GitHubBackend.IsReleasePreview(release, tag);
-                _profile["selected_asset"] = selected != null ? JsonUtil.GetString(selected, "name", "") : "";
-                UpdateLabels(_profile);
-            }
+            profile.SelectPortable(selection.Tag, GitHubBackend.IsReleasePreview(release, selection.Tag), selection.AssetName);
+            UpdateLabels(_profile);
             SetStatus(_assets.Count > 0
-                ? ("已选择版本 " + tag + "，请选择对应附件安装。")
+                ? ("已选择版本 " + selection.Tag + "，请选择对应附件安装。")
                 : "此版本没有支持的 ZIP / EXE 附件。");
         }
 
@@ -157,7 +149,7 @@ namespace CpaManager
             UpdateEntryStates();
         }
 
-        private void StartSingleTask(Action<Action<string, object>, DownloadControl> task)
+        private void StartBackupCleanup(Action<Action<double?, string>, DownloadControl> task)
         {
             if (_busy || _app.ManagerBusy || _app.IsClosing)
             {
@@ -176,34 +168,25 @@ namespace CpaManager
 
             Thread t = new Thread(delegate()
             {
-                Action<string, object> emit = delegate(string kind, object val)
-                {
-                    if (kind == "progress" && val is KeyValuePair<double?, string>)
-                    {
-                        KeyValuePair<double?, string> kv = (KeyValuePair<double?, string>)val;
-                        _events.Enqueue(new PageEvent { Kind = "progress", Token = token, Progress = kv.Key, Text = kv.Value });
-                    }
-                    else
-                    {
-                        _events.Enqueue(new PageEvent { Kind = kind, Token = token, Text = val != null ? val.ToString() : "" });
-                    }
-                };
                 try
                 {
-                    task(emit, control);
+                    task((percent, text) => _events.Enqueue(new PageEvent
+                    {
+                        Kind = PageEventKind.Progress, Token = token, Progress = percent, Text = text
+                    }), control);
                 }
                 catch (DownloadCancelled dc)
                 {
-                    emit("cancelled", dc.Message);
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cancelled, Token = token, Text = dc.Message });
                 }
                 catch (Exception ex)
                 {
-                    emit("error", ex.Message);
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Error, Token = token, Text = ex.Message });
                 }
                 finally
                 {
                     control.Finish();
-                    emit("done", null);
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Done, Token = token });
                 }
             });
             t.IsBackground = true;
@@ -233,9 +216,8 @@ namespace CpaManager
 
             for (int i = 0; i < rows.Count; i++)
             {
-                Dictionary<string, object> prof = rows[i];
-                string repo = JsonUtil.GetString(prof, "repository", "");
-                try { RepositoryUtil.Normalize(repo); }
+                SoftwareProfile prof = new SoftwareProfile(rows[i]);
+                try { RepositoryUtil.Normalize(prof.Repository); }
                 catch
                 {
                     skipped++;
@@ -243,19 +225,19 @@ namespace CpaManager
                     continue;
                 }
                 if (batch.CheckPortable(prof,
-                    delegate(SoftwareJob job, string ev, object val, Dictionary<string, object> current)
+                    delegate(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile current)
                     {
-                        if (ev == "stale_release")
+                        if (message.Kind == SoftwareEventKind.StaleRelease)
                         {
                             skipped++;
-                            SetStatus((string)val);
+                            SetStatus(message.Text);
                             return;
                         }
-                        HandleTaskEvent(job, ev, val, current);
-                        if (ev == "catalog") success++;
-                        else if (ev == "error") failed++;
-                        else if (ev == "cancelled") cancelled++;
-                        else if (ev == "done")
+                        HandleTaskEvent(job, message, current);
+                        if (message.Kind == SoftwareEventKind.Catalog) success++;
+                        else if (message.Kind == SoftwareEventKind.Error) failed++;
+                        else if (message.Kind == SoftwareEventKind.Cancelled) cancelled++;
+                        else if (message.Kind == SoftwareEventKind.Done)
                         {
                             pending--;
                             if (allRows && pending == 0)
@@ -277,32 +259,25 @@ namespace CpaManager
             }
         }
 
-        private void ApplyCatalog(Dictionary<string, object> prof, List<Dictionary<string, object>> catalog)
+        private void ApplyCatalog(SoftwareProfile profile, ReleaseCatalog catalog)
         {
-            string id = JsonUtil.GetString(prof, "id", "");
-            string repo = JsonUtil.GetString(prof, "repository", "");
-            _rowCatalogs[id] = catalog;
-            if (_cache.Put(repo, catalog, _app.IncludePrerelease, null)) _app.SaveCatalogs();
-            _localVersions.Remove(id);
-            Dictionary<string, object> selected = GitHubBackend.SelectPreferredRelease(catalog, "便携安装", prof) ?? catalog[0];
-            prof["latest_version"] = JsonUtil.GetString(selected, "tag", "");
+            _rowCatalogs[profile.Id] = catalog;
+            if (_cache.Put(profile.Repository, catalog.Records, _app.IncludePrerelease, null)) _app.SaveCatalogs();
+            _localVersions.Remove(profile.Id);
+            Dictionary<string, object> selected = catalog.PreferredPortable(profile);
+            profile.LatestVersion = JsonUtil.GetString(selected, "tag", "");
 
-            if (ReferenceEquals(prof, _profile))
+            if (ReferenceEquals(profile.Data, _profile))
             {
                 _catalog = catalog;
-                _versionChoices = new List<string>(catalog.Count);
-                for (int i = 0; i < catalog.Count; i++) _versionChoices.Add(JsonUtil.GetString(catalog[i], "tag", ""));
+                _versionChoices = catalog.Tags();
                 DisplayRelease(selected);
             }
             else
             {
-                List<Dictionary<string, object>> assets = GitHubBackend.Candidates(selected, "便携安装");
-                Dictionary<string, object> asset = GitHubBackend.SelectAsset(prof, selected, assets, "便携安装");
-                string selectedTag = JsonUtil.GetString(selected, "tag", "");
-                prof["selected_version"] = selectedTag;
-                prof["selected_prerelease"] = GitHubBackend.IsReleasePreview(selected, selectedTag);
-                prof["selected_asset"] = asset != null ? JsonUtil.GetString(asset, "name", "") : "";
-                UpdateLabels(prof);
+                ReleaseSelection selection = ReleaseSelection.Portable(profile, selected);
+                profile.SelectPortable(selection.Tag, GitHubBackend.IsReleasePreview(selected, selection.Tag), selection.AssetName);
+                UpdateLabels(profile.Data);
             }
             ScheduleSave();
         }
@@ -341,23 +316,23 @@ namespace CpaManager
             }
 
             SoftwareTaskBatch batch = _app.CreateSoftwareBatch(PageKey, _app.CustomProfiles, false);
-            batch.InstallPortable(_profile, _release, asset, target, _preserveEntry.Text, HandleTaskEvent);
+            batch.InstallPortable(new SoftwareProfile(_profile), _release, asset, target, _preserveEntry.Text, HandleTaskEvent);
         }
 
-        private void HandleTaskEvent(SoftwareJob job, string ev, object val, Dictionary<string, object> prof)
+        private void HandleTaskEvent(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile prof)
         {
             string identity = job.RowId;
-            _app.UpdateSoftwareDownload(job, ev, val, prof == null ? identity : ProfileLabel(prof));
+            _app.UpdateSoftwareDownload(job, message, prof == null ? identity : ProfileLabel(prof.Data));
 
-            if (ev == "done")
+            if (message.Kind == SoftwareEventKind.Done)
             {
                 _grid.RefreshRowActionsById(identity);
                 SetWidgetStates(false);
-                if (!_tasks.HasPage(PageKey, null))
+                if (!_tasks.HasPage(PageKey))
                 {
                     _cancelBtn.Visibility = Visibility.Collapsed;
                 }
-                if (job.Kind == "download" && job.Started)
+                if (job.Kind == SoftwareJobKind.Download && job.Started)
                 {
                     _pauseBtn.Visibility = Visibility.Collapsed;
                     _downloading = false;
@@ -368,15 +343,15 @@ namespace CpaManager
                 return;
             }
             if (prof == null) return;
-            string label = ProfileLabel(prof);
+            string label = ProfileLabel(prof.Data);
 
-            if (ev == "queued" || ev == "started")
+            if (message.Kind == SoftwareEventKind.Queued || message.Kind == SoftwareEventKind.Started)
             {
                 _grid.RefreshRowActionsById(identity);
                 SetWidgetStates(false);
                 _cancelBtn.Visibility = Visibility.Visible;
-                SetStatus(label + "：" + (job.Kind == "check" ? "检查中" : (job.Started ? "下载中" : "排队中")));
-                if (ev == "started" && job.Kind == "download")
+                SetStatus(label + "：" + (job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中")));
+                if (message.Kind == SoftwareEventKind.Started && job.Kind == SoftwareJobKind.Download)
                 {
                     if (_ownsCancelEvent && _cancelEvent != null) { try { _cancelEvent.Dispose(); } catch { } }
                     _cancelEvent = job.Control;
@@ -388,32 +363,31 @@ namespace CpaManager
                     _pauseBtn.Visibility = Visibility.Visible;
                 }
             }
-            else if (ev == "catalog")
+            else if (message.Kind == SoftwareEventKind.Catalog)
             {
-                ApplyCatalog(prof, (List<Dictionary<string, object>>)val);
+                ApplyCatalog(prof, message.Catalog);
                 SetStatus(label + "：检查完成。");
                 Write(label + "：检查完成。");
             }
-            else if (ev == "progress")
+            else if (message.Kind == SoftwareEventKind.Progress)
             {
-                KeyValuePair<double?, string> progress = (KeyValuePair<double?, string>)val;
-                _progress.Report(job.Control, progress.Key, progress.Value, label + "：");
+                _progress.Report(job.Control, message.Percent, message.Text, label + "：");
             }
-            else if (ev == "installed")
+            else if (message.Kind == SoftwareEventKind.Installed)
             {
                 _localVersions.Remove(identity);
-                UpdateLabels(prof);
+                UpdateLabels(prof.Data);
                 RefreshBackupCacheAsync();
                 Persist(true);
                 SetStatus(label + "：安装完成。");
             }
-            else if (ev == "log")
+            else if (message.Kind == SoftwareEventKind.Log)
             {
-                Write(label + "：" + (val != null ? val.ToString() : ""));
+                Write(label + "：" + message.Text);
             }
-            else if (ev == "error" || ev == "cancelled")
+            else if (message.Kind == SoftwareEventKind.Error || message.Kind == SoftwareEventKind.Cancelled)
             {
-                string msg = label + "：" + (val != null ? val.ToString() : "");
+                string msg = label + "：" + message.Text;
                 SetStatus(msg);
                 Write(msg);
             }
@@ -424,7 +398,7 @@ namespace CpaManager
             PageEvent ev;
             while (_events.TryDequeue(out ev))
             {
-                if (ev.Kind == "backups")
+                if (ev.Kind == PageEventKind.Backups)
                 {
                     if (ev.Token == _backupScanGen && ev.BackupLabels != null)
                     {
@@ -436,7 +410,7 @@ namespace CpaManager
                     }
                     continue;
                 }
-                if (ev.Kind == "done")
+                if (ev.Kind == PageEventKind.Done)
                 {
                     _busy = false;
                     _downloading = false;
@@ -451,7 +425,7 @@ namespace CpaManager
                 {
                     continue;
                 }
-                else if (ev.Kind == "progress")
+                else if (ev.Kind == PageEventKind.Progress)
                 {
                     if (_cancelEvent.IsCancelled || _cancelEvent.IsPaused) continue;
                     if (_cancelEvent.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 75.0))
@@ -462,7 +436,7 @@ namespace CpaManager
                     }
                     _progress.Report(_cancelEvent, ev.Progress, ev.Text);
                 }
-                else if (ev.Kind == "error" || ev.Kind == "cancelled")
+                else if (ev.Kind == PageEventKind.Error || ev.Kind == PageEventKind.Cancelled)
                 {
                     SetStatus(ev.Text);
                     Write(ev.Text);

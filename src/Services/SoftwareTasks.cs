@@ -9,9 +9,9 @@ namespace CpaManager
     {
         public string Page;
         public string RowId;
-        public string Kind; // "check" or "download"
-        public Action<Action<string, object>, DownloadControl> Task;
-        public Action<SoftwareJob, string, object> Callback;
+        public SoftwareJobKind Kind;
+        internal Action<Action<SoftwareTaskEvent>, DownloadControl> Task;
+        internal Action<SoftwareJob, SoftwareTaskEvent> Callback;
         public DownloadControl Control = new DownloadControl();
         public bool Started;
         public bool CancelRequested;
@@ -27,8 +27,7 @@ namespace CpaManager
         private sealed class QueuedEvent
         {
             public SoftwareJob Job;
-            public string EventName;
-            public object Value;
+            public SoftwareTaskEvent Event;
         }
 
         private readonly Dictionary<string, SoftwareJob> _jobs = new Dictionary<string, SoftwareJob>(StringComparer.Ordinal);
@@ -55,7 +54,8 @@ namespace CpaManager
             return _jobs.ContainsKey(page + "\0" + rowId);
         }
 
-        public bool Submit(string page, string rowId, string kind, Action<Action<string, object>, DownloadControl> task, Action<SoftwareJob, string, object> callback)
+        internal bool Submit(string page, string rowId, SoftwareJobKind kind, Action<Action<SoftwareTaskEvent>, DownloadControl> task,
+            Action<SoftwareJob, SoftwareTaskEvent> callback)
         {
             string key = page + "\0" + rowId;
             if (_jobs.ContainsKey(key)) return false;
@@ -66,18 +66,19 @@ namespace CpaManager
             job.Task = task;
             job.Callback = callback;
             _jobs[key] = job;
-            if (kind == "check") _waitingCheck.Enqueue(job);
+            if (kind == SoftwareJobKind.Check) _waitingCheck.Enqueue(job);
             else _waitingDownload.Enqueue(job);
-            callback(job, "queued", null);
+            callback(job, SoftwareTaskEvent.Queued);
             Start(kind);
             return true;
         }
 
-        private void Start(string kind)
+        private void Start(SoftwareJobKind kind)
         {
-            Queue<SoftwareJob> queue = kind == "check" ? _waitingCheck : _waitingDownload;
-            int limit = kind == "check" ? _checkLimit : 1;
-            while (queue.Count > 0 && (kind == "check" ? _activeCheck : _activeDownload) < limit)
+            bool check = kind == SoftwareJobKind.Check;
+            Queue<SoftwareJob> queue = check ? _waitingCheck : _waitingDownload;
+            int limit = check ? _checkLimit : 1;
+            while (queue.Count > 0 && (check ? _activeCheck : _activeDownload) < limit)
             {
                 SoftwareJob job = queue.Dequeue();
                 if (job.Control.IsCancelled)
@@ -87,38 +88,31 @@ namespace CpaManager
                     continue;
                 }
                 job.Started = true;
-                if (kind == "check") _activeCheck++;
+                if (check) _activeCheck++;
                 else _activeDownload++;
-                job.Callback(job, "started", null);
+                job.Callback(job, SoftwareTaskEvent.Started);
 
                 Thread t = new Thread(delegate()
                 {
-                    Action<string, object> emit = delegate(string ev, object val)
-                    {
-                        QueuedEvent qe = new QueuedEvent();
-                        qe.Job = job;
-                        qe.EventName = ev;
-                        qe.Value = val;
-                        _events.Enqueue(qe);
-                    };
+                    Action<SoftwareTaskEvent> emit = message => _events.Enqueue(new QueuedEvent { Job = job, Event = message });
                     try
                     {
-                        if (job.Kind == "download")
-                            job.Control.TransferProgress = delegate(DownloadProgress progress) { emit("transfer_progress", progress); };
+                        if (job.Kind == SoftwareJobKind.Download)
+                            job.Control.TransferProgress = progress => emit(SoftwareTaskEvent.TransferProgress(progress));
                         job.Task(emit, job.Control);
                     }
                     catch (DownloadCancelled dc)
                     {
-                        emit("cancelled", dc.Message);
+                        emit(SoftwareTaskEvent.Cancelled(dc.Message));
                     }
                     catch (Exception ex)
                     {
-                        emit("error", ex.Message);
+                        emit(SoftwareTaskEvent.Error(ex.Message));
                     }
                     finally
                     {
                         job.Control.Finish();
-                        emit("done", null);
+                        emit(SoftwareTaskEvent.Done);
                     }
                 });
                 t.IsBackground = true;
@@ -136,14 +130,14 @@ namespace CpaManager
                 {
                     continue;
                 }
-                if (qe.EventName == "done")
+                if (qe.Event.Kind == SoftwareEventKind.Done)
                 {
                     _jobs.Remove(qe.Job.Key);
-                    if (qe.Job.Kind == "check") _activeCheck--;
+                    if (qe.Job.Kind == SoftwareJobKind.Check) _activeCheck--;
                     else _activeDownload--;
                     try
                     {
-                        qe.Job.Callback(qe.Job, qe.EventName, qe.Value);
+                        qe.Job.Callback(qe.Job, qe.Event);
                     }
                     finally
                     {
@@ -151,9 +145,9 @@ namespace CpaManager
                         Start(qe.Job.Kind);
                     }
                 }
-                else if (qe.EventName == "error" || qe.EventName == "cancelled" || qe.EventName == "downloaded" || qe.EventName == "installed" || !qe.Job.Control.IsCancelled)
+                else if (qe.Event.DeliverAfterCancellation || !qe.Job.Control.IsCancelled)
                 {
-                    qe.Job.Callback(qe.Job, qe.EventName, qe.Value);
+                    qe.Job.Callback(qe.Job, qe.Event);
                 }
             }
         }
@@ -169,14 +163,14 @@ namespace CpaManager
                 job.CancelRequested = true;
                 if (!job.Started)
                 {
-                    RemoveFromQueue(job.Kind == "check" ? _waitingCheck : _waitingDownload, job);
+                    RemoveFromQueue(job.Kind == SoftwareJobKind.Check ? _waitingCheck : _waitingDownload, job);
                     _jobs.Remove(job.Key);
                     job.Control.RequestCancel();
                     job.Control.Finish();
                     try
                     {
-                        job.Callback(job, "cancelled", "排队任务已取消。");
-                        job.Callback(job, "done", null);
+                        job.Callback(job, SoftwareTaskEvent.Cancelled("排队任务已取消。"));
+                        job.Callback(job, SoftwareTaskEvent.Done);
                     }
                     finally
                     {
@@ -201,7 +195,7 @@ namespace CpaManager
             }
         }
 
-        public bool HasPage(string page, string kind)
+        public bool HasPage(string page, SoftwareJobKind? kind = null)
         {
             foreach (SoftwareJob job in _jobs.Values)
             {

@@ -461,7 +461,7 @@ namespace CpaManager
         {
             _managerStatusText.Text = _app.ManagerStatusText;
             _managerCheckBtn.IsEnabled = !_app.ManagerBusy;
-            bool available = _app.ManagerRelease != null && VersionUtil.HasUpdate(_app.ManagerVersion, _app.ManagerRelease[0]);
+            bool available = _app.ManagerRelease != null && VersionUtil.HasUpdate(_app.ManagerVersion, _app.ManagerRelease.Tag);
             _managerInstallBtn.IsEnabled = available && !_app.ManagerBusy;
             _managerInstallBtn.Content = _app.ManagerBusy ? "正在更新…" : "更新管理器";
             _managerProgress.Visibility = _app.ManagerBusy ? Visibility.Visible : Visibility.Collapsed;

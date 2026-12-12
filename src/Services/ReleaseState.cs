@@ -17,7 +17,7 @@ namespace CpaManager
             _fetch = fetch;
         }
 
-        public List<Dictionary<string, object>> Catalog(string repository, NetworkRoute route, bool force)
+        public ReleaseCatalog Catalog(string repository, NetworkRoute route, bool force)
         {
             string repo = RepositoryUtil.Normalize(repository);
             if (!force)
@@ -26,12 +26,13 @@ namespace CpaManager
                 if (cached.Count > 0)
                 {
                     if (route != null && route.Report != null) route.Report(null, "命中版本缓存：" + repo + "，跳过联网查询。");
-                    return cached;
+                    return new ReleaseCatalog(cached);
                 }
             }
             List<Dictionary<string, object>> catalog = _fetch(repo, route, IncludePrerelease);
-            _catalogs.Put(repo, catalog, IncludePrerelease, null);
-            return catalog;
+            if (!_catalogs.Put(repo, catalog, IncludePrerelease, null))
+                throw new InvalidOperationException("版本目录无效，请重新检查。");
+            return new ReleaseCatalog(catalog);
         }
     }
 
@@ -40,25 +41,21 @@ namespace CpaManager
         private readonly CatalogFetcher _fetch;
         public ReleaseSession Current { get; private set; }
         public double? ManagerLastCheck { get; set; }
-        public string[] ManagerRelease { get; set; }
+        public ManagerReleaseInfo ManagerRelease { get; set; }
 
         public ReleaseState(Dictionary<string, object> saved, CatalogFetcher fetch)
         {
             _fetch = fetch;
             Current = new ReleaseSession(JsonUtil.GetBool(saved, "include_prerelease", false), fetch);
             ManagerLastCheck = JsonUtil.GetDouble(saved, "manager_last_check");
-            List<object> cached = JsonUtil.GetList(saved, "manager_release");
-            if (cached != null && cached.Count >= 3 && cached[0] is string && cached[1] is string && cached[2] is string)
-            {
-                ManagerRelease = new string[] { (string)cached[0], (string)cached[1], (string)cached[2] };
-            }
+            ManagerRelease = ManagerReleaseInfo.FromSettings(JsonUtil.GetList(saved, "manager_release"));
         }
 
         public void WriteTo(Dictionary<string, object> settings)
         {
             settings["include_prerelease"] = Current.IncludePrerelease;
             settings["manager_last_check"] = ManagerLastCheck;
-            settings["manager_release"] = ManagerRelease == null ? null : new List<object>(ManagerRelease);
+            settings["manager_release"] = ManagerRelease == null ? null : ManagerRelease.ToSettings();
         }
 
         public bool SavePreferences(bool includePrerelease, IEnumerable<Dictionary<string, object>> projects,
@@ -72,7 +69,7 @@ namespace CpaManager
 
             ReleaseSession previous = Current;
             double? lastCheck = ManagerLastCheck;
-            string[] release = ManagerRelease;
+            ManagerReleaseInfo release = ManagerRelease;
             List<Action> restore = new List<Action>();
             try
             {

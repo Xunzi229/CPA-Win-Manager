@@ -15,7 +15,7 @@ namespace CpaManager
         public const string Repository = "https://github.com/Xunzi229/CPA-Win-Manager";
         public const string Executable = "CPA-Unified-Manager.exe";
 
-        public static string[] LatestRelease(NetworkRoute route, bool includePrerelease)
+        public static ManagerReleaseInfo LatestRelease(NetworkRoute route, bool includePrerelease)
         {
             string endpoint = Repository + (includePrerelease ? "/releases" : "/releases/latest");
             string finalUrl;
@@ -57,19 +57,19 @@ namespace CpaManager
                 string filename = string.Format(CultureInfo.InvariantCulture, "CPA-Unified-Manager-{0}-windows-{1}.zip", tag, arch);
                 if (links.Contains(prefix + filename) && links.Contains(prefix + "SHA256SUMS.txt"))
                 {
-                    return new string[] { tag, "https://github.com" + prefix + filename, "https://github.com" + prefix + "SHA256SUMS.txt" };
+                    return new ManagerReleaseInfo(tag, "https://github.com" + prefix + filename, "https://github.com" + prefix + "SHA256SUMS.txt");
                 }
             }
             if (includePrerelease) return LatestRelease(route, false);
             throw new InvalidOperationException("发布页面缺少对应架构的管理器安装包或 SHA256SUMS.txt。");
         }
 
-        public static string PrepareUpdate(string root, string[] release, NetworkRoute route, Action<double?, string> report, int workers)
+        public static string PrepareUpdate(string root, ManagerReleaseInfo release, NetworkRoute route, Action<double?, string> report, int workers)
         {
             return PrepareUpdate(root, release, route, report, workers, null);
         }
 
-        public static string PrepareUpdate(string root, string[] release, NetworkRoute route, Action<double?, string> report, int workers, DownloadControl cancel)
+        public static string PrepareUpdate(string root, ManagerReleaseInfo release, NetworkRoute route, Action<double?, string> report, int workers, DownloadControl cancel)
         {
             return GitHubMirrorUtil.DownloadFallback<string>(route, report, delegate(NetworkRoute activeRoute)
             {
@@ -79,9 +79,9 @@ namespace CpaManager
                 Directory.CreateDirectory(stage);
                 try
                 {
-                    string tag = release[0];
-                    string url = release[1];
-                    string sumsUrl = release[2];
+                    string tag = release.Tag;
+                    string url = release.PackageUrl;
+                    string sumsUrl = release.ChecksumsUrl;
                     int slash = url.LastIndexOf('/');
                     string filename = slash >= 0 ? url.Substring(slash + 1) : url;
 

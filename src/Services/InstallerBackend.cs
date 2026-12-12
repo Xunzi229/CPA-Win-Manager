@@ -24,6 +24,7 @@ namespace CpaManager
                     if (d != null) sources.Add(d);
                 }
             }
+            int savedCount = sources.Count;
             if (legacy != null) sources.AddRange(legacy);
 
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
@@ -31,10 +32,12 @@ namespace CpaManager
             for (int i = 0; i < sources.Count; i++)
             {
                 Dictionary<string, object> source = sources[i];
+                if (source == null) continue;
+                SoftwareProfile profile = new SoftwareProfile(source);
                 string repo;
                 try
                 {
-                    repo = RepositoryUtil.Normalize(JsonUtil.GetString(source, "repository", ""));
+                    repo = RepositoryUtil.Normalize(profile.Repository);
                 }
                 catch { continue; }
                 string key = RepoKey(repo);
@@ -43,35 +46,32 @@ namespace CpaManager
                 Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
                 object idObj;
                 item["id"] = source.TryGetValue("id", out idObj) ? idObj : null;
-                string name = JsonUtil.GetString(source, "name", "");
+                string name = profile.Name;
                 if (string.IsNullOrEmpty(name))
                 {
                     int slash = repo.LastIndexOf('/');
                     name = slash >= 0 ? repo.Substring(slash + 1) : repo;
                 }
                 item["name"] = name;
-                bool pinnedExact;
-                item["pinned"] = JsonUtil.TryGetExactBool(source, "pinned", out pinnedExact) && pinnedExact;
-                item["installed_id"] = JsonUtil.GetString(source, "installed_id", "") ?? "";
+                item["pinned"] = profile.Pinned;
+                item["installed_id"] = profile.InstalledId;
                 bool autoExact;
                 item["installed_auto"] = !JsonUtil.TryGetExactBool(source, "installed_auto", out autoExact) || autoExact;
                 item["repository"] = repo;
-                item["selected_asset"] = JsonUtil.GetString(source, "selected_asset", "") ?? "";
+                item["selected_asset"] = profile.SelectedAsset;
 
-                object relObj;
-                source.TryGetValue("release", out relObj);
-                item["release"] = GitHubBackend.ValidRelease(relObj, repo) ? relObj : null;
-                item["selected_version"] = JsonUtil.GetString(source, "selected_version", "");
+                item["release"] = GitHubBackend.ValidRelease(profile.Release, repo) ? profile.Release : null;
+                item["selected_version"] = profile.SelectedVersion;
 
-                item["preferred_asset"] = JsonUtil.GetString(source, "preferred_asset", JsonUtil.GetString(item, "selected_asset", ""));
+                item["preferred_asset"] = JsonUtil.GetString(source, "preferred_asset", profile.SelectedAsset);
                 item["preferred_asset_tag"] = JsonUtil.GetString(source, "preferred_asset_tag",
-                    JsonUtil.GetString(JsonUtil.GetDict(item, "release"), "tag", (string)item["selected_version"]));
+                    JsonUtil.GetString(JsonUtil.GetDict(item, "release"), "tag", profile.SelectedVersion));
 
                 object catObj;
                 source.TryGetValue("release_catalog", out catObj);
                 if (catObj is List<object>) item["release_catalog"] = catObj;
 
-                List<object> histRaw = JsonUtil.GetList(source, "history");
+                List<object> histRaw = profile.History;
                 List<object> hist = new List<object>();
                 if (histRaw != null)
                 {
@@ -82,54 +82,33 @@ namespace CpaManager
                     }
                 }
                 item["history"] = hist;
+                if (i < savedCount)
+                {
+                    foreach (KeyValuePair<string, object> field in source)
+                    {
+                        if (field.Key != "release_catalog" && !item.ContainsKey(field.Key))
+                            item[field.Key] = JsonUtil.DeepClone(field.Value);
+                    }
+                }
                 result.Add(item);
             }
             AppConfig.EnsureIds(result);
             return result;
         }
 
-        internal static Dictionary<string, object> Refresh(Dictionary<string, object> profile, NetworkRoute route, ReleaseSession session, bool force, bool restoreSelection = false)
+        internal static InstallerRefresh Refresh(SoftwareProfile profile, NetworkRoute route, ReleaseSession session, bool force, bool restoreSelection = false)
         {
-            Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
-            List<Dictionary<string, object>> catalog = session.Catalog(JsonUtil.GetString(copy, "repository", ""), route, force);
-            string tag = restoreSelection ? JsonUtil.GetString(copy, "selected_version", "") : "";
-            Dictionary<string, object> release = tag.Length > 0
-                ? catalog.Find(item => JsonUtil.GetString(item, "tag", "") == tag)
-                : GitHubBackend.SelectPreferredRelease(catalog, "安装器", copy) ?? catalog[0];
-            if (release == null) throw new InvalidOperationException("原选择的版本已不可用，请检查版本并重新选择。");
-            List<Dictionary<string, object>> assets = GitHubBackend.Candidates(release, "安装器");
-            string selectedName = tag.Length > 0 ? JsonUtil.GetString(copy, "selected_asset", "") : "";
-            Dictionary<string, object> selected = selectedName.Length > 0
-                ? assets.Find(item => JsonUtil.GetString(item, "name", "") == selectedName)
-                : GitHubBackend.SelectAsset(copy, release, assets, "安装器");
-            if (selectedName.Length > 0 && selected == null) throw new InvalidOperationException("原选择的附件已不可用，请检查版本并重新选择。");
-            copy["release"] = release;
-            copy["selected_version"] = JsonUtil.GetString(release, "tag", "");
-            copy["release_catalog"] = new List<object>(catalog);
-            copy["selected_asset"] = selected != null ? JsonUtil.GetString(selected, "name", "") : "";
-            return copy;
+            ReleaseCatalog catalog = session.Catalog(profile.Repository, route, force);
+            return new InstallerRefresh(catalog, catalog.SelectInstaller(profile, restoreSelection));
         }
 
         public static Dictionary<string, object> SelectedAsset(Dictionary<string, object> profile)
         {
-            Dictionary<string, object> release = JsonUtil.GetDict(profile, "release");
-            List<object> assets = JsonUtil.GetList(release, "assets");
-            if (release == null || assets == null) return null;
-            string name = JsonUtil.GetString(profile, "selected_asset", "");
-            if (string.IsNullOrEmpty(name)) return null;
-            for (int i = 0; i < assets.Count; i++)
-            {
-                Dictionary<string, object> a = assets[i] as Dictionary<string, object>;
-                if (a == null) continue;
-                string itemName = JsonUtil.GetString(a, "name", "");
-                if (itemName != name) continue;
-                string lower = itemName.ToLowerInvariant();
-                if (lower.EndsWith(".exe", StringComparison.Ordinal) || lower.EndsWith(".msi", StringComparison.Ordinal))
-                {
-                    return a;
-                }
-            }
-            return null;
+            if (profile == null) return null;
+            SoftwareProfile software = new SoftwareProfile(profile);
+            string name = software.SelectedAsset;
+            if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase)) return null;
+            return software.FindSelectedAsset(software.Release);
         }
 
         public static List<Dictionary<string, object>> Catalog(Dictionary<string, object> profile)

@@ -32,11 +32,11 @@ namespace CpaManager
             foreach (Dictionary<string, object> profile in installers)
             {
                 Import(profile, Installers, prerelease);
-                string tag = JsonUtil.GetString(profile, "selected_version", "");
-                if (tag.Length == 0) continue;
-                List<Dictionary<string, object>> catalog = InstallerCatalog(profile, prerelease);
-                profile["release"] = catalog.Find(item => JsonUtil.GetString(item, "tag", "") == tag);
-                if (!string.IsNullOrEmpty(JsonUtil.GetString(profile, "selected_asset", "")) && InstallerBackend.SelectedAsset(profile) == null)
+                SoftwareProfile software = new SoftwareProfile(profile);
+                if (software.SelectedVersion.Length == 0) continue;
+                ReleaseCatalog catalog = InstallerCatalog(software, prerelease);
+                profile["release"] = catalog.Find(software.SelectedVersion);
+                if (software.SelectedAsset.Length > 0 && InstallerBackend.SelectedAsset(profile) == null)
                     profile.Remove("release");
             }
         }
@@ -66,18 +66,15 @@ namespace CpaManager
             if (catalog.Count > 0 && cache.Put(repo, catalog, prerelease, null)) _legacy.Add(profile);
         }
 
-        public List<Dictionary<string, object>> InstallerCatalog(Dictionary<string, object> profile, bool prerelease)
+        public ReleaseCatalog InstallerCatalog(SoftwareProfile profile, bool prerelease)
         {
-            return Installers.Get(JsonUtil.GetString(profile, "repository", ""), prerelease, null);
+            return new ReleaseCatalog(Installers.Get(profile.Repository, prerelease, null));
         }
 
-        public bool ApplyInstaller(Dictionary<string, object> profile, Dictionary<string, object> result, bool prerelease)
+        public bool ApplyInstaller(SoftwareProfile profile, InstallerRefresh result, bool prerelease)
         {
-            string repo = JsonUtil.GetString(profile, "repository", "");
-            if (!Installers.Put(repo, InstallerBackend.Catalog(result), prerelease, null)) return false;
-            profile["release"] = result["release"];
-            profile["selected_version"] = result["selected_version"];
-            profile["selected_asset"] = result["selected_asset"];
+            if (!Installers.Put(profile.Repository, result.Catalog.Records, prerelease, null)) return false;
+            result.ApplyTo(profile);
             return true;
         }
 

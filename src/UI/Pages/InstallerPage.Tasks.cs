@@ -16,14 +16,14 @@ namespace CpaManager
             _app.RefreshLogTaskControls();
         }
 
-        private void Run(string action, bool allRows)
+        private void Run(InstallerAction action, bool allRows)
         {
             if (Busy || _app.ManagerBusy || _app.IsClosing)
             {
                 _statusText.Text = "请等待当前操作结束。";
                 return;
             }
-            if (action == "uninstall")
+            if (action == InstallerAction.Uninstall)
             {
                 UninstallSelected();
                 return;
@@ -44,7 +44,7 @@ namespace CpaManager
                 return;
             }
 
-            if (allRows && action == "download")
+            if (allRows && action == InstallerAction.Download)
             {
                 List<Dictionary<string, object>> filtered = new List<Dictionary<string, object>>();
                 List<Dictionary<string, object>> skipped = new List<Dictionary<string, object>>();
@@ -75,7 +75,7 @@ namespace CpaManager
 
             if (allRows)
             {
-                string actionDesc = action == "check" ? "检查" : (action == "download" ? "下载" : "安装/更新");
+                string actionDesc = action == InstallerAction.Check ? "检查" : (action == InstallerAction.Download ? "下载" : "安装/更新");
                 Write(string.Format(CultureInfo.InvariantCulture, "开始批量{0}共 {1} 款安装向导软件…", actionDesc, rows.Count));
             }
 
@@ -84,30 +84,30 @@ namespace CpaManager
             List<InstalledRecord> installedSnapshot = new List<InstalledRecord>(_installedRecords);
             foreach (Dictionary<string, object> row in rows)
             {
-                batch.RunInstaller(row, action, directory, installedSnapshot, HandleTaskEvent);
+                batch.RunInstaller(new SoftwareProfile(row), action, directory, installedSnapshot, HandleTaskEvent);
             }
         }
 
-        private void HandleTaskEvent(SoftwareJob job, string ev, object val, Dictionary<string, object> prof)
+        private void HandleTaskEvent(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile prof)
         {
             string identifier = job.RowId;
-            if (ev == "stale_release")
+            if (message.Kind == SoftwareEventKind.StaleRelease)
             {
-                _statusText.Text = (string)val;
+                _statusText.Text = message.Text;
                 return;
             }
-            _app.UpdateSoftwareDownload(job, ev, val, prof == null ? identifier : JsonUtil.GetString(prof, "name", ""));
+            _app.UpdateSoftwareDownload(job, message, prof == null ? identifier : prof.Name);
 
-            if (ev == "done")
+            if (message.Kind == SoftwareEventKind.Done)
             {
                 _grid.RefreshRowActionsById(identifier);
-                if (!_tasks.HasPage(PageKey, null))
+                if (!_tasks.HasPage(PageKey))
                 {
                     _cancelBtn.Visibility = Visibility.Collapsed;
                     _pauseBtn.Visibility = Visibility.Collapsed;
                     _progressBar.IsIndeterminate = false;
                 }
-                if (job.Kind == "download" && job.Started)
+                if (job.Kind == SoftwareJobKind.Download && job.Started)
                 {
                     _pauseBtn.Visibility = Visibility.Collapsed;
                     _progressBar.IsIndeterminate = false;
@@ -117,17 +117,17 @@ namespace CpaManager
                 return;
             }
             if (prof == null) return;
-            string profName = JsonUtil.GetString(prof, "name", "");
+            string profName = prof.Name;
 
-            if (ev == "queued" || ev == "started")
+            if (message.Kind == SoftwareEventKind.Queued || message.Kind == SoftwareEventKind.Started)
             {
-                string st = job.Kind == "check" ? "检查中" : (job.Started ? "下载中" : "排队中");
+                string st = job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
                 _grid.RefreshRowActionsById(identifier);
                 _cancelBtn.Visibility = Visibility.Visible;
                 _statusText.Text = profName + "：" + st;
-                if (ev == "started")
+                if (message.Kind == SoftwareEventKind.Started)
                 {
-                    if (job.Kind == "check" || JsonUtil.GetDict(prof, "release") == null)
+                    if (job.Kind == SoftwareJobKind.Check || prof.Release == null)
                     {
                         Write(profName + "：开始检查更新…");
                     }
@@ -136,7 +136,7 @@ namespace CpaManager
                         Write(profName + "：正在准备安装包…");
                     }
                 }
-                if (ev == "started" && job.Kind == "download")
+                if (message.Kind == SoftwareEventKind.Started && job.Kind == SoftwareJobKind.Download)
                 {
                     if (_ownsControl && _control != null) { try { _control.Dispose(); } catch { } }
                     _control = job.Control;
@@ -145,44 +145,38 @@ namespace CpaManager
                     _progressBar.Value = 0;
                 }
             }
-            else if (ev == "skip_installed")
+            else if (message.Kind == SoftwareEventKind.SkipInstalled)
             {
-                Dictionary<string, object> v = val as Dictionary<string, object>;
-                InstalledRecord rec = InstalledSoftware.MatchInstalled(v, _installedIndex);
+                SoftwareProfile skipped = message.SkippedProfile;
+                InstalledRecord rec = InstalledSoftware.MatchInstalled(skipped.Data, _installedIndex);
                 string ver = rec != null ? rec.Version : "";
-                string latest = JsonUtil.GetString(JsonUtil.GetDict(v, "release"), "tag", "");
                 string msg = string.Format(CultureInfo.InvariantCulture, "{0}：当前本地安装版本 ({1}) 大于等于最新版本 ({2})，跳过安装。",
-                    JsonUtil.GetString(v, "name", ""), ver, latest);
+                    skipped.Name, ver, skipped.SelectedVersion);
                 _statusText.Text = msg;
                 Write(msg);
             }
-            else if (ev == "profile")
+            else if (message.Kind == SoftwareEventKind.InstallerRefresh)
             {
-                Dictionary<string, object> v = val as Dictionary<string, object>;
-                if (v != null)
+                if (!_app.ProfileStore.ApplyInstaller(prof, message.Refresh, _app.IncludePrerelease))
                 {
-                    if (!_app.ProfileStore.ApplyInstaller(prof, v, _app.IncludePrerelease))
-                    {
-                        _statusText.Text = profName + "：版本目录无效，请重新检查。";
-                        Write(_statusText.Text);
-                        return;
-                    }
-                    _app.SaveCatalogs();
-                    UpdateRow(prof);
-                    _autoSave.Schedule();
-                    if (job.Kind == "check")
-                    {
-                        string msg = profName + "：检查完成。";
-                        _statusText.Text = msg;
-                        Write(msg);
-                    }
+                    _statusText.Text = profName + "：版本目录无效，请重新检查。";
+                    Write(_statusText.Text);
+                    return;
+                }
+                _app.SaveCatalogs();
+                UpdateRow(prof.Data);
+                _autoSave.Schedule();
+                if (job.Kind == SoftwareJobKind.Check)
+                {
+                    _statusText.Text = profName + "：检查完成。";
+                    Write(_statusText.Text);
                 }
             }
-            else if (ev == "downloaded")
+            else if (message.Kind == SoftwareEventKind.Downloaded)
             {
-                InstallerDownloadResult result = (InstallerDownloadResult)val;
-                prof["history"] = result.History;
-                UpdateRow(prof);
+                InstallerDownloadResult result = message.Download;
+                prof.History = result.History;
+                UpdateRow(prof.Data);
                 Write(profName + "：安装包已就绪。");
                 if (Persist(true) && result.Launch && !job.Control.IsCancelled && !job.CancelRequested &&
                     !_app.IsClosing && !string.IsNullOrEmpty(result.Path))
@@ -193,24 +187,23 @@ namespace CpaManager
                     Write(_statusText.Text);
                 }
             }
-            else if (ev == "transfer")
+            else if (message.Kind == SoftwareEventKind.Transfer)
             {
                 _pauseBtn.Content = "⏸";
                 _pauseBtn.Visibility = Visibility.Visible;
-                if (JsonUtil.GetDict(prof, "release") == null) Write(profName + "：开始下载安装包…");
+                if (prof.Release == null) Write(profName + "：开始下载安装包…");
             }
-            else if (ev == "progress")
+            else if (message.Kind == SoftwareEventKind.Progress)
             {
-                KeyValuePair<double?, string> progress = (KeyValuePair<double?, string>)val;
-                _progress.Report(job.Control, progress.Key, progress.Value);
+                _progress.Report(job.Control, message.Percent, message.Text);
             }
-            else if (ev == "log")
+            else if (message.Kind == SoftwareEventKind.Log)
             {
-                Write(val != null ? val.ToString() : "");
+                Write(message.Text);
             }
-            else if (ev == "error" || ev == "cancelled")
+            else if (message.Kind == SoftwareEventKind.Error || message.Kind == SoftwareEventKind.Cancelled)
             {
-                string msg = profName + "：" + (val != null ? val.ToString() : "");
+                string msg = profName + "：" + message.Text;
                 _statusText.Text = msg;
                 Write(msg);
             }
@@ -259,11 +252,12 @@ namespace CpaManager
             _clearing = true;
             _statusText.Text = "正在清理安装包及下载缓存…";
             List<Dictionary<string, object>> snapshots = new List<Dictionary<string, object>>(rows.Count);
-            List<List<Dictionary<string, object>>> catalogs = new List<List<Dictionary<string, object>>>(rows.Count);
+            List<ReleaseCatalog> catalogs = new List<ReleaseCatalog>(rows.Count);
             foreach (Dictionary<string, object> row in rows)
             {
-                snapshots.Add((Dictionary<string, object>)JsonUtil.DeepClone(row));
-                catalogs.Add(_app.ProfileStore.InstallerCatalog(row, _app.IncludePrerelease));
+                SoftwareProfile profile = new SoftwareProfile(row);
+                snapshots.Add(profile.Snapshot().Data);
+                catalogs.Add(_app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease));
             }
             Thread t = new Thread(delegate()
             {
@@ -274,16 +268,16 @@ namespace CpaManager
                     for (int i = 0; i < snapshots.Count; i++)
                     {
                         List<string> errs;
-                        Dictionary<string, object> updated = InstallerBackend.ClearHistory(snapshots[i], out errs, catalogs[i]);
+                        Dictionary<string, object> updated = InstallerBackend.ClearHistory(snapshots[i], out errs, catalogs[i].Records);
                         updatedProfiles.Add(updated);
                         if (errs != null && errs.Count > 0) allErrors.AddRange(errs);
                     }
-                    _events.Enqueue(new PageEvent { Kind = "cleared", Profiles = updatedProfiles, Errors = allErrors });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors });
                 }
                 catch (Exception ex)
                 {
                     allErrors.Add(ex.Message);
-                    _events.Enqueue(new PageEvent { Kind = "cleared", Profiles = updatedProfiles, Errors = allErrors });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors });
                 }
             });
             t.IsBackground = true;
@@ -318,7 +312,7 @@ namespace CpaManager
             PageEvent ev;
             while (_events.TryDequeue(out ev))
             {
-                if (ev.Kind == "cleared")
+                if (ev.Kind == PageEventKind.Cleared)
                 {
                     _clearing = false;
                     if (ev.Profiles != null)
@@ -347,7 +341,7 @@ namespace CpaManager
                     }
                     continue;
                 }
-                if (ev.Kind == "installed")
+                if (ev.Kind == PageEventKind.Installed)
                 {
                     _localScanning = false;
                     bool firstScan = !_localScanned;
@@ -383,7 +377,7 @@ namespace CpaManager
                         Write(string.Format(CultureInfo.InvariantCulture, "Windows 已安装软件扫描完成，已加载 {0} 条记录。", records.Count));
                     }
                 }
-                else if (ev.Kind == "installed_error")
+                else if (ev.Kind == PageEventKind.InstalledError)
                 {
                     _localScanning = false;
                     string msg = "读取已安装软件失败：" + ev.Text;

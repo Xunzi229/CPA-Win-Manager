@@ -18,13 +18,15 @@ namespace CpaManager
 {
     public sealed class MainWindow : Window
     {
+        private enum ManagerEventKind { Release, Progress, Ready, Error, Cancelled }
+
         private sealed class ManagerEvent
         {
-            public string Kind;
+            public ManagerEventKind Kind;
             public int Generation;
             public double? Progress;
             public string Text;
-            public string[] Release;
+            public ManagerReleaseInfo Release;
             public string Stage;
         }
 
@@ -88,16 +90,16 @@ namespace CpaManager
         public List<Dictionary<string, object>> InstallerProfiles { get; private set; }
         public string InstallerDownloadDirectory { get; private set; }
         public double? ManagerLastCheck { get { return Releases.ManagerLastCheck; } }
-        public string[] ManagerRelease { get { return Releases.ManagerRelease; } }
+        public ManagerReleaseInfo ManagerRelease { get { return Releases.ManagerRelease; } }
         public bool ManagerBusy { get; private set; }
         public double? ManagerProgressValue { get; private set; }
         public string ManagerStatusText { get; private set; }
         public bool IsClosing { get { return _closingInProgress; } }
 
         internal SoftwareProfileStore ProfileStore { get; private set; }
-        public void UpdateSoftwareDownload(SoftwareJob job, string ev, object value, string name)
+        internal void UpdateSoftwareDownload(SoftwareJob job, SoftwareTaskEvent message, string name)
         {
-            _logPanel.UpdateDownload(job, ev, value, name);
+            _logPanel.UpdateDownload(job, message, name);
         }
 
         public SoftwareTasks SharedTasks { get { return _softwareTasks; } }
@@ -180,18 +182,10 @@ namespace CpaManager
             List<object> rawCustom = JsonUtil.GetList(saved, "custom_software");
             if (rawCustom != null)
             {
-                for (int i = 0; i < rawCustom.Count; i++)
+                foreach (object item in rawCustom)
                 {
-                    Dictionary<string, object> p = rawCustom[i] as Dictionary<string, object>;
-                    if (p == null || !(p.ContainsKey("name") && p["name"] is string)) continue;
-                    bool ok = true;
-                    string[] strKeys = new string[] { "repository", "directory", "mode", "preserve" };
-                    for (int k = 0; k < strKeys.Length; k++)
-                    {
-                        object v;
-                        if (p.TryGetValue(strKeys[k], out v) && !(v is string)) { ok = false; break; }
-                    }
-                    if (ok) CustomProfiles.Add((Dictionary<string, object>)JsonUtil.DeepClone(p));
+                    SoftwareProfile profile = SoftwareProfile.FromCustomSettings(item);
+                    if (profile != null) CustomProfiles.Add(profile.Data);
                 }
             }
 
@@ -250,9 +244,9 @@ namespace CpaManager
             }
 
             ManagerStatusText = "管理器版本：v" + ManagerVersion;
-            if (ManagerRelease != null && VersionUtil.HasUpdate(ManagerVersion, ManagerRelease[0]))
+            if (ManagerRelease != null && VersionUtil.HasUpdate(ManagerVersion, ManagerRelease.Tag))
             {
-                ManagerStatusText += "  可更新至 " + ManagerRelease[0];
+                ManagerStatusText += "  可更新至 " + ManagerRelease.Tag;
             }
 
             // Build UI
@@ -887,12 +881,12 @@ namespace CpaManager
             {
                 try
                 {
-                    string[] rel = ManagerUpdateBackend.LatestRelease(route, prerelease);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "release", Generation = gen, Release = rel });
+                    ManagerReleaseInfo rel = ManagerUpdateBackend.LatestRelease(route, prerelease);
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Release, Generation = gen, Release = rel });
                 }
                 catch (Exception ex)
                 {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Generation = gen, Text = ex.Message });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Error, Generation = gen, Text = ex.Message });
                 }
             });
             t.IsBackground = true;
@@ -914,7 +908,7 @@ namespace CpaManager
             if (!PromptHelper.Confirm(owner, "更新管理器",
                 string.Format(CultureInfo.InvariantCulture,
                     "更新到 {0}？\n下载校验后管理器将自动关闭并重启。配置和两个项目的服务保持不变。\n\n是否立即开始异步下载并更新？",
-                    ManagerRelease[0]), false))
+                    ManagerRelease.Tag), false))
             {
                 return;
             }
@@ -922,7 +916,7 @@ namespace CpaManager
             ManagerProgressValue = null;
             if (_settingsWindow != null) _settingsWindow.RefreshManagerControls();
 
-            string[] rel = ManagerRelease;
+            ManagerReleaseInfo rel = ManagerRelease;
             NetworkRoute route = BuildNetworkRoute();
             int workers = DownloadWorkers;
             int gen = ++_managerGeneration;
@@ -938,17 +932,17 @@ namespace CpaManager
                     string stage = ManagerUpdateBackend.PrepareUpdate(AppPaths.Root, rel, route,
                         delegate(double? p, string txt)
                         {
-                            _managerEvents.Enqueue(new ManagerEvent { Kind = "progress", Generation = gen, Progress = p, Text = txt });
+                            _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Progress, Generation = gen, Progress = p, Text = txt });
                         }, workers, control);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "ready", Generation = gen, Stage = stage });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Ready, Generation = gen, Stage = stage });
                 }
                 catch (DownloadCancelled)
                 {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "cancelled", Generation = gen });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Cancelled, Generation = gen });
                 }
                 catch (Exception ex)
                 {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = "error", Generation = gen, Text = ex.Message });
+                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Error, Generation = gen, Text = ex.Message });
                 }
             });
             t.IsBackground = true;
@@ -1016,7 +1010,7 @@ namespace CpaManager
             while (_managerEvents.TryDequeue(out ev))
             {
                 if (ev.Generation != _managerGeneration) continue;
-                if (ev.Kind == "progress")
+                if (ev.Kind == ManagerEventKind.Progress)
                 {
                     ManagerProgressValue = ev.Progress;
                     SetManagerStatus(ev.Text);
@@ -1028,22 +1022,22 @@ namespace CpaManager
                     try { _managerControl.Dispose(); } catch { }
                     _managerControl = null;
                 }
-                if (ev.Kind == "release")
+                if (ev.Kind == ManagerEventKind.Release)
                 {
                     Releases.ManagerRelease = ev.Release;
                     Releases.ManagerLastCheck = UnixNow();
-                    bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release[0]);
+                    bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release.Tag);
                     ManagerProgressValue = 0;
-                    SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release[0]) : ""));
+                    SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release.Tag) : ""));
                     try { Save(); } catch { }
                     ScheduleNextManagerAutoCheck();
                 }
-                else if (ev.Kind == "cancelled")
+                else if (ev.Kind == ManagerEventKind.Cancelled)
                 {
                     ManagerProgressValue = 0;
                     SetManagerStatus("管理器更新已取消。");
                 }
-                else if (ev.Kind == "error")
+                else if (ev.Kind == ManagerEventKind.Error)
                 {
                     Releases.ManagerLastCheck = UnixNow();
                     ManagerProgressValue = 0;
@@ -1051,7 +1045,7 @@ namespace CpaManager
                     try { Save(); } catch { }
                     ScheduleNextManagerAutoCheck();
                 }
-                else if (ev.Kind == "ready")
+                else if (ev.Kind == ManagerEventKind.Ready)
                 {
                     ManagerProgressValue = 100;
                     try
