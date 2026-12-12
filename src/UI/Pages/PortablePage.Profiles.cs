@@ -45,8 +45,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                Write("[免安装软件] 以管理员身份启动失败：" + ex.Message);
-                PromptHelper.Error(_app, "管理员重启失败", ex.Message);
+                _log.Report("管理员重启失败", ex, true);
                 return;
             }
             _app.Close();
@@ -282,7 +281,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                SetStatus(ex.Message);
+                SetStatus(_log.Report("安装目录无效", ex));
                 return false;
             }
             Dictionary<string, object> previous = (Dictionary<string, object>)JsonUtil.DeepClone(_profile);
@@ -392,11 +391,11 @@ namespace CpaManager
                 menu.Items.Add(clearLegItem);
 
                 MenuItem copyDirItem = new MenuItem { Header = "复制安装目录" };
-                copyDirItem.Click += delegate { Clipboard.SetText(TargetDirectory()); };
+                copyDirItem.Click += delegate { DesktopActions.Copy(_log, TargetDirectory()); };
                 menu.Items.Add(copyDirItem);
 
                 MenuItem copyRepoItem = new MenuItem { Header = "复制 GitHub 地址" };
-                copyRepoItem.Click += delegate { Clipboard.SetText(_repoEntry.Text ?? ""); };
+                copyRepoItem.Click += delegate { DesktopActions.Copy(_log, _repoEntry.Text); };
                 menu.Items.Add(copyRepoItem);
 
                 MenuItem relPageItem = new MenuItem { Header = "查看发布页面", IsEnabled = !string.IsNullOrWhiteSpace(_repoEntry.Text) };
@@ -432,11 +431,11 @@ namespace CpaManager
             try
             {
                 string url = RepositoryUtil.Normalize(_repoEntry.Text) + "/releases";
-                AppTheme.SafeShellOpen(url);
+                DesktopActions.Open(_log, url, "打开发布页失败", SetStatus);
             }
             catch (Exception ex)
             {
-                SetStatus(ex.Message);
+                SetStatus(_log.Report("打开发布页失败", ex));
             }
         }
 
@@ -647,7 +646,7 @@ namespace CpaManager
                     }
                     catch (Exception ex)
                     {
-                        SetStatus(ex.Message);
+                        SetStatus(_log.Report("软件源校验失败", ex));
                         SetSaveStatus("未保存：请填写有效的 GitHub 地址");
                         return false;
                     }
@@ -685,8 +684,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                SetSaveStatus("自动保存失败：" + ex.Message);
-                if (!quiet) PromptHelper.Error(_app, "保存失败", ex.Message);
+                SetSaveStatus(_log.Report("配置保存失败", ex, !quiet));
                 return false;
             }
         }
@@ -696,7 +694,7 @@ namespace CpaManager
             string t = TargetDirectory();
             if (Directory.Exists(t))
             {
-                AppTheme.SafeShellOpen(t);
+                DesktopActions.Open(_log, t, "打开目录失败", SetStatus);
             }
             else
             {

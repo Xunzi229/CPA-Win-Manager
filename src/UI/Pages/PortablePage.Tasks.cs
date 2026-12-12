@@ -175,8 +175,7 @@ namespace CpaManager
                 }), control);
             }, error => _events.Enqueue(new PageEvent
             {
-                Kind = error is DownloadCancelled ? PageEventKind.Cancelled : PageEventKind.Error,
-                Token = token, Text = error.Message
+                Kind = PageEventKind.Failed, Token = token, Failure = error
             }), delegate
             {
                 control.Finish();
@@ -236,7 +235,7 @@ namespace CpaManager
                                 string text = string.Format(CultureInfo.InvariantCulture, "全部检查完成：成功 {0}，失败 {1}，跳过 {2}。", success, failed, skipped);
                                 if (cancelled > 0) text += string.Format(CultureInfo.InvariantCulture, "已取消 {0} 项。", cancelled);
                                 SetStatus(text);
-                                Write(text);
+                                _log.Info(text);
                             }
                         }
                     }))
@@ -359,7 +358,7 @@ namespace CpaManager
             {
                 ApplyCatalog(prof, message.Catalog);
                 SetStatus(label + "：检查完成。");
-                Write(label + "：检查完成。");
+                _log.Info(label + "：检查完成。");
             }
             else if (message.Kind == SoftwareEventKind.Progress)
             {
@@ -375,13 +374,11 @@ namespace CpaManager
             }
             else if (message.Kind == SoftwareEventKind.Log)
             {
-                Write(label + "：" + message.Text);
+                _log.Info(label + "：" + message.Text);
             }
-            else if (message.Kind == SoftwareEventKind.Error || message.Kind == SoftwareEventKind.Cancelled)
+            else if (message.Failure != null)
             {
-                string msg = label + "：" + message.Text;
-                SetStatus(msg);
-                Write(msg);
+                SetStatus(_log.Report(label, message.Failure));
             }
         }
 
@@ -391,9 +388,10 @@ namespace CpaManager
             {
                 _backupScanRunning = false;
                 if (ev.Token != _backupScanGen) RefreshBackupCacheAsync();
-                else if (ev.BackupLabels == null) Write("备份扫描失败：" + ev.Text);
+                else if (ev.Failure != null) _log.Report("备份扫描失败", ev.Failure);
                 else
                 {
+                    _log.Warn(ev.Text);
                     _rowBackupLabels.Clear();
                     foreach (KeyValuePair<string, string> kv in ev.BackupLabels) _rowBackupLabels[kv.Key] = kv.Value;
                     _anyBackupAvailable = ev.AnyBackup;
@@ -428,10 +426,9 @@ namespace CpaManager
                 }
                 _progress.Report(_cancelEvent, ev.Progress, ev.Text);
             }
-            else if (ev.Kind == PageEventKind.Error || ev.Kind == PageEventKind.Cancelled)
+            else if (ev.Kind == PageEventKind.Failed)
             {
-                SetStatus(ev.Text);
-                Write(ev.Text);
+                SetStatus(_log.Report("清理安装备份", ev.Failure));
             }
         }
 
@@ -443,11 +440,6 @@ namespace CpaManager
             {
                 try { _cancelEvent.Dispose(); } catch { }
             }
-        }
-
-        public void Write(string text)
-        {
-            _app.WriteLog(text);
         }
     }
 }

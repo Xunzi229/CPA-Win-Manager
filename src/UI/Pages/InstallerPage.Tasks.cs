@@ -59,14 +59,14 @@ namespace CpaManager
                     string ver = rec != null ? rec.Version : "";
                     Dictionary<string, object> rel = JsonUtil.GetDict(p, "release");
                     string latest = JsonUtil.GetString(rel, "tag", "");
-                    Write(string.Format(CultureInfo.InvariantCulture, "{0}：当前本地安装版本 ({1}) 大于等于最新版本 ({2})，跳过安装。",
+                    _log.Info(string.Format(CultureInfo.InvariantCulture, "{0}：当前本地安装版本 ({1}) 大于等于最新版本 ({2})，跳过安装。",
                         JsonUtil.GetString(p, "name", ""), ver, latest));
                 }
                 if (filtered.Count == 0)
                 {
                     string msg = "所有软件当前本地安装版本均已大于等于最新版本，跳过安装。";
                     _statusText.Text = msg;
-                    Write(msg);
+                    _log.Info(msg);
                     return;
                 }
                 rows = filtered;
@@ -75,7 +75,7 @@ namespace CpaManager
             if (allRows)
             {
                 string actionDesc = action == InstallerAction.Check ? "检查" : (action == InstallerAction.Download ? "下载" : "安装/更新");
-                Write(string.Format(CultureInfo.InvariantCulture, "开始批量{0}共 {1} 款安装向导软件…", actionDesc, rows.Count));
+                _log.Info(string.Format(CultureInfo.InvariantCulture, "开始批量{0}共 {1} 款安装向导软件…", actionDesc, rows.Count));
             }
 
             SoftwareTaskBatch batch = _app.CreateSoftwareBatch(PageKey, _app.InstallerProfiles, allRows);
@@ -129,11 +129,11 @@ namespace CpaManager
                 {
                     if (job.Kind == SoftwareJobKind.Check || prof.Release == null)
                     {
-                        Write(profName + "：开始检查更新…");
+                        _log.Info(profName + "：开始检查更新…");
                     }
                     else
                     {
-                        Write(profName + "：正在准备安装包…");
+                        _log.Info(profName + "：正在准备安装包…");
                     }
                 }
                 if (message.Kind == SoftwareEventKind.Started && job.Kind == SoftwareJobKind.Download)
@@ -153,14 +153,13 @@ namespace CpaManager
                 string msg = string.Format(CultureInfo.InvariantCulture, "{0}：当前本地安装版本 ({1}) 大于等于最新版本 ({2})，跳过安装。",
                     skipped.Name, ver, skipped.SelectedVersion);
                 _statusText.Text = msg;
-                Write(msg);
+                _log.Info(msg);
             }
             else if (message.Kind == SoftwareEventKind.InstallerRefresh)
             {
                 if (!_app.ProfileStore.ApplyInstaller(prof, message.Refresh, _app.IncludePrerelease))
                 {
-                    _statusText.Text = profName + "：版本目录无效，请重新检查。";
-                    Write(_statusText.Text);
+                    _statusText.Text = _log.Report(profName, new OperationFailure(FailureKind.Validation, "版本目录无效，请重新检查。"));
                     return;
                 }
                 _app.SaveCatalogs();
@@ -169,7 +168,7 @@ namespace CpaManager
                 if (job.Kind == SoftwareJobKind.Check)
                 {
                     _statusText.Text = profName + "：检查完成。";
-                    Write(_statusText.Text);
+                    _log.Info(_statusText.Text);
                 }
             }
             else if (message.Kind == SoftwareEventKind.Downloaded)
@@ -177,21 +176,22 @@ namespace CpaManager
                 InstallerDownloadResult result = message.Download;
                 prof.History = result.History;
                 UpdateRow(prof.Data);
-                Write(profName + "：安装包已就绪。");
+                _log.Info(profName + "：安装包已就绪。");
                 if (Persist(true) && result.Launch && !job.Control.IsCancelled && !job.CancelRequested &&
                     !_app.IsClosing && !string.IsNullOrEmpty(result.Path))
                 {
-                    _statusText.Text = AppTheme.SafeShellOpen(result.Path)
-                        ? profName + "：已打开安装向导。"
-                        : "打开安装器失败：" + result.Path;
-                    Write(_statusText.Text);
+                    if (DesktopActions.Open(_log, result.Path, "打开安装器失败", text => _statusText.Text = text))
+                    {
+                        _statusText.Text = profName + "：已打开安装向导。";
+                        _log.Info(_statusText.Text);
+                    }
                 }
             }
             else if (message.Kind == SoftwareEventKind.Transfer)
             {
                 _pauseBtn.Content = "⏸";
                 _pauseBtn.Visibility = Visibility.Visible;
-                if (prof.Release == null) Write(profName + "：开始下载安装包…");
+                if (prof.Release == null) _log.Info(profName + "：开始下载安装包…");
             }
             else if (message.Kind == SoftwareEventKind.Progress)
             {
@@ -199,13 +199,11 @@ namespace CpaManager
             }
             else if (message.Kind == SoftwareEventKind.Log)
             {
-                Write(message.Text);
+                _log.Info(message.Text);
             }
-            else if (message.Kind == SoftwareEventKind.Error || message.Kind == SoftwareEventKind.Cancelled)
+            else if (message.Failure != null)
             {
-                string msg = profName + "：" + message.Text;
-                _statusText.Text = msg;
-                Write(msg);
+                _statusText.Text = _log.Report(profName, message.Failure);
             }
         }
 
@@ -261,6 +259,7 @@ namespace CpaManager
             }
             var updatedProfiles = new List<Dictionary<string, object>>(snapshots.Count);
             var allErrors = new List<string>();
+            var result = new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles };
             WorkScheduler.Operations.Run(delegate
             {
                 for (int index = 0; index < snapshots.Count; index++)
@@ -269,8 +268,15 @@ namespace CpaManager
                     updatedProfiles.Add(InstallerBackend.ClearHistory(snapshots[index], out errors, catalogs[index].Records));
                     if (errors != null) allErrors.AddRange(errors);
                 }
-            }, error => allErrors.Add(error.Message),
-                () => _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors }));
+            }, failure => result.Failure = failure, delegate
+            {
+                if (allErrors.Count > 0)
+                {
+                    if (result.Failure != null) allErrors.Add(result.Failure.Message);
+                    result.Failure = new OperationFailure(FailureKind.Storage, string.Join("；", allErrors));
+                }
+                _events.Enqueue(result);
+            });
         }
 
         private void ApplyClearedHistory(Dictionary<string, object> result)
@@ -288,11 +294,11 @@ namespace CpaManager
             try
             {
                 Directory.CreateDirectory(dir);
-                if (!AppTheme.SafeShellOpen(dir)) _statusText.Text = "打开目录失败：" + dir;
+                DesktopActions.Open(_log, dir, "打开目录失败", text => _statusText.Text = text);
             }
             catch (Exception ex)
             {
-                _statusText.Text = "打开目录失败：" + ex.Message;
+                _statusText.Text = _log.Report("打开目录失败", ex);
             }
         }
 
@@ -309,16 +315,7 @@ namespace CpaManager
                     }
                     _grid.ApplyOrder();
                 }
-                if (ev.Errors != null && ev.Errors.Count > 0)
-                {
-                    string msg = "清理失败：" + string.Join("；", ev.Errors);
-                    _statusText.Text = msg;
-                    Write(msg);
-                }
-                else
-                {
-                    _statusText.Text = "下载包清理完成。";
-                }
+                _statusText.Text = ev.Failure == null ? "下载包清理完成。" : _log.Report("清理失败", ev.Failure);
                 Persist(false);
                 if (!PendingDownloads)
                 {
@@ -360,15 +357,13 @@ namespace CpaManager
                 if (changed) Persist(true);
                 if (firstScan || recordsChanged || !ev.Silent)
                 {
-                    Write(string.Format(CultureInfo.InvariantCulture, "Windows 已安装软件扫描完成，已加载 {0} 条记录。", records.Count));
+                    _log.Info(string.Format(CultureInfo.InvariantCulture, "Windows 已安装软件扫描完成，已加载 {0} 条记录。", records.Count));
                 }
             }
             else if (ev.Kind == PageEventKind.InstalledError)
             {
                 _localScanning = false;
-                string msg = "读取已安装软件失败：" + ev.Text;
-                _statusText.Text = msg;
-                Write(msg);
+                _statusText.Text = _log.Report("读取已安装软件失败", ev.Failure);
             }
         }
 
@@ -383,11 +378,6 @@ namespace CpaManager
             {
                 try { _control.Dispose(); } catch { }
             }
-        }
-
-        public void Write(string text)
-        {
-            _app.WriteLog(text);
         }
     }
 }

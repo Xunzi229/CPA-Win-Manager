@@ -23,6 +23,7 @@ namespace CpaManager
             public int Generation;
             public double? Progress;
             public string Text;
+            public OperationFailure Failure;
             public ManagerReleaseInfo Release;
             public string Stage;
         }
@@ -93,6 +94,7 @@ namespace CpaManager
         public bool IsClosing { get { return _closingInProgress; } }
 
         internal SoftwareProfileStore ProfileStore { get; private set; }
+        internal OperationLog Log { get; private set; }
         internal void UpdateSoftwareDownload(SoftwareJob job, SoftwareTaskEvent message, string name)
         {
             _logPanel.UpdateDownload(job, message, name);
@@ -121,6 +123,7 @@ namespace CpaManager
             ProfileStore = new SoftwareProfileStore(System.IO.Path.Combine(AppPaths.Root, ".release-cache"));
             ProjectProfiles = AppConfig.DefaultProfiles(AppPaths.Root);
 
+            string resetWarning = null;
             Dictionary<string, object> saved;
             try
             {
@@ -130,14 +133,12 @@ namespace CpaManager
                     System.IO.Path.Combine(AppPaths.Root, SettingsStore.LegacySettingsFilename),
                     delegate(string backup)
                     {
-                        PromptHelper.Warn(null, "配置已重置",
-                            "旧配置无法解密（可能重装过系统或更换了 Windows 用户），已备份为：\n" + backup + "\n\n将使用默认配置启动。");
+                        resetWarning = "旧配置无法解密（可能重装过系统或更换了 Windows 用户），已备份为：\n" + backup + "\n\n将使用默认配置启动。";
                     });
             }
             catch (Exception ex)
             {
-                PromptHelper.Error(null, "配置读取失败", ex.Message);
-                throw;
+                throw new InvalidOperationException("配置读取失败：" + ex.Message, ex);
             }
 
             foreach (string key in new string[] { "cli", "plus" })
@@ -168,8 +169,13 @@ namespace CpaManager
 
             object savedWorkersObj;
             saved.TryGetValue("download_workers", out savedWorkersObj);
+            OperationFailure workerSettingFailure = null;
             try { DownloadWorkers = AppConfig.ParseDownloadWorkers(savedWorkersObj, DownloadEngine.DefaultWorkers); }
-            catch { DownloadWorkers = DownloadEngine.DefaultWorkers; }
+            catch (ArgumentException error)
+            {
+                DownloadWorkers = DownloadEngine.DefaultWorkers;
+                workerSettingFailure = OperationFailure.FromException(error);
+            }
 
             TableHeightPortable = AppConfig.ClampRows(saved.ContainsKey("table_height_portable") ? saved["table_height_portable"] : null, AppConfig.DefaultPortableRows);
             TableHeightInstaller = AppConfig.ClampRows(saved.ContainsKey("table_height_installer") ? saved["table_height_installer"] : null, AppConfig.DefaultInstallerRows);
@@ -338,7 +344,14 @@ namespace CpaManager
             mainGrid.Children.Add(headerBar);
 
             // Bottom log panel
-            _logPanel = new LogPanelControl(SetLogHeight, LogHeight, AppConfig.DefaultLogLines);
+            _logPanel = new LogPanelControl(SetLogHeight, LogHeight, AppConfig.DefaultLogLines, text => DesktopActions.Copy(Log, text));
+            Log = new OperationLog("管理器", _logPanel.Write, (title, message) => PromptHelper.Error(this, title, message));
+            if (workerSettingFailure != null) Log.Report("已恢复默认下载分块数", workerSettingFailure);
+            if (resetWarning != null)
+            {
+                Log.Warn(resetWarning);
+                PromptHelper.Warn(this, "配置已重置", resetWarning);
+            }
             _logPanel.SetTaskActionHandlers(ToggleActiveTaskPause, StopActiveTask);
             _logPanel.Margin = new Thickness(16, 0, 16, 14);
             Grid.SetRow(_logPanel, 2);
@@ -536,7 +549,7 @@ namespace CpaManager
         {
             _windowSaveTimer.Stop();
             try { Save(); }
-            catch { SetManagerStatus("窗口位置保存失败，关闭时将重试。"); }
+            catch (Exception error) { SetManagerStatus(Log.Report("窗口位置保存失败，关闭时将重试", error)); }
         }
 
         private void FinishSmokeReport()
@@ -614,9 +627,10 @@ namespace CpaManager
             return new SoftwareTaskBatch(_softwareTasks, page, profiles, Releases, BuildNetworkRoute(), DownloadWorkers, allRows);
         }
 
-        public void WriteLog(string text)
+        private void SavePreference(string context)
         {
-            _logPanel.Write(text);
+            try { Save(); }
+            catch (Exception error) { Log.Report(context, error); }
         }
 
         public void ClearLog()
@@ -629,24 +643,21 @@ namespace CpaManager
             TableRowHeight = AppConfig.ClampRowHeight(height, AppConfig.DefaultRowHeight);
             _portablePage.SetRowHeight(TableRowHeight);
             _installerPage.SetRowHeight(TableRowHeight);
-            if (persist)
-            {
-                try { Save(); } catch { }
-            }
+            if (persist) SavePreference("表格行高保存失败");
         }
 
         public void SetTableHeight(string pageName, int rows)
         {
             if (pageName == "portable") TableHeightPortable = AppConfig.ClampRows(rows, AppConfig.DefaultPortableRows);
             else if (pageName == "installer") TableHeightInstaller = AppConfig.ClampRows(rows, AppConfig.DefaultInstallerRows);
-            try { Save(); } catch { }
+            SavePreference("表格高度保存失败");
         }
 
         public void SetLogHeight(int lines)
         {
             LogHeight = AppConfig.ClampLogLines(lines, AppConfig.DefaultLogLines);
             _logPanel.ApplyHeight(LogHeight);
-            try { Save(); } catch { }
+            SavePreference("日志高度保存失败");
         }
 
         public void ApplyVisibleTabs()
@@ -741,7 +752,7 @@ namespace CpaManager
                     _managerGeneration++;
                     ManagerBusy = false;
                 }
-                if (!ProfileStore.Clear()) WriteLog("部分旧版本缓存无法删除，本次运行将忽略这些文件。");
+                if (!ProfileStore.Clear()) Log.Warn("部分旧版本缓存无法删除，本次运行将忽略这些文件。");
                 _cliPage.ResetRemoteVersion();
                 _plusPage.ResetRemoteVersion();
                 _portablePage.ResetRemoteVersions();
@@ -749,6 +760,11 @@ namespace CpaManager
                 if (!ManagerBusy) SetManagerStatus("管理器版本：v" + ManagerVersion);
                 ScheduleNextManagerAutoCheck();
             }
+        }
+
+        private void ReportCacheErrors(string errors)
+        {
+            if (!string.IsNullOrEmpty(errors)) Log.Report("版本缓存写入失败，配置仍可保存", new OperationFailure(FailureKind.Storage, errors));
         }
 
         internal async void SaveCatalogs()
@@ -767,11 +783,11 @@ namespace CpaManager
                     _cacheWriteRequested = false;
                     string errors = await WorkScheduler.Operations.Run(() => ProfileStore.Flush());
                     if (!IsLoaded) return;
-                    if (errors.Length > 0) WriteLog("版本缓存写入失败，配置仍可保存：" + errors);
+                    ReportCacheErrors(errors);
                     if (ProfileStore.FinishMigration()) Save();
                 } while (_cacheWriteRequested && ProfileStore.IsDirty);
             }
-            catch (Exception error) { WriteLog("保存版本缓存或迁移配置失败：" + error.Message); }
+            catch (Exception error) { Log.Report("保存版本缓存或迁移配置失败", error); }
             finally
             {
                 _cacheWriting = false;
@@ -884,13 +900,13 @@ namespace CpaManager
             }, error => ReportManagerFailure(gen, error), control.Dispose);
         }
 
-        private void ReportManagerFailure(int generation, Exception error)
+        private void ReportManagerFailure(int generation, OperationFailure failure)
         {
             _managerEvents.Enqueue(new ManagerEvent
             {
                 Generation = generation,
-                Kind = error is DownloadCancelled ? ManagerEventKind.Cancelled : ManagerEventKind.Error,
-                Text = error.Message
+                Kind = failure.IsCancelled ? ManagerEventKind.Cancelled : ManagerEventKind.Error,
+                Failure = failure
             });
         }
 
@@ -1019,20 +1035,20 @@ namespace CpaManager
                 bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release.Tag);
                 ManagerProgressValue = 0;
                 SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release.Tag) : ""));
-                try { Save(); } catch { }
+                SavePreference("管理器版本信息保存失败");
                 ScheduleNextManagerAutoCheck();
             }
             else if (ev.Kind == ManagerEventKind.Cancelled)
             {
                 ManagerProgressValue = 0;
-                SetManagerStatus("管理器更新已取消。");
+                SetManagerStatus(Log.Report("管理器更新已取消", ev.Failure));
             }
             else if (ev.Kind == ManagerEventKind.Error)
             {
                 Releases.ManagerLastCheck = UnixNow();
                 ManagerProgressValue = 0;
-                SetManagerStatus("管理器更新失败：" + ev.Text);
-                try { Save(); } catch { }
+                SetManagerStatus(Log.Report("管理器更新失败", ev.Failure));
+                SavePreference("管理器检查时间保存失败");
                 ScheduleNextManagerAutoCheck();
             }
             else if (ev.Kind == ManagerEventKind.Ready)
@@ -1046,11 +1062,16 @@ namespace CpaManager
                     }
                     if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
                     {
-                        throw new InvalidOperationException("设置尚未保存，请处理后重试。");
+                        ManagerProgressValue = 0;
+                        SetManagerStatus("设置尚未保存，请处理后重试。");
+                        return;
                     }
                     for (int i = 0; i < _pages.Count; i++)
                     {
-                        if (!_pages[i].Persist(false)) throw new InvalidOperationException("设置保存失败，已取消更新。");
+                        if (_pages[i].Persist(false)) continue;
+                        ManagerProgressValue = 0;
+                        SetManagerStatus("设置保存失败，已取消更新。");
+                        return;
                     }
                     ManagerUpdateBackend.LaunchUpdate(AppPaths.ExecutablePath, ev.Stage);
                     _forceCloseNow = true;
@@ -1060,7 +1081,7 @@ namespace CpaManager
                 catch (Exception ex)
                 {
                     ManagerProgressValue = 0;
-                    SetManagerStatus("管理器更新失败：" + ex.Message);
+                    SetManagerStatus(Log.Report("管理器更新失败", ex));
                 }
             }
             if (_settingsWindow != null) _settingsWindow.RefreshManagerControls();
@@ -1105,7 +1126,7 @@ namespace CpaManager
 
             _closingInProgress = false;
             _windowSaveTimer.Stop();
-            if (ProfileStore.IsDirty) ProfileStore.Flush();
+            if (ProfileStore.IsDirty) ReportCacheErrors(ProfileStore.Flush());
             CaptureWindowState();
             if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
             {
@@ -1135,7 +1156,7 @@ namespace CpaManager
                 try { _pages[i].DisposeResources(); } catch { }
             }
             ToastService.Detach();
-            if (string.IsNullOrEmpty(_smokeReport) && ProfileStore.IsDirty) ProfileStore.Flush();
+            if (string.IsNullOrEmpty(_smokeReport) && ProfileStore.IsDirty) ReportCacheErrors(ProfileStore.Flush());
         }
     }
 }

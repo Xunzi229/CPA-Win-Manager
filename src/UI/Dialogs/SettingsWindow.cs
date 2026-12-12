@@ -13,6 +13,7 @@ namespace CpaManager
     public sealed class SettingsWindow : Window
     {
         private readonly MainWindow _app;
+        private readonly OperationLog _log;
         private readonly DispatcherTimer _saveTimer;
         private readonly CheckBox _proxyEnabledCheck;
         private readonly TextBox _proxyEntry;
@@ -36,6 +37,7 @@ namespace CpaManager
         public SettingsWindow(MainWindow app)
         {
             _app = app;
+            _log = app.Log.ForSource("设置");
             Title = "设置";
             Owner = app;
             ResizeMode = ResizeMode.NoResize;
@@ -305,7 +307,7 @@ namespace CpaManager
             relPageBtn.Click += delegate
             {
                 string url = ManagerUpdateBackend.Repository + (app.IncludePrerelease ? "/releases" : "/releases/latest");
-                AppTheme.SafeShellOpen(url);
+                DesktopActions.Open(_log, url, "打开发布页失败");
             };
             updBtns.Children.Add(relPageBtn);
             updContent.Children.Add(updBtns);
@@ -396,7 +398,7 @@ namespace CpaManager
             catch (Exception ex)
             {
                 _tabChecks[key].IsChecked = _app.VisibleTabs.Contains(key);
-                _noticeText.Text = ex.Message;
+                _noticeText.Text = _log.Report("页面设置保存失败", ex);
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.DangerColor);
             }
             PaintTabCard(key, true);
@@ -438,7 +440,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _noticeText.Text = ex.Message;
+                _noticeText.Text = _log.Report("设置保存失败", ex);
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.DangerColor);
                 if (!quiet)
                 {

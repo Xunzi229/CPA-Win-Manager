@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using IOPath = System.IO.Path;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -15,7 +14,7 @@ namespace CpaManager
 {
     public sealed class ProjectPage : IManagerPage
     {
-        private enum PageEventKind { Snapshot, Checked, Progress, AdminKey, Versions, Done, Cancelled, Error }
+        private enum PageEventKind { Snapshot, Checked, Progress, AdminKey, Versions, Done, Failed }
 
         private sealed class PageEvent
         {
@@ -25,6 +24,7 @@ namespace CpaManager
             public string TargetKey;
             public double? Progress;
             public string Text;
+            public OperationFailure Failure;
             public string Local;
             public string Latest;
             public bool? Running;
@@ -35,6 +35,7 @@ namespace CpaManager
         }
 
         private readonly MainWindow _app;
+        private readonly OperationLog _log;
         private readonly string _key;
         private readonly bool _smoke;
         private readonly ProjectBackendConfig _backend;
@@ -72,6 +73,7 @@ namespace CpaManager
         private bool _busy;
         private bool _downloading;
         private bool _checking;
+        private string _lastSnapshotError;
         private int _generation;
         private DownloadControl _control = new DownloadControl();
         private bool? _running;
@@ -102,6 +104,7 @@ namespace CpaManager
             _key = key;
             _smoke = smoke;
             _backend = ProjectBackends.ForKey(key);
+            _log = app.Log.ForSource(_backend.DisplayName);
 
             Dictionary<string, object> settings = _app.ProjectProfiles[key];
             string initDir = JsonUtil.GetString(settings, "directory", IOPath.Combine(AppPaths.Root, _backend.DisplayName));
@@ -335,7 +338,7 @@ namespace CpaManager
             };
             TriggerSnapshot();
 
-            Write(string.Format(CultureInfo.InvariantCulture, "[{0}] 管理页面就绪，解压目录：{1}", _backend.DisplayName, TargetDirectory()));
+            _log.Info("管理页面就绪，解压目录：" + TargetDirectory());
 
             if (!_smoke)
             {
@@ -427,7 +430,7 @@ namespace CpaManager
             _saveTimer.Start();
             UpdateButtonStates();
             TriggerSnapshot();
-            Write(string.Format(CultureInfo.InvariantCulture, "[{0}] 解压目录变更：{1}", _backend.DisplayName, TargetDirectory()));
+            _log.Info("解压目录变更：" + TargetDirectory());
         }
 
         public void ResetRemoteVersion()
@@ -459,8 +462,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _savedText.Text = "解压目录自动保存失败";
-                if (!quiet) PromptHelper.Error(_app, "保存失败", ex.Message);
+                _savedText.Text = _log.Report("解压目录保存失败", ex, !quiet);
                 return false;
             }
         }
@@ -531,16 +533,16 @@ namespace CpaManager
         private void OpenDashboard()
         {
             string url = string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/management.html", DashboardPort());
-            OpenUrl(url);
+            if (!OpenUrl(url)) return;
             string notice = "已在默认浏览器打开后台：" + url;
             if (_running != true) notice += "（提示：服务尚未启动）";
             _statusText.Text = notice;
-            Write(string.Format(CultureInfo.InvariantCulture, "[{0}] {1}", _backend.DisplayName, notice));
+            _log.Info(notice);
         }
 
         private void CopyKey()
         {
-            Clipboard.SetText(_adminKeyValue ?? "");
+            if (!DesktopActions.Copy(_log, _adminKeyValue)) return;
             _statusText.Text = "登录 Key 已复制。";
             PromptHelper.Success(_app, "已复制", "管理员登录 Key 已复制到剪贴板。");
         }
@@ -561,7 +563,7 @@ namespace CpaManager
                 }
                 catch (Exception ex)
                 {
-                    PromptHelper.Error(_app, "保存失败", ex.Message);
+                    _log.Report("保存登录 Key 失败", ex, true);
                 }
             }
         }
@@ -632,6 +634,7 @@ namespace CpaManager
                 {
                     Kind = PageEventKind.Snapshot,
                     Generation = gen,
+                    Failure = error,
                     Service = "状态检测失败，将自动重试",
                     AdminKey = "",
                     KeyError = ""
@@ -677,7 +680,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = "读取安装备份失败：" + ex.Message;
+                _statusText.Text = _log.Report("读取安装备份失败", ex);
                 return;
             }
             if (count == 0)
@@ -710,7 +713,7 @@ namespace CpaManager
                 }
                 catch (Exception ex)
                 {
-                    PromptHelper.Error(_app, "代理设置", ex.Message);
+                    _log.Report("代理设置", ex, true);
                     return;
                 }
             }
@@ -778,12 +781,7 @@ namespace CpaManager
             }, error =>
             {
                 try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
-                string sanitized = Regex.Replace(error.Message, @"(https?://)[^/@\s]+@", "$1***@");
-                _events.Enqueue(new PageEvent
-                {
-                    Kind = error is DownloadCancelled ? PageEventKind.Cancelled : PageEventKind.Error,
-                    Text = sanitized
-                });
+                _events.Enqueue(new PageEvent { Kind = PageEventKind.Failed, Failure = error });
             });
         }
 
@@ -809,6 +807,9 @@ namespace CpaManager
             {
                 if (ev.Generation == _generation)
                 {
+                    if (ev.Failure != null && ev.Failure.Message != _lastSnapshotError)
+                        _log.Report("状态检测失败，将自动重试", ev.Failure);
+                    _lastSnapshotError = ev.Failure == null ? null : ev.Failure.Message;
                     _running = ev.Running;
                     _localVersion = ev.Local;
                     _serviceText.Text = ev.Service ?? "";
@@ -846,7 +847,7 @@ namespace CpaManager
                     }
                     checksMap[ev.TargetKey] = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                     try { _app.Save(); }
-                    catch { _savedText.Text = "最新版本缓存保存失败"; }
+                    catch (Exception error) { _savedText.Text = _log.Report("最新版本缓存保存失败", error); }
                 }
                 if (ev.Generation == _generation && ev.TargetKey == TargetDirectory().ToLowerInvariant())
                 {
@@ -909,23 +910,13 @@ namespace CpaManager
                 _progressBar.Visibility = Visibility.Collapsed;
                 UpdateButtonStates();
                 _app.RefreshLogTaskControls();
-                if (ev.Kind == PageEventKind.Cancelled)
+                if (ev.Kind == PageEventKind.Failed)
                 {
-                    _statusText.Text = ev.Text ?? "任务已取消。";
-                }
-                else if (ev.Kind == PageEventKind.Error)
-                {
-                    _statusText.Text = "操作失败，请查看日志。";
-                    PromptHelper.Error(_app, _backend.DisplayName + " 操作失败", ev.Text ?? "");
+                    _statusText.Text = _log.Report(ev.Failure.IsCancelled ? null : "操作失败", ev.Failure, true);
+                    return;
                 }
             }
-            if (!string.IsNullOrEmpty(ev.Text))
-            {
-                string entry = ev.Text.TrimStart().StartsWith("[", StringComparison.Ordinal)
-                    ? ev.Text
-                    : string.Format(CultureInfo.InvariantCulture, "[{0}] {1}", _backend.DisplayName, ev.Text);
-                Write(entry);
-            }
+            _log.Info(ev.Text);
         }
 
         public void TogglePause()
@@ -958,11 +949,6 @@ namespace CpaManager
             }
         }
 
-        public void Write(string text)
-        {
-            _app.WriteLog(text);
-        }
-
         public void DisposeResources()
         {
             try { _saveTimer.Stop(); } catch { }
@@ -973,9 +959,9 @@ namespace CpaManager
             try { if (_control != null) _control.Dispose(); } catch { }
         }
 
-        private static void OpenUrl(string url)
+        private bool OpenUrl(string url)
         {
-            AppTheme.SafeShellOpen(url);
+            return DesktopActions.Open(_log, url, "打开链接失败", text => _statusText.Text = text);
         }
     }
 }

@@ -99,8 +99,7 @@ namespace CpaManager
                     if (job.Kind == SoftwareJobKind.Download)
                         job.Control.TransferProgress = progress => emit(SoftwareTaskEvent.TransferProgress(progress));
                     job.Task(emit, job.Control);
-                }, error => emit(error is DownloadCancelled
-                    ? SoftwareTaskEvent.Cancelled(error.Message) : SoftwareTaskEvent.Error(error.Message)), delegate
+                }, failure => emit(SoftwareTaskEvent.Failed(failure)), delegate
                 {
                     job.Control.Finish();
                     emit(SoftwareTaskEvent.Done);

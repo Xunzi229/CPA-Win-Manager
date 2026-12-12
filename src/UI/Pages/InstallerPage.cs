@@ -17,12 +17,12 @@ namespace CpaManager
             public PageEventKind Kind;
             public List<InstalledRecord> Records;
             public bool Silent;
-            public string Text;
+            public OperationFailure Failure;
             public List<Dictionary<string, object>> Profiles;
-            public List<string> Errors;
         }
 
         private readonly MainWindow _app;
+        private readonly OperationLog _log;
         private readonly SoftwareTasks _tasks;
         private readonly TaskEventQueue<PageEvent> _events;
         private readonly DispatcherTimer _installedPollTimer;
@@ -67,6 +67,7 @@ namespace CpaManager
         public InstallerPage(MainWindow app)
         {
             _app = app;
+            _log = app.Log.ForSource("安装向导软件");
             _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _tasks = app.SharedTasks;
 
@@ -202,7 +203,7 @@ namespace CpaManager
             _pauseBtn.Click += delegate { TogglePause(); };
             Grid.SetColumn(_pauseBtn, 1);
             progRow.Children.Add(_pauseBtn);
-            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, text => _statusText.Text = text, Write);
+            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, text => _statusText.Text = text, _log.Info);
 
             _cancelBtn = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
             _cancelBtn.Click += delegate { RequestStop(); };
@@ -210,7 +211,7 @@ namespace CpaManager
             progRow.Children.Add(_cancelBtn);
             _rootPanel.Children.Add(progRow);
 
-            Write("[安装向导软件] 管理页面已就绪。");
+            _log.Info("管理页面已就绪。");
             for (int i = 0; i < app.InstallerProfiles.Count; i++)
             {
                 UpdateRow(app.InstallerProfiles[i], true);
@@ -385,7 +386,7 @@ namespace CpaManager
                     copyRepoItem.Click += delegate
                     {
                         Dictionary<string, object> p = CurrentProfile();
-                        if (p != null) Clipboard.SetText(JsonUtil.GetString(p, "repository", ""));
+                        if (p != null) DesktopActions.Copy(_log, JsonUtil.GetString(p, "repository", ""));
                     };
                     menu.Items.Add(copyRepoItem);
 
@@ -395,7 +396,7 @@ namespace CpaManager
                         Dictionary<string, object> p = CurrentProfile();
                         if (p != null)
                         {
-                            AppTheme.SafeShellOpen(JsonUtil.GetString(p, "repository", "") + "/releases");
+                            DesktopActions.Open(_log, JsonUtil.GetString(p, "repository", "") + "/releases", "打开发布页失败");
                         }
                     };
                     menu.Items.Add(relPageItem);

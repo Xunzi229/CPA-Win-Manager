@@ -24,12 +24,12 @@ namespace CpaManager
             return _factory.StartNew(work);
         }
 
-        public void Run(Action work, Action<Exception> failed, Action finished = null)
+        public void Run(Action work, Action<OperationFailure> failed, Action finished = null)
         {
             _factory.StartNew(delegate
             {
                 try { work(); }
-                catch (Exception error) { failed(error); }
+                catch (Exception error) { failed(OperationFailure.FromException(error)); }
                 finally { if (finished != null) finished(); }
             });
         }

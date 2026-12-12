@@ -182,6 +182,9 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("SoftwareTaskBatches", TestSoftwareTaskBatches),
                 new KeyValuePair<string, Action>("TypedTaskCancellation", TestTypedTaskCancellation),
                 new KeyValuePair<string, Action>("BoundedWorkScheduler", TestBoundedWorkScheduler),
+                new KeyValuePair<string, Action>("OperationFailureClassification", TestOperationFailureClassification),
+                new KeyValuePair<string, Action>("ScopedOperationLog", TestScopedOperationLog),
+                new KeyValuePair<string, Action>("TaskFailureDelivery", TestTaskFailureDelivery),
                 new KeyValuePair<string, Action>("DispatcherEventBatches", TestDispatcherEventBatches),
                 new KeyValuePair<string, Action>("CrossPageCancellation", TestCrossPageCancellation),
                 new KeyValuePair<string, Action>("NetworkCancellation", TestNetworkCancellation),
@@ -840,6 +843,73 @@ namespace CpaManager.Tests
             Assert.IsTrue(events[0] == SoftwareEventKind.Queued && events[1] == SoftwareEventKind.Started, "queue lifecycle order");
             Assert.IsTrue(events[2] == SoftwareEventKind.Downloaded && events[3] == SoftwareEventKind.Cancelled &&
                 events[4] == SoftwareEventKind.Done, "committed result arrives before cancellation and cleanup");
+        }
+
+        private static void TestOperationFailureClassification()
+        {
+            Assert.Equal(FailureKind.Cancelled, OperationFailure.FromException(new DownloadCancelled("stop")).Kind, "download cancellation");
+            Assert.Equal(FailureKind.Cancelled, OperationFailure.FromException(new AggregateException(new TaskCanceledException())).Kind, "aggregate cancellation");
+            var mixed = new AggregateException(new TaskCanceledException(), new UnauthorizedAccessException("restricted"));
+            Assert.Equal(FailureKind.Permission, OperationFailure.FromException(mixed).Kind, "do not hide a real error behind cancellation");
+            Assert.Equal(FailureKind.Timeout, OperationFailure.FromException(new WebException("slow", WebExceptionStatus.Timeout)).Kind, "network timeout");
+            Assert.Equal(FailureKind.Network, OperationFailure.FromException(new HttpStatusException("https://example.com/", 403, "forbidden")).Kind, "HTTP response");
+            Assert.Equal(FailureKind.Storage, OperationFailure.FromException(new BackupCleanupError(2, new List<string> { "busy" })).Kind, "partial cleanup");
+            Assert.Equal(FailureKind.Validation, OperationFailure.FromException(new FormatException("invalid")).Kind, "bad input");
+            Assert.Equal(FailureKind.System, OperationFailure.FromException(new System.ComponentModel.Win32Exception(2)).Kind, "native error");
+            Assert.Equal(FailureKind.Operation, OperationFailure.FromException(new InvalidOperationException("failed")).Kind, "domain error");
+            Assert.Equal(FailureKind.Unexpected, OperationFailure.FromException(new Exception()).Kind, "fallback");
+        }
+
+        private static void TestScopedOperationLog()
+        {
+            var entries = new List<LogEntry>();
+            var notifications = new List<string>();
+            var log = new OperationLog("管理器", entries.Add, (title, message) => notifications.Add(title + "：" + message));
+            var settings = log.ForSource("设置");
+            log.Info("  ");
+            log.Info("第一行\r\n\r第二行");
+            string[] lines = entries[0].Format().Split(new[] { Environment.NewLine }, StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(2, lines.Length, "skip blank lines");
+            Assert.IsTrue(lines[0].EndsWith("[信息] [管理器] 第一行") && lines[1].EndsWith("[信息] [管理器] 第二行"), "prefix every line");
+            Assert.Equal(lines[0].Substring(0, 8), lines[1].Substring(0, 8), "single timestamp per record");
+            string status = settings.Report("保存失败", new InvalidOperationException("无法保存", new IOException("file locked")));
+            Assert.Equal("保存失败：无法保存", status, "short status keeps outer context");
+            Assert.IsTrue(entries[1].Format().Contains("[错误] [设置] [文件] 保存失败：无法保存（原因：file locked）"), "log includes root cause");
+            settings.Report("配置", new ArgumentException("格式无效"));
+            Assert.Equal(LogLevel.Warning, entries[2].Level, "validation is a warning");
+            settings.Report(null, new OperationCanceledException("cancel"), true);
+            Assert.Equal(LogLevel.Info, entries[3].Level, "cancellation is informational");
+            Assert.Equal(0, notifications.Count, "silent save and cancellation never notify");
+            settings.Report("保存失败", new UnauthorizedAccessException("denied"), true);
+            Assert.Equal(1, notifications.Count, "single explicit notification");
+            Assert.Equal("设置 保存失败：denied", notifications[0], "scoped notification");
+            Assert.Equal(5, entries.Count, "each report logs once");
+            string missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "missing.exe");
+            Assert.IsFalse(DesktopActions.Open(log, missing, "打开失败", text => status = text), "missing file not launched");
+            Assert.IsTrue(status.Contains(missing) && entries[5].Category == FailureKind.Storage && notifications.Count == 1, "inline shell failure");
+        }
+
+        private static void TestTaskFailureDelivery()
+        {
+            var tasks = new SoftwareTasks(1);
+            var messages = new List<SoftwareTaskEvent>();
+            int done = 0;
+            Action<SoftwareJob, SoftwareTaskEvent> receive = delegate(SoftwareJob job, SoftwareTaskEvent message)
+            {
+                if (message.Failure != null) messages.Add(message);
+                if (message.Kind == SoftwareEventKind.Done) done++;
+            };
+            tasks.Submit("custom", "failed", SoftwareJobKind.Check, delegate
+            {
+                throw new InvalidOperationException("检查失败", new WebException("offline"));
+            }, receive);
+            tasks.Submit("custom", "cancelled", SoftwareJobKind.Check, delegate { throw new OperationCanceledException(); }, receive);
+            DrainSoftwareTasks(tasks);
+            Assert.Equal(2, done, "error and cancellation both release their slot");
+            Assert.Equal(2, messages.Count, "one failure event per job");
+            Assert.IsTrue(messages[0].Kind == SoftwareEventKind.Error && messages[0].Failure.Kind == FailureKind.Network, "typed worker failure reaches UI");
+            Assert.Equal("检查失败", messages[0].Text, "preserve software event message");
+            Assert.IsTrue(messages[1].Kind == SoftwareEventKind.Cancelled && messages[1].Failure.IsCancelled, "standard cancellation maps to cancelled");
         }
 
         private static void TestBoundedWorkScheduler()

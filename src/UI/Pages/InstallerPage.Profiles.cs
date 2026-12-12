@@ -15,13 +15,13 @@ namespace CpaManager
             bool isFirst = !_localScanned;
             if (!silent || isFirst)
             {
-                Write("正在扫描 Windows 已安装软件记录…");
+                _log.Info("正在扫描 Windows 已安装软件记录…");
             }
             WorkScheduler.Scans.Run(delegate
             {
                 List<InstalledRecord> records = InstalledSoftware.ScanInstalled();
                 _events.Enqueue(new PageEvent { Kind = PageEventKind.Installed, Records = records, Silent = silent });
-            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.InstalledError, Text = error.Message }));
+            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.InstalledError, Failure = error }));
         }
 
         private void AssociateInstalled()
@@ -57,7 +57,7 @@ namespace CpaManager
             UpdateRow(prof);
             string msg = JsonUtil.GetString(prof, "name", "") + "：已关联 " + record.Name;
             _statusText.Text = msg;
-            Write(msg);
+            _log.Info(msg);
             return true;
         }
 
@@ -77,7 +77,7 @@ namespace CpaManager
             UpdateRow(prof);
             string name = JsonUtil.GetString(prof, "name", "");
             _statusText.Text = name + "：已取消关联，需要时可重新手动关联。";
-            Write(name + "：已取消关联。");
+            _log.Info(name + "：已取消关联。");
         }
 
         private void OpenInstalledFolder()
@@ -90,7 +90,7 @@ namespace CpaManager
                 _statusText.Text = "未找到安装目录，请刷新本地版本或手动关联已安装软件。";
                 return;
             }
-            if (!AppTheme.SafeShellOpen(dir)) _statusText.Text = "打开安装目录失败：" + dir;
+            DesktopActions.Open(_log, dir, "打开安装目录失败", text => _statusText.Text = text);
         }
 
         private void CopyInstalledFolder()
@@ -103,7 +103,7 @@ namespace CpaManager
                 _statusText.Text = "系统记录中未提供安装目录。";
                 return;
             }
-            Clipboard.SetText(dir);
+            if (!DesktopActions.Copy(_log, dir)) return;
             _statusText.Text = "安装目录已复制：" + dir;
         }
 
@@ -133,7 +133,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = "卸载失败：" + ex.Message;
+                _statusText.Text = _log.Report("卸载失败", ex);
             }
         }
 
@@ -151,7 +151,7 @@ namespace CpaManager
             if (Busy || RowPending(rowId) || prof == null || JsonUtil.GetString(prof, "id", "") != rowId) return false;
             string repo;
             try { repo = RepositoryUtil.Normalize(value); }
-            catch (Exception ex) { _statusText.Text = ex.Message; return false; }
+            catch (Exception ex) { _statusText.Text = _log.Report("软件源校验失败", ex); return false; }
 
             if (SoftwareProfiles.FindByRepository(_app.InstallerProfiles, repo, prof) != null)
             {
@@ -205,7 +205,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = "保存失败：" + ex.Message;
+                _statusText.Text = _log.Report("配置保存失败", ex, !quiet);
                 return false;
             }
         }
@@ -342,7 +342,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = ex.Message;
+                _statusText.Text = _log.Report("软件源校验失败", ex);
                 return false;
             }
             Dictionary<string, object> prof = SoftwareProfiles.FindByRepository(_app.InstallerProfiles, repo);

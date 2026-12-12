@@ -33,7 +33,7 @@ namespace CpaManager
         public string PauseButtonText { get { return _pauseTaskButton.Content != null ? _pauseTaskButton.Content.ToString() : ""; } }
         public bool StopButtonVisible { get { return _stopTaskButton.Visibility == Visibility.Visible; } }
 
-        public LogPanelControl(Action<int> saveHeight, int initialLines, int defaultLines)
+        public LogPanelControl(Action<int> saveHeight, int initialLines, int defaultLines, Action<string> copySelection = null)
         {
             _saveHeight = saveHeight;
             _defaultLines = AppConfig.ClampLogLines(defaultLines, AppConfig.DefaultLogLines);
@@ -162,7 +162,7 @@ namespace CpaManager
             _dragBar.MouseMove += OnBarMove;
             _dragBar.MouseLeftButtonUp += OnBarUp;
 
-            ContextMenu sharedMenu = BuildContextMenu();
+            ContextMenu sharedMenu = BuildContextMenu(copySelection);
             _logBox.ContextMenu = sharedMenu;
             _dragBar.ContextMenu = sharedMenu;
             title.ContextMenu = sharedMenu;
@@ -249,22 +249,11 @@ namespace CpaManager
             if (_saveHeight != null) _saveHeight(target);
         }
 
-        public void Write(string text)
+        internal void Write(LogEntry entry)
         {
-            if (string.IsNullOrEmpty(text)) return;
-            string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-            string stamp = DateTime.Now.ToString("HH:mm:ss ", CultureInfo.InvariantCulture);
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string line = lines[i].Trim();
-                if (string.IsNullOrEmpty(line)) continue;
-                bool hasStamp = line.Length >= 9 && line[2] == ':' && line[5] == ':' && line[8] == ' ';
-                sb.Append(hasStamp ? line : (stamp + line));
-                sb.Append(Environment.NewLine);
-            }
-            if (sb.Length == 0) return;
-            _logBox.AppendText(sb.ToString());
+            string text = entry.Format();
+            if (text.Length == 0) return;
+            _logBox.AppendText(text);
             if (_logBox.LineCount > 2200)
             {
                 string full = _logBox.Text;
@@ -327,7 +316,7 @@ namespace CpaManager
             if (_saveHeight != null) _saveHeight(_currentLines);
         }
 
-        private ContextMenu BuildContextMenu()
+        private ContextMenu BuildContextMenu(Action<string> copySelection)
         {
             ContextMenu menu = new ContextMenu();
             MenuItem copyItem = new MenuItem { Header = "复制选中内容" };
@@ -335,7 +324,8 @@ namespace CpaManager
             {
                 if (!string.IsNullOrEmpty(_logBox.SelectedText))
                 {
-                    Clipboard.SetText(_logBox.SelectedText);
+                    if (copySelection != null) copySelection(_logBox.SelectedText);
+                    else _logBox.Copy();
                 }
             };
             MenuItem clearItem = new MenuItem { Header = "清空日志" };

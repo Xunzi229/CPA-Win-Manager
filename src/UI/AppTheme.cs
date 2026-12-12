@@ -1,7 +1,6 @@
 // Hallmark · theme: Dose (3/3, seed cpa-unified-manager-windows-b8c7·72f91af7·2026-12-02·r0) · scope: app · redesign: restyle · v2.0.0
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Windows;
 using System.Windows.Markup;
 using System.Windows.Media;
@@ -70,35 +69,6 @@ namespace CpaManager
             if (element == null || string.IsNullOrEmpty(key) || Application.Current == null) return;
             object style = Application.Current.TryFindResource(key);
             if (style is Style) element.Style = (Style)style;
-        }
-
-        public static bool SafeShellOpen(string target)
-        {
-            if (string.IsNullOrWhiteSpace(target)) return false;
-            string trimmed = target.Trim();
-            Uri uri;
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out uri))
-            {
-                if (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-                {
-                    try
-                    {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
-                        return true;
-                    }
-                    catch { return false; }
-                }
-            }
-            if (File.Exists(trimmed) || Directory.Exists(trimmed))
-            {
-                try
-                {
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(trimmed) { UseShellExecute = true });
-                    return true;
-                }
-                catch { return false; }
-            }
-            return false;
         }
 
         private const string ThemeXaml = @"

@@ -10,7 +10,6 @@ namespace CpaManager
         public static int Main(string[] args)
         {
             try { AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false); } catch { }
-            HttpEngine.InitializeSecurity();
 
             string smokeReport = null;
             int? waitForPid = null;
@@ -30,42 +29,37 @@ namespace CpaManager
                 }
             }
 
-            if (waitForPid.HasValue)
+            try
             {
-                try
-                {
-                    Elevation.WaitForPreviousManager(waitForPid.Value, 120);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(ex.Message, SingleInstance.WindowTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return 1;
-                }
-            }
+                HttpEngine.InitializeSecurity();
+                if (waitForPid.HasValue) Elevation.WaitForPreviousManager(waitForPid.Value, 120);
+                if (!string.IsNullOrEmpty(smokeReport)) return RunWindow(smokeReport);
 
-            if (!string.IsNullOrEmpty(smokeReport))
-            {
-                Application app = new Application();
-                app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-                AppTheme.ApplyToApplication(app);
-                MainWindow win = new MainWindow(smokeReport);
-                return app.Run(win);
-            }
-
-            string executable = AppPaths.ExecutablePath;
-            using (SingleInstance instance = new SingleInstance(executable))
-            {
-                if (!instance.IsFirst)
+                string executable = AppPaths.ExecutablePath;
+                using (SingleInstance instance = new SingleInstance(executable))
                 {
-                    SingleInstance.FocusExistingWindow(executable, 5.0);
-                    return 0;
+                    if (!instance.IsFirst)
+                    {
+                        SingleInstance.FocusExistingWindow(executable, 5.0);
+                        return 0;
+                    }
+                    return RunWindow(null);
                 }
-                Application app = new Application();
-                app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-                AppTheme.ApplyToApplication(app);
-                MainWindow win = new MainWindow(null);
-                return app.Run(win);
             }
+            catch (Exception error)
+            {
+                var log = new OperationLog(SingleInstance.WindowTitle, entry => Console.Error.Write(entry.Format()),
+                    (title, message) => MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Error));
+                log.Report("程序无法继续运行", error, string.IsNullOrEmpty(smokeReport));
+                return 1;
+            }
+        }
+
+        private static int RunWindow(string smokeReport)
+        {
+            var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+            AppTheme.ApplyToApplication(app);
+            return app.Run(new MainWindow(smokeReport));
         }
     }
 }

@@ -15,6 +15,7 @@ namespace CpaManager
     {
         public readonly SoftwareEventKind Kind;
         public readonly string Text;
+        public OperationFailure Failure { get; private set; }
         public double? Percent { get; private set; }
         public DownloadProgress Bytes { get; private set; }
         public ReleaseCatalog Catalog { get; private set; }
@@ -35,8 +36,16 @@ namespace CpaManager
         public static readonly SoftwareTaskEvent Done = new SoftwareTaskEvent(SoftwareEventKind.Done);
 
         public static SoftwareTaskEvent Log(string text) { return new SoftwareTaskEvent(SoftwareEventKind.Log, text); }
-        public static SoftwareTaskEvent Error(string text) { return new SoftwareTaskEvent(SoftwareEventKind.Error, text); }
-        public static SoftwareTaskEvent Cancelled(string text) { return new SoftwareTaskEvent(SoftwareEventKind.Cancelled, text); }
+        public static SoftwareTaskEvent Failed(OperationFailure failure)
+        {
+            SoftwareEventKind kind = failure.IsCancelled ? SoftwareEventKind.Cancelled : SoftwareEventKind.Error;
+            return new SoftwareTaskEvent(kind, failure.Message) { Failure = failure };
+        }
+
+        public static SoftwareTaskEvent Cancelled(string text)
+        {
+            return Failed(new OperationFailure(FailureKind.Cancelled, text));
+        }
         public static SoftwareTaskEvent StaleRelease(string text) { return new SoftwareTaskEvent(SoftwareEventKind.StaleRelease, text); }
 
         public static SoftwareTaskEvent Progress(double? percent, string text)

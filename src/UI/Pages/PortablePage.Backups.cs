@@ -27,6 +27,7 @@ namespace CpaManager
             WorkScheduler.Scans.Run(delegate
             {
                 Dictionary<string, string> labels = new Dictionary<string, string>(StringComparer.Ordinal);
+                var warnings = new List<string>();
                 bool any = false;
                 HashSet<string> scannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < snapshot.Count; i++)
@@ -56,12 +57,16 @@ namespace CpaManager
                                 }
                             }
                         }
-                        catch { }
+                        catch (Exception error) { warnings.Add(dir + "：" + error.Message); }
                     }
                     labels[id] = text;
                 }
-                _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, BackupLabels = labels, AnyBackup = any });
-            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, Text = error.Message }));
+                _events.Enqueue(new PageEvent
+                {
+                    Kind = PageEventKind.Backups, Token = gen, BackupLabels = labels, AnyBackup = any,
+                    Text = warnings.Count > 0 ? "部分备份目录扫描失败：" + string.Join("；", warnings) : null
+                });
+            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, Failure = error }));
         }
 
         private static List<string> RowBackups(string directory, string repository, bool? legacyOnly, out bool legacy)
@@ -103,7 +108,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                SetStatus("读取安装备份失败：" + ex.Message);
+                SetStatus(_log.Report("读取安装备份失败", ex));
                 return;
             }
             if (backups.Count == 0)
@@ -159,7 +164,7 @@ namespace CpaManager
             try { planned = CollectAllBackups(); }
             catch (Exception ex)
             {
-                SetStatus("读取安装备份失败：" + ex.Message);
+                SetStatus(_log.Report("读取安装备份失败", ex));
                 return;
             }
             if (planned.Count == 0)

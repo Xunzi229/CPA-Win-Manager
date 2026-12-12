@@ -15,7 +15,7 @@ namespace CpaManager
             public string Version;
         }
 
-        private enum PageEventKind { Backups, Progress, Cancelled, Error, Done }
+        private enum PageEventKind { Backups, Progress, Failed, Done }
 
         private sealed class PageEvent
         {
@@ -23,11 +23,13 @@ namespace CpaManager
             public int Token;
             public double? Progress;
             public string Text;
+            public OperationFailure Failure;
             public Dictionary<string, string> BackupLabels;
             public bool AnyBackup;
         }
 
         private readonly MainWindow _app;
+        private readonly OperationLog _log;
         private readonly string _root;
         private readonly SoftwareTasks _tasks;
         private readonly ReleaseCache _cache;
@@ -105,6 +107,7 @@ namespace CpaManager
         public PortablePage(MainWindow app, string root)
         {
             _app = app;
+            _log = app.Log.ForSource("免安装软件");
             _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _root = root;
             _tasks = app.SharedTasks;
@@ -314,7 +317,7 @@ namespace CpaManager
             _pauseBtn.Click += delegate { TogglePause(); };
             Grid.SetColumn(_pauseBtn, 1);
             progRow.Children.Add(_pauseBtn);
-            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, SetStatus, Write);
+            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, SetStatus, _log.Info);
 
             _cancelBtn = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
             _cancelBtn.Click += delegate { RequestStop(); };
@@ -324,7 +327,7 @@ namespace CpaManager
 
             RefreshNames();
             RefreshBackupCacheAsync();
-            Write("[免安装软件] 管理页面已就绪。");
+            _log.Info("管理页面已就绪。");
             _loadingProfile = false;
         }
 

@@ -13,6 +13,7 @@ namespace CpaManager
 {
     public sealed class SoftwareLibraryWindow : Window
     {
+        private readonly OperationLog _log;
         private readonly Func<CatalogEntry, Window, bool> _addFunc;
         private readonly Func<string, bool> _containsFunc;
         private readonly Func<bool> _allowedFunc;
@@ -41,13 +42,14 @@ namespace CpaManager
         private readonly DataGrid _grid;
 
         public SoftwareLibraryWindow(
-            Window owner,
+            MainWindow owner,
             Func<CatalogEntry, Window, bool> addFunc,
             Func<string, bool> containsFunc,
             Func<bool> allowedFunc,
             Func<NetworkRoute> routeProvider,
             bool portable)
         {
+            _log = owner.Log.ForSource("软件库");
             _addFunc = addFunc;
             _containsFunc = containsFunc;
             _allowedFunc = allowedFunc;
@@ -436,7 +438,7 @@ namespace CpaManager
             catch (DownloadCancelled) { }
             catch (Exception error)
             {
-                if (token == _searchToken) _statusText.Text = "GitHub 搜索失败：" + error.Message;
+                if (token == _searchToken) _statusText.Text = _log.Report("GitHub 搜索失败", error);
             }
             finally
             {
@@ -481,9 +483,9 @@ namespace CpaManager
             }
         }
 
-        private static void OpenBrowser(string url)
+        private void OpenBrowser(string url)
         {
-            AppTheme.SafeShellOpen(url);
+            DesktopActions.Open(_log, url, "打开项目页面失败", text => _statusText.Text = text);
         }
     }
 }
