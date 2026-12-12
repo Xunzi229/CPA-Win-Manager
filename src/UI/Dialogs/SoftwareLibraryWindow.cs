@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -28,7 +27,7 @@ namespace CpaManager
         private Dictionary<string, CatalogEntry> _byId = new Dictionary<string, CatalogEntry>(StringComparer.Ordinal);
 
         private int _searchToken = 0;
-        private bool _searchRunning = false;
+        private DownloadControl _searchControl;
         private KeyValuePair<string, int>? _pendingSearch = null;
         private readonly DispatcherTimer _debounceTimer;
 
@@ -208,11 +207,7 @@ namespace CpaManager
             {
                 if (e.Key == Key.Escape) { Close(); e.Handled = true; }
             };
-            Closed += delegate
-            {
-                _searchToken++;
-                _debounceTimer.Stop();
-            };
+            Closed += delegate { CancelSearch(); };
             Loaded += delegate { _queryBox.Focus(); };
 
             Populate();
@@ -362,11 +357,17 @@ namespace CpaManager
             OnSelectionChanged();
         }
 
-        private void SearchChanged(bool immediate)
+        private void CancelSearch()
         {
             _searchToken++;
             _pendingSearch = null;
             _debounceTimer.Stop();
+            if (_searchControl != null) _searchControl.RequestCancel();
+        }
+
+        private void SearchChanged(bool immediate)
+        {
+            CancelSearch();
             bool gh = _githubCheck.IsChecked == true;
             _categoryBox.IsEnabled = !gh;
             string q = (_queryBox.Text ?? "").Trim();
@@ -395,8 +396,7 @@ namespace CpaManager
             }
             else
             {
-                _pendingSearch = new KeyValuePair<string, int>(q, token);
-                _debounceTimer.Tag = _pendingSearch;
+                _debounceTimer.Tag = new KeyValuePair<string, int>(q, token);
                 _debounceTimer.Start();
             }
         }
@@ -412,55 +412,43 @@ namespace CpaManager
             }
         }
 
-        private void StartSearch(string query, int token)
+        private async void StartSearch(string query, int token)
         {
             if (token != _searchToken) return;
-            if (_searchRunning)
+            if (_searchControl != null)
             {
                 _pendingSearch = new KeyValuePair<string, int>(query, token);
                 return;
             }
-            _searchRunning = true;
-            NetworkRoute route = _routeProvider();
-            Thread t = new Thread(delegate()
+            _searchControl = new DownloadControl();
+            try
             {
-                SearchResult res = null;
-                string err = null;
-                try
+                NetworkRoute route = _routeProvider().WithControl(_searchControl);
+                SearchResult result = await WorkScheduler.Operations.Run(() => GitHubBackend.SearchRepositories(query, route));
+                if (token == _searchToken && _githubCheck.IsChecked == true)
                 {
-                    res = GitHubBackend.SearchRepositories(query, route);
+                    _searchCache[query] = result;
+                    _remoteEntries = result.Entries;
+                    _remoteTotal = result.TotalCount;
+                    Populate();
                 }
-                catch (Exception ex)
+            }
+            catch (DownloadCancelled) { }
+            catch (Exception error)
+            {
+                if (token == _searchToken) _statusText.Text = "GitHub 搜索失败：" + error.Message;
+            }
+            finally
+            {
+                _searchControl.Dispose();
+                _searchControl = null;
+                if (_pendingSearch.HasValue)
                 {
-                    err = ex.Message;
+                    KeyValuePair<string, int> next = _pendingSearch.Value;
+                    _pendingSearch = null;
+                    StartSearch(next.Key, next.Value);
                 }
-                Dispatcher.BeginInvoke(new Action(delegate()
-                {
-                    _searchRunning = false;
-                    if (token == _searchToken && _githubCheck.IsChecked == true)
-                    {
-                        if (!string.IsNullOrEmpty(err))
-                        {
-                            _statusText.Text = "GitHub 搜索失败：" + err;
-                        }
-                        else if (res != null)
-                        {
-                            _searchCache[query] = res;
-                            _remoteEntries = res.Entries;
-                            _remoteTotal = res.TotalCount;
-                            Populate();
-                        }
-                    }
-                    if (_pendingSearch.HasValue)
-                    {
-                        KeyValuePair<string, int> next = _pendingSearch.Value;
-                        _pendingSearch = null;
-                        StartSearch(next.Key, next.Value);
-                    }
-                }));
-            });
-            t.IsBackground = true;
-            t.Start();
+            }
         }
 
         private void OnSelectionChanged()

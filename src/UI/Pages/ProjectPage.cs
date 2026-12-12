@@ -1,12 +1,10 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using IOPath = System.IO.Path;
 using System.Text.RegularExpressions;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -41,10 +39,9 @@ namespace CpaManager
         private readonly bool _smoke;
         private readonly ProjectBackendConfig _backend;
         private readonly VersionCache _versionCache = new VersionCache();
-        private readonly ConcurrentQueue<PageEvent> _events = new ConcurrentQueue<PageEvent>();
+        private readonly TaskEventQueue<PageEvent> _events;
         private readonly HashSet<string> _staleRefreshAttempts = new HashSet<string>(StringComparer.Ordinal);
         private readonly DispatcherTimer _saveTimer;
-        private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _refreshTimer;
         private readonly DispatcherTimer _dailyTimer;
         private DispatcherTimer _dailyRetryTimer;
@@ -91,7 +88,7 @@ namespace CpaManager
         public bool Busy { get { return _busy; } }
         public bool Checking { get { return _checking; } }
         public bool PendingDownloads { get { return false; } }
-        public bool CanPause { get { return _busy && _downloading && _pauseBtn.Visibility == Visibility.Visible && _control.Phase != "committing"; } }
+        public bool CanPause { get { return _busy && _downloading && _pauseBtn.Visibility == Visibility.Visible && _control.CanPause; } }
         public bool IsPaused { get { return _control.IsPaused; } }
         public bool CanCancel { get { return _busy && _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _root; } }
@@ -101,6 +98,7 @@ namespace CpaManager
         public ProjectPage(MainWindow app, string key, bool smoke)
         {
             _app = app;
+            _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _key = key;
             _smoke = smoke;
             _backend = ProjectBackends.ForKey(key);
@@ -323,10 +321,6 @@ namespace CpaManager
             stack.Children.Add(progRow);
 
             UpdateButtonStates();
-
-            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
-            _pollTimer.Tick += delegate { PollEvents(); };
-            _pollTimer.Start();
 
             _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
             _refreshTimer.Tick += delegate
@@ -633,32 +627,15 @@ namespace CpaManager
             _checking = true;
             int gen = _generation;
             string target = TargetDirectory();
-            Thread t = new Thread(delegate()
-            {
-                try
+            WorkScheduler.Scans.Run(() => _events.Enqueue(CaptureSnapshot(target, gen)),
+                error => _events.Enqueue(new PageEvent
                 {
-                    _events.Enqueue(CaptureSnapshot(target, gen));
-                }
-                catch
-                {
-                    _events.Enqueue(new PageEvent
-                    {
-                        Kind = PageEventKind.Snapshot,
-                        Generation = gen,
-                        Running = null,
-                        Service = "状态检测失败，将自动重试",
-                        Local = null,
-                        AdminKey = "",
-                        KeyError = ""
-                    });
-                }
-                finally
-                {
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Checked, Generation = gen });
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                    Kind = PageEventKind.Snapshot,
+                    Generation = gen,
+                    Service = "状态检测失败，将自动重试",
+                    AdminKey = "",
+                    KeyError = ""
+                }), () => _events.Enqueue(new PageEvent { Kind = PageEventKind.Checked, Generation = gen }));
         }
 
         private void DailyCheck()
@@ -755,207 +732,199 @@ namespace CpaManager
             ReleaseSession session = _app.Releases.Current;
             int workers = _app.DownloadWorkers;
 
-            Thread t = new Thread(delegate()
+            WorkScheduler.Operations.Run(delegate
             {
-                try
+                control.CheckCancel();
+                Action<double?, string> report = delegate(double? val, string text)
                 {
-                    Action<double?, string> report = delegate(double? val, string text)
-                    {
-                        _events.Enqueue(new PageEvent { Kind = PageEventKind.Progress, Progress = val, Text = text });
-                    };
-                    if (action == "start" || action == "stop" || action == "restart")
-                    {
-                        ProjectBackends.ControlServer(_backend, action, report, target);
-                    }
-                    else if (action == "clear_backups")
-                    {
-                        BackupManager.ClearBackups(target, "project", report, null, null, false, null);
-                    }
-                    else if (action == "reset_key" && _key == "plus")
-                    {
-                        report(null, "正在重置管理员登录 Key…");
-                        string newKey = ProjectBackends.ResetAdminKey(target, report);
-                        _events.Enqueue(new PageEvent { Kind = PageEventKind.AdminKey, Generation = generation, Text = newKey });
-                        report(100, "管理员密码重置成功，新 Key 已加密保存，可点击“复制 Key”使用。");
-                    }
-                    else
-                    {
-                        if (action == "install") Directory.CreateDirectory(target);
-                        ProjectBackends.Update(_backend, route, report, action == "check", target,
-                            delegate(string local, string latest)
-                            {
-                                _events.Enqueue(new PageEvent
-                                {
-                                    Kind = PageEventKind.Versions,
-                                    Generation = generation,
-                                    Session = session,
-                                    TargetKey = target.ToLowerInvariant(),
-                                    Local = local,
-                                    Latest = latest
-                                });
-                            }, session.IncludePrerelease, workers, control);
-                    }
-                    _events.Enqueue(CaptureSnapshot(target, generation));
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Done });
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Progress, Progress = val, Text = text });
+                };
+                if (action == "start" || action == "stop" || action == "restart")
+                {
+                    control.BeginCommit();
+                    ProjectBackends.ControlServer(_backend, action, report, target);
                 }
-                catch (DownloadCancelled cex)
+                else if (action == "clear_backups")
                 {
-                    try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cancelled, Text = cex.Message });
+                    BackupManager.ClearBackups(target, "project", report, control, null, false, null);
                 }
-                catch (Exception ex)
+                else if (action == "reset_key" && _key == "plus")
                 {
-                    try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
-                    string sanitized = Regex.Replace(ex.Message, @"(https?://)[^/@\s]+@", "$1***@");
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Error, Text = sanitized });
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
-        }
-
-        private void PollEvents()
-        {
-            PageEvent ev;
-            while (_events.TryDequeue(out ev))
-            {
-                if (ev.Kind == PageEventKind.Checked)
-                {
-                    _checking = false;
-                    continue;
-                }
-                if (ev.Kind == PageEventKind.AdminKey)
-                {
-                    if (ev.Generation == _generation)
-                    {
-                        _adminKeyValue = ev.Text ?? "";
-                        if (_adminKeyBox != null) _adminKeyBox.Text = _adminKeyValue;
-                        if (_keyNoticeText != null) _keyNoticeText.Text = "";
-                        UpdateButtonStates();
-                    }
-                    continue;
-                }
-                if (ev.Kind == PageEventKind.Snapshot)
-                {
-                    if (ev.Generation == _generation)
-                    {
-                        _running = ev.Running;
-                        _localVersion = ev.Local;
-                        _serviceText.Text = ev.Service ?? "";
-                        if (_running == true) _serviceText.Foreground = AppTheme.Brush(AppTheme.SuccessColor);
-                        else if (_running == false) _serviceText.Foreground = AppTheme.Brush(AppTheme.DangerTextColor);
-                        else _serviceText.Foreground = AppTheme.Brush(AppTheme.TextMutedColor);
-                        _versionsText.Text = string.Format(CultureInfo.InvariantCulture, "本地版本：{0}  {1}", _localVersion ?? "未安装或无法识别", RemoteLabel());
-                        _adminKeyValue = ev.AdminKey ?? "";
-                        if (_adminKeyBox != null) _adminKeyBox.Text = _adminKeyValue;
-                        if (_key == "plus" && _keyNoticeText != null) _keyNoticeText.Text = ev.KeyError ?? "";
-                        if (!string.IsNullOrEmpty(ev.BackupText)) _backupButtonText = ev.BackupText;
-                        UpdateButtonStates();
-                        RefreshStaleCache();
-                    }
-                    continue;
-                }
-                if (ev.Kind == PageEventKind.Versions)
-                {
-                    if (ev.Session != _app.Releases.Current) continue;
-                    if (!string.IsNullOrEmpty(ev.Latest))
-                    {
-                        Dictionary<string, object> settings = _app.ProjectProfiles[_key];
-                        Dictionary<string, object> latestMap = JsonUtil.GetDict(settings, "latest");
-                        if (latestMap == null)
-                        {
-                            latestMap = new Dictionary<string, object>(StringComparer.Ordinal);
-                            settings["latest"] = latestMap;
-                        }
-                        latestMap[ev.TargetKey] = ev.Latest;
-                        Dictionary<string, object> checksMap = JsonUtil.GetDict(settings, "checks");
-                        if (checksMap == null)
-                        {
-                            checksMap = new Dictionary<string, object>(StringComparer.Ordinal);
-                            settings["checks"] = checksMap;
-                        }
-                        checksMap[ev.TargetKey] = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                        try { _app.Save(); }
-                        catch { _savedText.Text = "最新版本缓存保存失败"; }
-                    }
-                    if (ev.Generation == _generation && ev.TargetKey == TargetDirectory().ToLowerInvariant())
-                    {
-                        _localVersion = ev.Local;
-                        if (!string.IsNullOrEmpty(ev.Latest))
-                        {
-                            _remoteVersion = ev.Latest;
-                            _remoteCached = false;
-                        }
-                        string remoteText = !string.IsNullOrEmpty(ev.Latest) ? RemoteLabel() : "最新版本：检查中…";
-                        _versionsText.Text = string.Format(CultureInfo.InvariantCulture, "本地版本：{0}  {1}", _localVersion ?? "未安装或无法识别", remoteText);
-                        UpdateBadge();
-                        UpdateButtonStates();
-                    }
-                    continue;
-                }
-                if (ev.Kind == PageEventKind.Progress)
-                {
-                    string msg = ev.Text ?? "";
-                    if (_control.IsCancelled || _control.IsPaused) continue;
-                    bool isTransferMsg = msg.StartsWith("准备下载", StringComparison.Ordinal) ||
-                                         msg.StartsWith("正在下载", StringComparison.Ordinal) ||
-                                         msg.StartsWith("下载：", StringComparison.Ordinal) ||
-                                         msg.StartsWith("使用 ", StringComparison.Ordinal);
-                    if (isTransferMsg && _control.Phase != "committing" && (!ev.Progress.HasValue || ev.Progress.Value < 72.0))
-                    {
-                        _downloading = true;
-                        _pauseBtn.Visibility = Visibility.Visible;
-                    }
-                    else if (_control.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 72.0))
-                    {
-                        _downloading = false;
-                        _pauseBtn.Visibility = Visibility.Collapsed;
-                    }
-                    _statusText.Text = msg;
-                    _progressBar.Visibility = Visibility.Visible;
-                    if (!ev.Progress.HasValue)
-                    {
-                        _progressBar.IsIndeterminate = true;
-                    }
-                    else
-                    {
-                        _progressBar.IsIndeterminate = false;
-                        _progressBar.Value = ev.Progress.Value;
-                    }
-                    if (msg.StartsWith("正在下载", StringComparison.Ordinal) || msg.StartsWith("下载：", StringComparison.Ordinal))
-                    {
-                        double now = _mono.Elapsed.TotalSeconds;
-                        if (now - _lastDownloadLogSec < 2.0) continue;
-                        _lastDownloadLogSec = now;
-                    }
+                    control.BeginCommit();
+                    report(null, "正在重置管理员登录 Key…");
+                    string newKey = ProjectBackends.ResetAdminKey(target, report);
+                    _events.Enqueue(new PageEvent { Kind = PageEventKind.AdminKey, Generation = generation, Text = newKey });
+                    report(100, "管理员密码重置成功，新 Key 已加密保存，可点击“复制 Key”使用。");
                 }
                 else
                 {
-                    _busy = false;
+                    if (action == "install") Directory.CreateDirectory(target);
+                    ProjectBackends.Update(_backend, route, report, action == "check", target,
+                        delegate(string local, string latest)
+                        {
+                            _events.Enqueue(new PageEvent
+                            {
+                                Kind = PageEventKind.Versions,
+                                Generation = generation,
+                                Session = session,
+                                TargetKey = target.ToLowerInvariant(),
+                                Local = local,
+                                Latest = latest
+                            });
+                        }, session.IncludePrerelease, workers, control);
+                }
+                _events.Enqueue(CaptureSnapshot(target, generation));
+                _events.Enqueue(new PageEvent { Kind = PageEventKind.Done });
+            }, error =>
+            {
+                try { _events.Enqueue(CaptureSnapshot(target, generation)); } catch { }
+                string sanitized = Regex.Replace(error.Message, @"(https?://)[^/@\s]+@", "$1***@");
+                _events.Enqueue(new PageEvent
+                {
+                    Kind = error is DownloadCancelled ? PageEventKind.Cancelled : PageEventKind.Error,
+                    Text = sanitized
+                });
+            });
+        }
+
+        private void HandlePageEvent(PageEvent ev)
+        {
+            if (ev.Kind == PageEventKind.Checked)
+            {
+                _checking = false;
+                return;
+            }
+            if (ev.Kind == PageEventKind.AdminKey)
+            {
+                if (ev.Generation == _generation)
+                {
+                    _adminKeyValue = ev.Text ?? "";
+                    if (_adminKeyBox != null) _adminKeyBox.Text = _adminKeyValue;
+                    if (_keyNoticeText != null) _keyNoticeText.Text = "";
+                    UpdateButtonStates();
+                }
+                return;
+            }
+            if (ev.Kind == PageEventKind.Snapshot)
+            {
+                if (ev.Generation == _generation)
+                {
+                    _running = ev.Running;
+                    _localVersion = ev.Local;
+                    _serviceText.Text = ev.Service ?? "";
+                    if (_running == true) _serviceText.Foreground = AppTheme.Brush(AppTheme.SuccessColor);
+                    else if (_running == false) _serviceText.Foreground = AppTheme.Brush(AppTheme.DangerTextColor);
+                    else _serviceText.Foreground = AppTheme.Brush(AppTheme.TextMutedColor);
+                    _versionsText.Text = string.Format(CultureInfo.InvariantCulture, "本地版本：{0}  {1}", _localVersion ?? "未安装或无法识别", RemoteLabel());
+                    _adminKeyValue = ev.AdminKey ?? "";
+                    if (_adminKeyBox != null) _adminKeyBox.Text = _adminKeyValue;
+                    if (_key == "plus" && _keyNoticeText != null) _keyNoticeText.Text = ev.KeyError ?? "";
+                    if (!string.IsNullOrEmpty(ev.BackupText)) _backupButtonText = ev.BackupText;
+                    UpdateButtonStates();
+                    RefreshStaleCache();
+                }
+                return;
+            }
+            if (ev.Kind == PageEventKind.Versions)
+            {
+                if (ev.Session != _app.Releases.Current) return;
+                if (!string.IsNullOrEmpty(ev.Latest))
+                {
+                    Dictionary<string, object> settings = _app.ProjectProfiles[_key];
+                    Dictionary<string, object> latestMap = JsonUtil.GetDict(settings, "latest");
+                    if (latestMap == null)
+                    {
+                        latestMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                        settings["latest"] = latestMap;
+                    }
+                    latestMap[ev.TargetKey] = ev.Latest;
+                    Dictionary<string, object> checksMap = JsonUtil.GetDict(settings, "checks");
+                    if (checksMap == null)
+                    {
+                        checksMap = new Dictionary<string, object>(StringComparer.Ordinal);
+                        settings["checks"] = checksMap;
+                    }
+                    checksMap[ev.TargetKey] = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    try { _app.Save(); }
+                    catch { _savedText.Text = "最新版本缓存保存失败"; }
+                }
+                if (ev.Generation == _generation && ev.TargetKey == TargetDirectory().ToLowerInvariant())
+                {
+                    _localVersion = ev.Local;
+                    if (!string.IsNullOrEmpty(ev.Latest))
+                    {
+                        _remoteVersion = ev.Latest;
+                        _remoteCached = false;
+                    }
+                    string remoteText = !string.IsNullOrEmpty(ev.Latest) ? RemoteLabel() : "最新版本：检查中…";
+                    _versionsText.Text = string.Format(CultureInfo.InvariantCulture, "本地版本：{0}  {1}", _localVersion ?? "未安装或无法识别", remoteText);
+                    UpdateBadge();
+                    UpdateButtonStates();
+                }
+                return;
+            }
+            if (ev.Kind == PageEventKind.Progress)
+            {
+                string msg = ev.Text ?? "";
+                if (_control.IsCancelled || _control.IsPaused) return;
+                bool isTransferMsg = msg.StartsWith("准备下载", StringComparison.Ordinal) ||
+                                     msg.StartsWith("正在下载", StringComparison.Ordinal) ||
+                                     msg.StartsWith("下载：", StringComparison.Ordinal) ||
+                                     msg.StartsWith("使用 ", StringComparison.Ordinal);
+                if (isTransferMsg && _control.Phase != "committing" && (!ev.Progress.HasValue || ev.Progress.Value < 72.0))
+                {
+                    _downloading = true;
+                    _pauseBtn.Visibility = Visibility.Visible;
+                }
+                else if (_control.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 72.0))
+                {
                     _downloading = false;
                     _pauseBtn.Visibility = Visibility.Collapsed;
-                    _cancelBtn.Visibility = Visibility.Collapsed;
-                    _progressBar.IsIndeterminate = false;
-                    _progressBar.Visibility = Visibility.Collapsed;
-                    UpdateButtonStates();
-                    _app.RefreshLogTaskControls();
-                    if (ev.Kind == PageEventKind.Cancelled)
-                    {
-                        _statusText.Text = ev.Text ?? "任务已取消。";
-                    }
-                    else if (ev.Kind == PageEventKind.Error)
-                    {
-                        _statusText.Text = "操作失败，请查看日志。";
-                        PromptHelper.Error(_app, _backend.DisplayName + " 操作失败", ev.Text ?? "");
-                    }
                 }
-                if (!string.IsNullOrEmpty(ev.Text))
+                _statusText.Text = msg;
+                _progressBar.Visibility = Visibility.Visible;
+                if (!ev.Progress.HasValue)
                 {
-                    string entry = ev.Text.TrimStart().StartsWith("[", StringComparison.Ordinal)
-                        ? ev.Text
-                        : string.Format(CultureInfo.InvariantCulture, "[{0}] {1}", _backend.DisplayName, ev.Text);
-                    Write(entry);
+                    _progressBar.IsIndeterminate = true;
                 }
+                else
+                {
+                    _progressBar.IsIndeterminate = false;
+                    _progressBar.Value = ev.Progress.Value;
+                }
+                if (msg.StartsWith("正在下载", StringComparison.Ordinal) || msg.StartsWith("下载：", StringComparison.Ordinal))
+                {
+                    double now = _mono.Elapsed.TotalSeconds;
+                    if (now - _lastDownloadLogSec < 2.0) return;
+                    _lastDownloadLogSec = now;
+                }
+            }
+            else
+            {
+                _busy = false;
+                _downloading = false;
+                _pauseBtn.Visibility = Visibility.Collapsed;
+                _cancelBtn.Visibility = Visibility.Collapsed;
+                _progressBar.IsIndeterminate = false;
+                _progressBar.Visibility = Visibility.Collapsed;
+                UpdateButtonStates();
+                _app.RefreshLogTaskControls();
+                if (ev.Kind == PageEventKind.Cancelled)
+                {
+                    _statusText.Text = ev.Text ?? "任务已取消。";
+                }
+                else if (ev.Kind == PageEventKind.Error)
+                {
+                    _statusText.Text = "操作失败，请查看日志。";
+                    PromptHelper.Error(_app, _backend.DisplayName + " 操作失败", ev.Text ?? "");
+                }
+            }
+            if (!string.IsNullOrEmpty(ev.Text))
+            {
+                string entry = ev.Text.TrimStart().StartsWith("[", StringComparison.Ordinal)
+                    ? ev.Text
+                    : string.Format(CultureInfo.InvariantCulture, "[{0}] {1}", _backend.DisplayName, ev.Text);
+                Write(entry);
             }
         }
 
@@ -971,6 +940,7 @@ namespace CpaManager
             else
             {
                 _control.Pause();
+                if (!_control.IsPaused) return;
                 _progressBar.IsIndeterminate = false;
                 _pauseBtn.Content = "▶";
                 _statusText.Text = "已暂停下载，点击 ▶ 继续。";
@@ -983,7 +953,7 @@ namespace CpaManager
             if (_busy)
             {
                 bool cancelled = _control.RequestCancel();
-                _statusText.Text = cancelled ? "正在取消任务，保留下载缓存…" : "正在写入安装文件，完成后即可退出。";
+                _statusText.Text = cancelled ? "正在取消任务，保留下载缓存…" : "正在完成不可中断的操作，完成后即可退出。";
                 _app.RefreshLogTaskControls();
             }
         }
@@ -996,7 +966,7 @@ namespace CpaManager
         public void DisposeResources()
         {
             try { _saveTimer.Stop(); } catch { }
-            try { _pollTimer.Stop(); } catch { }
+            _events.Dispose();
             try { _refreshTimer.Stop(); } catch { }
             try { if (_dailyTimer != null) _dailyTimer.Stop(); } catch { }
             try { if (_dailyRetryTimer != null) _dailyRetryTimer.Stop(); } catch { }

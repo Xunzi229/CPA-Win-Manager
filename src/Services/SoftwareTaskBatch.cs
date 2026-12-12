@@ -53,9 +53,8 @@ namespace CpaManager
             return _tasks.Submit(_page, id, kind,
                 delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
                 {
-                    control.CheckCancel();
                     NetworkRoute logged = GitHubMirrorUtil.LoggedRoute(_route, (percent, text) => emit(SoftwareTaskEvent.Log(prefix + text)));
-                    run(logged, control, emit, (percent, text) => emit(SoftwareTaskEvent.Progress(percent, prefix + text)));
+                    run(logged.WithControl(control), control, emit, (percent, text) => emit(SoftwareTaskEvent.Progress(percent, prefix + text)));
                 },
                 delegate(SoftwareJob job, SoftwareTaskEvent message)
                 {

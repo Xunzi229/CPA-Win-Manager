@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 
@@ -180,6 +181,10 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
                 new KeyValuePair<string, Action>("SoftwareTaskBatches", TestSoftwareTaskBatches),
                 new KeyValuePair<string, Action>("TypedTaskCancellation", TestTypedTaskCancellation),
+                new KeyValuePair<string, Action>("BoundedWorkScheduler", TestBoundedWorkScheduler),
+                new KeyValuePair<string, Action>("DispatcherEventBatches", TestDispatcherEventBatches),
+                new KeyValuePair<string, Action>("CrossPageCancellation", TestCrossPageCancellation),
+                new KeyValuePair<string, Action>("NetworkCancellation", TestNetworkCancellation),
                 new KeyValuePair<string, Action>("TypedProfileRoundTrip", TestTypedProfileRoundTrip),
                 new KeyValuePair<string, Action>("TypedReleaseCompatibility", TestTypedReleaseCompatibility),
                 new KeyValuePair<string, Action>("SoftwareProfileLookup", TestSoftwareProfileLookup),
@@ -192,7 +197,8 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("ReleaseSessionIsolationAndRollback", TestReleaseSessionIsolationAndRollback),
                 new KeyValuePair<string, Action>("ProfileCatalogMigrationAndRestore", TestProfileCatalogMigrationAndRestore),
                 new KeyValuePair<string, Action>("ProfileCacheFailureAndRecovery", TestProfileCacheFailureAndRecovery),
-                new KeyValuePair<string, Action>("CoreAndBackendHardening", TestCoreAndBackendHardening)
+                new KeyValuePair<string, Action>("CoreAndBackendHardening", TestCoreAndBackendHardening),
+                new KeyValuePair<string, Action>("WindowCloseWaitsForCommit", TestWindowCloseWaitsForCommit)
             };
 
             int passed = 0;
@@ -836,6 +842,182 @@ namespace CpaManager.Tests
                 events[4] == SoftwareEventKind.Done, "committed result arrives before cancellation and cleanup");
         }
 
+        private static void TestBoundedWorkScheduler()
+        {
+            var scheduler = new WorkScheduler(1);
+            using (var started = new ManualResetEventSlim())
+            using (var release = new ManualResetEventSlim())
+            {
+                Task<bool> first = scheduler.Run(delegate
+                {
+                    started.Set();
+                    return release.Wait(5000) && TaskScheduler.Current == TaskScheduler.Default;
+                });
+                Assert.IsTrue(started.Wait(3000), "first worker started");
+                Task<bool> next = scheduler.Run(() => first.IsCompleted);
+                try { Assert.IsFalse(next.Wait(100), "parallelism capped while first worker is busy"); }
+                finally { release.Set(); }
+                Assert.IsTrue(next.Wait(3000) && next.Result, "queued work resumes in order");
+                Assert.IsTrue(first.Result, "nested tasks do not inherit the limited scheduler");
+            }
+        }
+
+        private static void TestDispatcherEventBatches()
+        {
+            Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
+            var frame = new DispatcherFrame();
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += delegate { frame.Continue = false; };
+            int posts = 0, received = 0;
+            bool ordered = true;
+            var queue = new TaskEventQueue<int>(drain =>
+            {
+                Interlocked.Increment(ref posts);
+                dispatcher.BeginInvoke(DispatcherPriority.Background, drain);
+            }, value =>
+            {
+                ordered &= dispatcher.CheckAccess() && value == received;
+                if (++received == 100) frame.Continue = false;
+            });
+            try
+            {
+                Task producer = Task.Run(delegate
+                {
+                    for (int index = 0; index < 100; index++) queue.Enqueue(index);
+                });
+                Assert.IsTrue(producer.Wait(3000), "worker never waits for the UI thread");
+                Assert.Equal(1, posts, "burst schedules only one dispatcher callback");
+                timeout.Start();
+                Dispatcher.PushFrame(frame);
+                Assert.IsTrue(ordered && received == 100 && posts > 1, "ordered UI delivery yields between batches");
+                queue.Enqueue(100);
+                queue.Dispose();
+                queue.Enqueue(101);
+                queue.Drain();
+                Assert.Equal(100, received, "disposed queue drops pending and late events");
+            }
+            finally { timeout.Stop(); queue.Dispose(); }
+        }
+
+        private static void TestCrossPageCancellation()
+        {
+            var tasks = new SoftwareTasks(1);
+            var events = new List<string>();
+            Action<SoftwareJob, SoftwareTaskEvent> record = (job, message) => events.Add(job.RowId + ":" + message.Kind);
+            using (var started = new ManualResetEventSlim())
+            {
+                tasks.Submit("custom", "first", SoftwareJobKind.Download, delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
+                {
+                    control.Pause();
+                    started.Set();
+                    control.CheckCancel();
+                }, record);
+                Assert.IsTrue(started.Wait(3000), "first download paused");
+                tasks.Submit("custom", "waiting", SoftwareJobKind.Download, delegate { throw new Exception("must not run"); }, record);
+                tasks.Submit("installers", "other", SoftwareJobKind.Download, delegate { }, record);
+                Assert.IsFalse(events.Contains("other:Started"), "only one active software download");
+                Assert.IsTrue(tasks.CancelPage("custom"), "cancel active and waiting jobs together");
+                Assert.IsFalse(tasks.Contains("custom", "waiting"), "remove waiting job immediately");
+                DrainSoftwareTasks(tasks);
+                Assert.Equal("first:Queued,first:Started,waiting:Queued,other:Queued,waiting:Cancelled,waiting:Done,first:Cancelled,first:Done,other:Started,other:Done",
+                    string.Join(",", events), "cancelled jobs finish exactly once and other page continues");
+            }
+        }
+
+        private static void TestNetworkCancellation()
+        {
+            using (var reading = new ManualResetEventSlim())
+            using (var release = new ManualResetEventSlim())
+            using (var control = new DownloadControl())
+            using (var server = new MiniHttpServer(delegate(string path, Dictionary<string, string> headers, Stream stream)
+            {
+                byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\na");
+                stream.Write(response, 0, response.Length);
+                stream.Flush();
+                release.Wait(10000);
+            }))
+            {
+                var original = new NetworkRoute("", "", false, null);
+                var route = original.WithControl(control).WithReport(null).WithoutMirror(null);
+                Assert.IsTrue(original.Control == null && ReferenceEquals(control, route.Control), "per-job control survives route copies");
+                string url = "http://127.0.0.1:" + server.Port + "/slow";
+                Task<bool> worker = Task.Run(delegate
+                {
+                    try
+                    {
+                        using (var response = HttpEngine.Open(url, route, "test", null, 10000))
+                        {
+                            var buffer = new byte[1];
+                            if (response.Read(buffer) != 1) return false;
+                            reading.Set();
+                            response.Read(buffer);
+                        }
+                        return false;
+                    }
+                    catch (DownloadCancelled) { return true; }
+                });
+                try
+                {
+                    Assert.IsTrue(reading.Wait(5000), "received first response byte");
+                    Assert.IsFalse(worker.Wait(100), "second byte pending");
+                    control.RequestCancel();
+                    Assert.IsTrue(worker.Wait(3000) && worker.Result, "interrupt blocked response body read");
+                    Assert.Throws(typeof(DownloadCancelled), () => HttpEngine.ReadReleaseText(url, route, "test"), "no release retry after cancel");
+                    Assert.Equal(1, server.Requests.Count, "cancelled route sends no new request");
+                }
+                finally { release.Set(); }
+            }
+        }
+
+        private static void TestWindowCloseWaitsForCommit()
+        {
+            Application app = Application.Current ?? new Application();
+            ShutdownMode previousMode = app.ShutdownMode;
+            string previousRoot = AppPaths.Root;
+            using (var directory = new TempDir())
+            using (var committing = new ManualResetEventSlim())
+            using (var release = new ManualResetEventSlim())
+            {
+                var frame = new DispatcherFrame();
+                var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+                timeout.Tick += delegate { frame.Continue = false; };
+                try
+                {
+                    app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                    AppPaths.Root = directory.Path;
+                    var window = new MainWindow(null) { ShowActivated = false, ShowInTaskbar = false, Opacity = 0 };
+                    bool done = false, closed = false;
+                    window.Closed += delegate { closed = true; frame.Continue = false; };
+                    window.Show();
+                    window.SharedTasks.Submit("custom", "commit", SoftwareJobKind.Download,
+                        delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
+                        {
+                            control.BeginCommit();
+                            committing.Set();
+                            release.Wait(5000);
+                        }, delegate(SoftwareJob job, SoftwareTaskEvent message)
+                        {
+                            if (message.Kind == SoftwareEventKind.Done)
+                                done = !closed && job.CancelRequested && !job.Control.IsCancelled && window.Dispatcher.CheckAccess();
+                        });
+                    Assert.IsTrue(committing.Wait(3000), "worker entered commit");
+                    window.Close();
+                    Assert.IsTrue(window.IsClosing && !closed, "close deferred during commit");
+                    release.Set();
+                    timeout.Start();
+                    Dispatcher.PushFrame(frame);
+                    Assert.IsTrue(done && closed, "UI completion delivered before automatic close");
+                }
+                finally
+                {
+                    release.Set();
+                    timeout.Stop();
+                    app.ShutdownMode = previousMode;
+                    AppPaths.Root = previousRoot;
+                }
+            }
+        }
+
         private static void TestTypedProfileRoundTrip()
         {
             const string repo = "https://github.com/owner/tool";
@@ -1200,6 +1382,10 @@ namespace CpaManager.Tests
             {
                 commitCtrl.BeginCommit();
                 Assert.IsFalse(commitCtrl.RequestCancel(), "cancel blocked during commit");
+                commitCtrl.Pause();
+                Assert.IsFalse(commitCtrl.CanPause || commitCtrl.IsPaused, "commit cannot be paused");
+                commitCtrl.Finish();
+                Assert.IsFalse(commitCtrl.CanPause, "finished task cannot be paused while waiting for UI delivery");
             }
         }
 

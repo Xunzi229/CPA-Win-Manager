@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Windows;
@@ -25,8 +24,7 @@ namespace CpaManager
 
         private readonly MainWindow _app;
         private readonly SoftwareTasks _tasks;
-        private readonly ConcurrentQueue<PageEvent> _events = new ConcurrentQueue<PageEvent>();
-        private readonly DispatcherTimer _pollTimer;
+        private readonly TaskEventQueue<PageEvent> _events;
         private readonly DispatcherTimer _installedPollTimer;
         private readonly DispatcherTimer _initScanTimer;
         private readonly ProfileAutoSave _autoSave;
@@ -56,7 +54,7 @@ namespace CpaManager
         public bool Busy { get { return _clearing; } }
         public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
         public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
-        public bool CanPause { get { return _pauseBtn.Visibility == Visibility.Visible && _control.Phase != "committing"; } }
+        public bool CanPause { get { return _pauseBtn.Visibility == Visibility.Visible && _control.CanPause; } }
         public bool IsPaused { get { return _control.IsPaused; } }
         public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _rootPanel; } }
@@ -69,6 +67,7 @@ namespace CpaManager
         public InstallerPage(MainWindow app)
         {
             _app = app;
+            _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _tasks = app.SharedTasks;
 
             _rootPanel = new StackPanel { Margin = new Thickness(16, 12, 16, 6) };
@@ -219,10 +218,6 @@ namespace CpaManager
             _grid.ApplyOrder();
 
             _autoSave = new ProfileAutoSave(() => Busy || _app.ManagerBusy, () => Persist(true));
-
-            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            _pollTimer.Tick += delegate { Poll(); };
-            _pollTimer.Start();
 
             _initScanTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
             _initScanTimer.Tick += delegate { _initScanTimer.Stop(); RefreshInstalled(false); };

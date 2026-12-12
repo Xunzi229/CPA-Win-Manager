@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Threading;
 
 namespace CpaManager
 {
@@ -36,11 +34,14 @@ namespace CpaManager
         private int _activeCheck = 0;
         private int _activeDownload = 0;
         private readonly int _checkLimit;
-        private readonly ConcurrentQueue<QueuedEvent> _events = new ConcurrentQueue<QueuedEvent>();
+        private readonly TaskEventQueue<QueuedEvent> _events;
 
-        public SoftwareTasks(int checkWorkers)
+        public SoftwareTasks(int checkWorkers) : this(checkWorkers, null) { }
+
+        internal SoftwareTasks(int checkWorkers, Action<Action> post)
         {
             _checkLimit = Math.Max(1, checkWorkers);
+            _events = new TaskEventQueue<QueuedEvent>(post, Receive);
         }
 
         public SoftwareJob GetJob(string page, string rowId)
@@ -83,8 +84,7 @@ namespace CpaManager
                 SoftwareJob job = queue.Dequeue();
                 if (job.Control.IsCancelled)
                 {
-                    _jobs.Remove(job.Key);
-                    job.Control.Dispose();
+                    CancelWaiting(job);
                     continue;
                 }
                 job.Started = true;
@@ -92,106 +92,85 @@ namespace CpaManager
                 else _activeDownload++;
                 job.Callback(job, SoftwareTaskEvent.Started);
 
-                Thread t = new Thread(delegate()
+                Action<SoftwareTaskEvent> emit = message => _events.Enqueue(new QueuedEvent { Job = job, Event = message });
+                WorkScheduler.Operations.Run(delegate
                 {
-                    Action<SoftwareTaskEvent> emit = message => _events.Enqueue(new QueuedEvent { Job = job, Event = message });
-                    try
-                    {
-                        if (job.Kind == SoftwareJobKind.Download)
-                            job.Control.TransferProgress = progress => emit(SoftwareTaskEvent.TransferProgress(progress));
-                        job.Task(emit, job.Control);
-                    }
-                    catch (DownloadCancelled dc)
-                    {
-                        emit(SoftwareTaskEvent.Cancelled(dc.Message));
-                    }
-                    catch (Exception ex)
-                    {
-                        emit(SoftwareTaskEvent.Error(ex.Message));
-                    }
-                    finally
-                    {
-                        job.Control.Finish();
-                        emit(SoftwareTaskEvent.Done);
-                    }
+                    job.Control.CheckCancel();
+                    if (job.Kind == SoftwareJobKind.Download)
+                        job.Control.TransferProgress = progress => emit(SoftwareTaskEvent.TransferProgress(progress));
+                    job.Task(emit, job.Control);
+                }, error => emit(error is DownloadCancelled
+                    ? SoftwareTaskEvent.Cancelled(error.Message) : SoftwareTaskEvent.Error(error.Message)), delegate
+                {
+                    job.Control.Finish();
+                    emit(SoftwareTaskEvent.Done);
                 });
-                t.IsBackground = true;
-                t.Start();
             }
         }
 
         public void Drain()
         {
-            QueuedEvent qe;
-            while (_events.TryDequeue(out qe))
+            _events.Drain();
+        }
+
+        private void Receive(QueuedEvent queued)
+        {
+            SoftwareJob job = queued.Job;
+            if (!ReferenceEquals(GetJob(job.Page, job.RowId), job)) return;
+            if (queued.Event.Kind == SoftwareEventKind.Done)
             {
-                SoftwareJob current;
-                if (!_jobs.TryGetValue(qe.Job.Key, out current) || !ReferenceEquals(current, qe.Job))
+                _jobs.Remove(job.Key);
+                if (job.Kind == SoftwareJobKind.Check) _activeCheck--;
+                else _activeDownload--;
+                try { job.Callback(job, queued.Event); }
+                finally
                 {
-                    continue;
+                    job.Control.Dispose();
+                    Start(job.Kind);
                 }
-                if (qe.Event.Kind == SoftwareEventKind.Done)
-                {
-                    _jobs.Remove(qe.Job.Key);
-                    if (qe.Job.Kind == SoftwareJobKind.Check) _activeCheck--;
-                    else _activeDownload--;
-                    try
-                    {
-                        qe.Job.Callback(qe.Job, qe.Event);
-                    }
-                    finally
-                    {
-                        try { qe.Job.Control.Dispose(); } catch { }
-                        Start(qe.Job.Kind);
-                    }
-                }
-                else if (qe.Event.DeliverAfterCancellation || !qe.Job.Control.IsCancelled)
-                {
-                    qe.Job.Callback(qe.Job, qe.Event);
-                }
+            }
+            else if (queued.Event.DeliverAfterCancellation || !job.Control.IsCancelled)
+            {
+                job.Callback(job, queued.Event);
             }
         }
 
         public bool CancelPage(string page)
         {
             bool accepted = true;
-            List<SoftwareJob> snapshot = new List<SoftwareJob>(_jobs.Values);
-            for (int i = 0; i < snapshot.Count; i++)
+            var waiting = new List<SoftwareJob>();
+            ExtractPage(_waitingCheck, page, waiting);
+            ExtractPage(_waitingDownload, page, waiting);
+            foreach (SoftwareJob job in _jobs.Values)
             {
-                SoftwareJob job = snapshot[i];
                 if (job.Page != page) continue;
                 job.CancelRequested = true;
-                if (!job.Started)
-                {
-                    RemoveFromQueue(job.Kind == SoftwareJobKind.Check ? _waitingCheck : _waitingDownload, job);
-                    _jobs.Remove(job.Key);
-                    job.Control.RequestCancel();
-                    job.Control.Finish();
-                    try
-                    {
-                        job.Callback(job, SoftwareTaskEvent.Cancelled("排队任务已取消。"));
-                        job.Callback(job, SoftwareTaskEvent.Done);
-                    }
-                    finally
-                    {
-                        try { job.Control.Dispose(); } catch { }
-                    }
-                }
-                else if (!job.Control.RequestCancel())
-                {
-                    accepted = false;
-                }
+                if (!job.Control.RequestCancel()) accepted = false;
             }
+            foreach (SoftwareJob job in waiting) CancelWaiting(job);
             return accepted;
         }
 
-        private static void RemoveFromQueue(Queue<SoftwareJob> queue, SoftwareJob target)
+        private void CancelWaiting(SoftwareJob job)
+        {
+            _jobs.Remove(job.Key);
+            job.Control.Finish();
+            try { job.Callback(job, SoftwareTaskEvent.Cancelled("排队任务已取消。")); }
+            finally
+            {
+                try { job.Callback(job, SoftwareTaskEvent.Done); }
+                finally { job.Control.Dispose(); }
+            }
+        }
+
+        private static void ExtractPage(Queue<SoftwareJob> queue, string page, List<SoftwareJob> waiting)
         {
             int count = queue.Count;
             for (int i = 0; i < count; i++)
             {
                 SoftwareJob item = queue.Dequeue();
-                if (!ReferenceEquals(item, target)) queue.Enqueue(item);
+                if (item.Page == page) waiting.Add(item);
+                else queue.Enqueue(item);
             }
         }
 

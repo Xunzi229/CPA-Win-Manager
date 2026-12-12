@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Threading;
 using System.Windows;
 
 namespace CpaManager
@@ -124,6 +123,7 @@ namespace CpaManager
                 string st = job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
                 _grid.RefreshRowActionsById(identifier);
                 _cancelBtn.Visibility = Visibility.Visible;
+                _app.RefreshLogTaskControls();
                 _statusText.Text = profName + "：" + st;
                 if (message.Kind == SoftwareEventKind.Started)
                 {
@@ -259,29 +259,18 @@ namespace CpaManager
                 snapshots.Add(profile.Snapshot().Data);
                 catalogs.Add(_app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease));
             }
-            Thread t = new Thread(delegate()
+            var updatedProfiles = new List<Dictionary<string, object>>(snapshots.Count);
+            var allErrors = new List<string>();
+            WorkScheduler.Operations.Run(delegate
             {
-                List<Dictionary<string, object>> updatedProfiles = new List<Dictionary<string, object>>(snapshots.Count);
-                List<string> allErrors = new List<string>();
-                try
+                for (int index = 0; index < snapshots.Count; index++)
                 {
-                    for (int i = 0; i < snapshots.Count; i++)
-                    {
-                        List<string> errs;
-                        Dictionary<string, object> updated = InstallerBackend.ClearHistory(snapshots[i], out errs, catalogs[i].Records);
-                        updatedProfiles.Add(updated);
-                        if (errs != null && errs.Count > 0) allErrors.AddRange(errs);
-                    }
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors });
+                    List<string> errors;
+                    updatedProfiles.Add(InstallerBackend.ClearHistory(snapshots[index], out errors, catalogs[index].Records));
+                    if (errors != null) allErrors.AddRange(errors);
                 }
-                catch (Exception ex)
-                {
-                    allErrors.Add(ex.Message);
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors });
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+            }, error => allErrors.Add(error.Message),
+                () => _events.Enqueue(new PageEvent { Kind = PageEventKind.Cleared, Profiles = updatedProfiles, Errors = allErrors }));
         }
 
         private void ApplyClearedHistory(Dictionary<string, object> result)
@@ -307,90 +296,86 @@ namespace CpaManager
             }
         }
 
-        private void Poll()
+        private void HandlePageEvent(PageEvent ev)
         {
-            PageEvent ev;
-            while (_events.TryDequeue(out ev))
+            if (ev.Kind == PageEventKind.Cleared)
             {
-                if (ev.Kind == PageEventKind.Cleared)
+                _clearing = false;
+                if (ev.Profiles != null)
                 {
-                    _clearing = false;
-                    if (ev.Profiles != null)
+                    for (int i = 0; i < ev.Profiles.Count; i++)
                     {
-                        for (int i = 0; i < ev.Profiles.Count; i++)
-                        {
-                            ApplyClearedHistory(ev.Profiles[i]);
-                        }
-                        _grid.ApplyOrder();
-                    }
-                    if (ev.Errors != null && ev.Errors.Count > 0)
-                    {
-                        string msg = "清理失败：" + string.Join("；", ev.Errors);
-                        _statusText.Text = msg;
-                        Write(msg);
-                    }
-                    else
-                    {
-                        _statusText.Text = "下载包清理完成。";
-                    }
-                    Persist(false);
-                    if (!PendingDownloads)
-                    {
-                        _progressBar.Value = 0;
-                        _pauseBtn.Visibility = Visibility.Collapsed;
-                    }
-                    continue;
-                }
-                if (ev.Kind == PageEventKind.Installed)
-                {
-                    _localScanning = false;
-                    bool firstScan = !_localScanned;
-                    _localScanned = true;
-                    List<InstalledRecord> records = ev.Records ?? new List<InstalledRecord>();
-                    System.Text.StringBuilder sigSb = new System.Text.StringBuilder();
-                    for (int i = 0; i < records.Count; i++)
-                    {
-                        sigSb.Append(records[i].Id).Append('|').Append(records[i].Version).Append('|').Append(records[i].Name).Append('\n');
-                    }
-                    string newSig = sigSb.ToString();
-                    bool recordsChanged = _installedSignature != null && _installedSignature != newSig;
-                    _installedSignature = newSig;
-                    _installedRecords = records;
-                    _installedIndex = InstalledSoftware.BuildIndex(records);
-
-                    bool changed = false;
-                    for (int i = 0; i < _app.InstallerProfiles.Count; i++)
-                    {
-                        Dictionary<string, object> prof = _app.InstallerProfiles[i];
-                        InstalledRecord matched = InstalledSoftware.MatchInstalled(prof, _installedIndex);
-                        if (matched != null && string.IsNullOrEmpty(JsonUtil.GetString(prof, "installed_id", "")))
-                        {
-                            prof["installed_id"] = matched.Id;
-                            changed = true;
-                        }
-                        UpdateRow(prof, true);
+                        ApplyClearedHistory(ev.Profiles[i]);
                     }
                     _grid.ApplyOrder();
-                    if (changed) Persist(true);
-                    if (firstScan || recordsChanged || !ev.Silent)
-                    {
-                        Write(string.Format(CultureInfo.InvariantCulture, "Windows 已安装软件扫描完成，已加载 {0} 条记录。", records.Count));
-                    }
                 }
-                else if (ev.Kind == PageEventKind.InstalledError)
+                if (ev.Errors != null && ev.Errors.Count > 0)
                 {
-                    _localScanning = false;
-                    string msg = "读取已安装软件失败：" + ev.Text;
+                    string msg = "清理失败：" + string.Join("；", ev.Errors);
                     _statusText.Text = msg;
                     Write(msg);
                 }
+                else
+                {
+                    _statusText.Text = "下载包清理完成。";
+                }
+                Persist(false);
+                if (!PendingDownloads)
+                {
+                    _progressBar.Value = 0;
+                    _pauseBtn.Visibility = Visibility.Collapsed;
+                }
+                return;
+            }
+            if (ev.Kind == PageEventKind.Installed)
+            {
+                _localScanning = false;
+                bool firstScan = !_localScanned;
+                _localScanned = true;
+                List<InstalledRecord> records = ev.Records ?? new List<InstalledRecord>();
+                System.Text.StringBuilder sigSb = new System.Text.StringBuilder();
+                for (int i = 0; i < records.Count; i++)
+                {
+                    sigSb.Append(records[i].Id).Append('|').Append(records[i].Version).Append('|').Append(records[i].Name).Append('\n');
+                }
+                string newSig = sigSb.ToString();
+                bool recordsChanged = _installedSignature != null && _installedSignature != newSig;
+                _installedSignature = newSig;
+                _installedRecords = records;
+                _installedIndex = InstalledSoftware.BuildIndex(records);
+
+                bool changed = false;
+                for (int i = 0; i < _app.InstallerProfiles.Count; i++)
+                {
+                    Dictionary<string, object> prof = _app.InstallerProfiles[i];
+                    InstalledRecord matched = InstalledSoftware.MatchInstalled(prof, _installedIndex);
+                    if (matched != null && string.IsNullOrEmpty(JsonUtil.GetString(prof, "installed_id", "")))
+                    {
+                        prof["installed_id"] = matched.Id;
+                        changed = true;
+                    }
+                    UpdateRow(prof, true);
+                }
+                _grid.ApplyOrder();
+                if (changed) Persist(true);
+                if (firstScan || recordsChanged || !ev.Silent)
+                {
+                    Write(string.Format(CultureInfo.InvariantCulture, "Windows 已安装软件扫描完成，已加载 {0} 条记录。", records.Count));
+                }
+            }
+            else if (ev.Kind == PageEventKind.InstalledError)
+            {
+                _localScanning = false;
+                string msg = "读取已安装软件失败：" + ev.Text;
+                _statusText.Text = msg;
+                Write(msg);
             }
         }
 
         public void DisposeResources()
         {
             _autoSave.Stop();
-            try { _pollTimer.Stop(); } catch { }
+            _events.Dispose();
             try { _installedPollTimer.Stop(); } catch { }
             try { if (_initScanTimer != null) _initScanTimer.Stop(); } catch { }
             try { if (_uninstallTimer != null) _uninstallTimer.Stop(); } catch { }

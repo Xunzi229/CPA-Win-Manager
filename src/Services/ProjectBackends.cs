@@ -771,8 +771,9 @@ namespace CpaManager
             ProjectReleaseInfo rel = GitHubMirrorUtil.DownloadFallback<ProjectReleaseInfo>(route, report, delegate(NetworkRoute activeRoute)
             {
                 if (control != null) control.CheckCancel();
-                return LatestRelease(cfg, activeRoute, includePrerelease);
+                return LatestRelease(cfg, activeRoute.WithControl(control), includePrerelease);
             });
+            if (control != null) control.CheckCancel();
             if (versionsCallback != null) versionsCallback(local, rel.Tag);
             if (report != null) report(5, "最新版：" + rel.Tag);
 

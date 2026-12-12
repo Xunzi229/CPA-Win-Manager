@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.RegularExpressions;
-using System.Threading;
 
 namespace CpaManager
 {
@@ -40,11 +39,13 @@ namespace CpaManager
             string url = "https://api.github.com/search/repositories?q=" + Uri.EscapeDataString(q) + "&per_page=30";
             lock (SearchLock)
             {
+                DownloadControl control = route == null ? null : route.Control;
+                if (control != null) control.CheckCancel();
                 double now = MonoWatch.Elapsed.TotalSeconds;
                 double remaining = SearchIntervalSeconds - (now - _lastSearchMono);
                 if (remaining > 0)
                 {
-                    Thread.Sleep((int)Math.Ceiling(remaining * 1000.0));
+                    DownloadControl.Delay((int)Math.Ceiling(remaining * 1000.0), control);
                 }
                 _lastSearchMono = MonoWatch.Elapsed.TotalSeconds;
             }
@@ -157,6 +158,7 @@ namespace CpaManager
             {
                 content = HttpEngine.ReadText(url, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
             }
+            catch (DownloadCancelled) { throw; }
             catch
             {
                 return new List<Dictionary<string, object>>();
@@ -208,6 +210,7 @@ namespace CpaManager
             {
                 htmlText = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
             }
+            catch (DownloadCancelled) { throw; }
             catch (Exception ex)
             {
                 throw new InvalidOperationException("无法通过网页获取 Release 列表。", ex);

@@ -1,11 +1,9 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Threading;
 
 namespace CpaManager
 {
@@ -33,7 +31,7 @@ namespace CpaManager
         private readonly string _root;
         private readonly SoftwareTasks _tasks;
         private readonly ReleaseCache _cache;
-        private readonly ConcurrentQueue<PageEvent> _events = new ConcurrentQueue<PageEvent>();
+        private readonly TaskEventQueue<PageEvent> _events;
         private readonly Dictionary<string, ReleaseCatalog> _rowCatalogs = new Dictionary<string, ReleaseCatalog>(StringComparer.Ordinal);
         private readonly Dictionary<string, LocalCacheItem> _localVersions = new Dictionary<string, LocalCacheItem>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _rowBackupLabels = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -42,7 +40,6 @@ namespace CpaManager
         private readonly SoftwarePageProgress _progress;
         private List<Dictionary<string, object>> _savedProfilesSnapshot;
         private readonly ProfileAutoSave _autoSave;
-        private readonly DispatcherTimer _pollTimer;
 
         private readonly StackPanel _rootPanel;
         private readonly Button _addBtn;
@@ -84,7 +81,7 @@ namespace CpaManager
         public bool Busy { get { return _busy; } }
         public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
         public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
-        public bool CanPause { get { return _downloading && _pauseBtn.Visibility == Visibility.Visible && _cancelEvent.Phase != "committing"; } }
+        public bool CanPause { get { return _downloading && _pauseBtn.Visibility == Visibility.Visible && _cancelEvent.CanPause; } }
         public bool IsPaused { get { return _cancelEvent.IsPaused; } }
         public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
         public UIElement RootElement { get { return _rootPanel; } }
@@ -108,6 +105,7 @@ namespace CpaManager
         public PortablePage(MainWindow app, string root)
         {
             _app = app;
+            _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _root = root;
             _tasks = app.SharedTasks;
             _cache = app.ProfileStore.Portable;
@@ -328,10 +326,6 @@ namespace CpaManager
             RefreshBackupCacheAsync();
             Write("[免安装软件] 管理页面已就绪。");
             _loadingProfile = false;
-
-            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            _pollTimer.Tick += delegate { Poll(); };
-            _pollTimer.Start();
         }
 
         private TextBox AddLabeledEntry(string label, string hint, string key)

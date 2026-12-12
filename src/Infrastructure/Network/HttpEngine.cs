@@ -27,15 +27,21 @@ namespace CpaManager
 
     public sealed class HttpResponseWrapper : IDisposable
     {
+        private readonly HttpWebRequest _request;
+        private readonly DownloadControl _control;
         public HttpWebResponse Response { get; private set; }
         public Stream Stream { get; private set; }
         public int StatusCode { get; private set; }
         public string FinalUrl { get; private set; }
         public WebHeaderCollection Headers { get { return Response.Headers; } }
 
-        public HttpResponseWrapper(HttpWebResponse response, string finalUrl)
+        public HttpResponseWrapper(HttpWebResponse response, string finalUrl) : this(response, finalUrl, null, null) { }
+
+        internal HttpResponseWrapper(HttpWebResponse response, string finalUrl, HttpWebRequest request, DownloadControl control)
         {
             Response = response;
+            _request = request;
+            _control = control;
             try
             {
                 Stream = response.GetResponseStream();
@@ -47,10 +53,26 @@ namespace CpaManager
             }
             StatusCode = (int)response.StatusCode;
             FinalUrl = finalUrl;
+            if (_control != null) _control.RegisterRequest(_request);
+        }
+
+        internal int Read(byte[] buffer)
+        {
+            if (_control != null) _control.CheckCancel();
+            int read;
+            try { read = Stream.Read(buffer, 0, buffer.Length); }
+            catch
+            {
+                if (_control != null && _control.IsCancelled) _control.CheckCancel();
+                throw;
+            }
+            if (_control != null) _control.CheckCancel();
+            return read;
         }
 
         public void Dispose()
         {
+            if (_control != null) _control.UnregisterRequest(_request);
             try { if (Stream != null) Stream.Dispose(); } catch { }
             try { if (Response != null) Response.Close(); } catch { }
         }
@@ -114,6 +136,7 @@ namespace CpaManager
         public static HttpResponseWrapper Open(string url, NetworkRoute route, string userAgent, Dictionary<string, string> headers, int timeoutMs, DownloadControl cancel)
         {
             NetworkRoute r = route ?? new NetworkRoute("", "", false, null);
+            cancel = cancel ?? r.Control;
             WebProxy configuredProxy = ValidateProxy(r.Proxy);
             string currentUrl = GitHubMirrorUtil.MirrorUrl(url, r.GitHubMirror);
 
@@ -200,6 +223,11 @@ namespace CpaManager
                 catch (WebException wex)
                 {
                     resp = wex.Response as HttpWebResponse;
+                    if (cancel != null && cancel.IsCancelled)
+                    {
+                        if (resp != null) resp.Close();
+                        cancel.CheckCancel();
+                    }
                     if (resp != null)
                     {
                         int code = (int)resp.StatusCode;
@@ -276,7 +304,7 @@ namespace CpaManager
                     continue;
                 }
 
-                return new HttpResponseWrapper(resp, currentUrl);
+                return new HttpResponseWrapper(resp, currentUrl, req, cancel);
             }
 
             throw new InvalidOperationException("HTTP 重定向次数过多。");
@@ -302,6 +330,7 @@ namespace CpaManager
         public static string ReadText(string url, NetworkRoute route, string userAgent, out string finalUrl, DownloadControl cancel)
         {
             const int MaxTextBytes = 32 * 1024 * 1024;
+            if (cancel == null && route != null) cancel = route.Control;
             if (cancel != null) cancel.CheckCancel();
             using (HttpResponseWrapper resp = Open(url, route, userAgent, null, 45000, cancel))
             using (MemoryStream ms = new MemoryStream())
@@ -310,9 +339,8 @@ namespace CpaManager
                 byte[] buf = new byte[65536];
                 int read;
                 long total = 0;
-                while ((read = resp.Stream.Read(buf, 0, buf.Length)) > 0)
+                while ((read = resp.Read(buf)) > 0)
                 {
-                    if (cancel != null) cancel.CheckCancel();
                     total += read;
                     if (total > MaxTextBytes)
                     {
@@ -359,7 +387,7 @@ namespace CpaManager
                     }
                     if (attempt == 0 && retry)
                     {
-                        Thread.Sleep(300);
+                        DownloadControl.Delay(300, route == null ? null : route.Control);
                         continue;
                     }
                     string stage = url.Contains("/releases/expanded_assets/") ? "发布附件列表" : "发布页面";

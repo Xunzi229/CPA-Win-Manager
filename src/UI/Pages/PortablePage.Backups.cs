@@ -2,15 +2,19 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Threading;
 
 namespace CpaManager
 {
     public sealed partial class PortablePage
     {
+        private bool _backupScanRunning;
+
         private void RefreshBackupCacheAsync()
         {
+            if (_app.IsClosing) return;
             int gen = ++_backupScanGen;
+            if (_backupScanRunning) return;
+            _backupScanRunning = true;
             List<KeyValuePair<string, KeyValuePair<string, string>>> snapshot = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
             for (int i = 0; i < _app.CustomProfiles.Count; i++)
             {
@@ -20,7 +24,7 @@ namespace CpaManager
                 string repo = JsonUtil.GetString(prof, "repository", "");
                 snapshot.Add(new KeyValuePair<string, KeyValuePair<string, string>>(id, new KeyValuePair<string, string>(dir, repo)));
             }
-            Thread t = new Thread(delegate()
+            WorkScheduler.Scans.Run(delegate
             {
                 Dictionary<string, string> labels = new Dictionary<string, string>(StringComparer.Ordinal);
                 bool any = false;
@@ -57,9 +61,7 @@ namespace CpaManager
                     labels[id] = text;
                 }
                 _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, BackupLabels = labels, AnyBackup = any });
-            });
-            t.IsBackground = true;
-            t.Start();
+            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.Backups, Token = gen, Text = error.Message }));
         }
 
         private static List<string> RowBackups(string directory, string repository, bool? legacyOnly, out bool legacy)

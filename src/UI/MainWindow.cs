@@ -1,13 +1,10 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -42,8 +39,8 @@ namespace CpaManager
         private readonly string _settingsFile;
         private bool _cacheWriting;
         private bool _cacheWriteRequested;
-        private readonly SoftwareTasks _softwareTasks = new SoftwareTasks(4);
-        private readonly ConcurrentQueue<ManagerEvent> _managerEvents = new ConcurrentQueue<ManagerEvent>();
+        private readonly SoftwareTasks _softwareTasks;
+        private readonly TaskEventQueue<ManagerEvent> _managerEvents;
 
         private readonly TextBlock _managerStatusLabel;
         private readonly Border _proxyPill;
@@ -62,14 +59,13 @@ namespace CpaManager
         private readonly InstallerPage _installerPage;
 
         private readonly DispatcherTimer _windowSaveTimer;
-        private readonly DispatcherTimer _managerPollTimer;
         private readonly DispatcherTimer _managerAutoCheckTimer;
-        private readonly DispatcherTimer _closeWaitTimer;
 
         private Dictionary<string, object> _windowPreferences;
         private Dictionary<string, object> _savedSettings;
         private SettingsWindow _settingsWindow;
         private int _managerGeneration;
+        private DownloadControl _managerCheck;
         private DownloadControl _managerControl;
         private bool _closingInProgress;
         private bool _forceCloseNow;
@@ -110,6 +106,8 @@ namespace CpaManager
 
         public MainWindow(string smokeReport)
         {
+            _softwareTasks = new SoftwareTasks(4, PostTaskEvents);
+            _managerEvents = new TaskEventQueue<ManagerEvent>(PostTaskEvents, HandleManagerEvent);
             _smokeReport = smokeReport;
             ManagerVersion = AppVersion.CurrentVersion();
             string adminSuffix = Elevation.IsElevated() ? "（管理员启动）" : "";
@@ -396,19 +394,12 @@ namespace CpaManager
             _windowSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
             _windowSaveTimer.Tick += delegate { SaveWindowState(); };
 
-            _managerPollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            _managerPollTimer.Tick += delegate { PollManagerUpdate(); };
-            _managerPollTimer.Start();
-
             _managerAutoCheckTimer = new DispatcherTimer();
             _managerAutoCheckTimer.Tick += delegate
             {
                 _managerAutoCheckTimer.Stop();
                 AutoCheckManagerUpdate();
             };
-
-            _closeWaitTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-            _closeWaitTimer.Tick += delegate { _closeWaitTimer.Stop(); Close(); };
 
             if (!string.IsNullOrEmpty(smokeReport))
             {
@@ -745,6 +736,8 @@ namespace CpaManager
             {
                 if (_managerControl == null)
                 {
+                    if (_managerCheck != null) _managerCheck.RequestCancel();
+                    _managerCheck = null;
                     _managerGeneration++;
                     ManagerBusy = false;
                 }
@@ -772,14 +765,18 @@ namespace CpaManager
                 do
                 {
                     _cacheWriteRequested = false;
-                    string errors = await Task.Run(() => ProfileStore.Flush());
+                    string errors = await WorkScheduler.Operations.Run(() => ProfileStore.Flush());
                     if (!IsLoaded) return;
                     if (errors.Length > 0) WriteLog("版本缓存写入失败，配置仍可保存：" + errors);
                     if (ProfileStore.FinishMigration()) Save();
                 } while (_cacheWriteRequested && ProfileStore.IsDirty);
             }
             catch (Exception error) { WriteLog("保存版本缓存或迁移配置失败：" + error.Message); }
-            finally { _cacheWriting = false; }
+            finally
+            {
+                _cacheWriting = false;
+                CloseWhenIdle();
+            }
         }
 
         public void Save()
@@ -877,76 +874,63 @@ namespace CpaManager
             bool prerelease = IncludePrerelease;
             int gen = ++_managerGeneration;
 
-            Thread t = new Thread(delegate()
+            DownloadControl control = new DownloadControl();
+            _managerCheck = control;
+            WorkScheduler.Operations.Run(delegate
             {
-                try
-                {
-                    ManagerReleaseInfo rel = ManagerUpdateBackend.LatestRelease(route, prerelease);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Release, Generation = gen, Release = rel });
-                }
-                catch (Exception ex)
-                {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Error, Generation = gen, Text = ex.Message });
-                }
+                ManagerReleaseInfo rel = ManagerUpdateBackend.LatestRelease(route.WithControl(control), prerelease);
+                control.CheckCancel();
+                _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Release, Generation = gen, Release = rel });
+            }, error => ReportManagerFailure(gen, error), control.Dispose);
+        }
+
+        private void ReportManagerFailure(int generation, Exception error)
+        {
+            _managerEvents.Enqueue(new ManagerEvent
+            {
+                Generation = generation,
+                Kind = error is DownloadCancelled ? ManagerEventKind.Cancelled : ManagerEventKind.Error,
+                Text = error.Message
             });
-            t.IsBackground = true;
-            t.Start();
         }
 
         public void InstallManagerUpdate(Window dialogParent)
         {
             if (ManagerBusy || ManagerRelease == null || _closingInProgress) return;
+            ManagerReleaseInfo rel = ManagerRelease;
             Window owner = dialogParent ?? this;
-            for (int i = 0; i < _pages.Count; i++)
+            if (HasPageWork())
             {
-                if (_pages[i].Busy || _pages[i].Checking || _pages[i].PendingDownloads)
-                {
-                    PromptHelper.Info(owner, "操作进行中", "请等待项目操作完成后更新管理器。");
-                    return;
-                }
+                PromptHelper.Info(owner, "操作进行中", "请等待项目操作完成后更新管理器。");
+                return;
             }
             if (!PromptHelper.Confirm(owner, "更新管理器",
                 string.Format(CultureInfo.InvariantCulture,
                     "更新到 {0}？\n下载校验后管理器将自动关闭并重启。配置和两个项目的服务保持不变。\n\n是否立即开始异步下载并更新？",
-                    ManagerRelease.Tag), false))
+                    rel.Tag), false))
             {
                 return;
             }
+            if (_closingInProgress || ManagerBusy || !ReferenceEquals(rel, ManagerRelease)) return;
             ManagerBusy = true;
             ManagerProgressValue = null;
             if (_settingsWindow != null) _settingsWindow.RefreshManagerControls();
 
-            ManagerReleaseInfo rel = ManagerRelease;
             NetworkRoute route = BuildNetworkRoute();
             int workers = DownloadWorkers;
             int gen = ++_managerGeneration;
-            DownloadControl oldControl = _managerControl;
-            if (oldControl != null) { try { oldControl.Dispose(); } catch { } }
             DownloadControl control = new DownloadControl();
             _managerControl = control;
 
-            Thread t = new Thread(delegate()
+            WorkScheduler.Operations.Run(delegate
             {
-                try
-                {
-                    string stage = ManagerUpdateBackend.PrepareUpdate(AppPaths.Root, rel, route,
-                        delegate(double? p, string txt)
-                        {
-                            _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Progress, Generation = gen, Progress = p, Text = txt });
-                        }, workers, control);
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Ready, Generation = gen, Stage = stage });
-                }
-                catch (DownloadCancelled)
-                {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Cancelled, Generation = gen });
-                }
-                catch (Exception ex)
-                {
-                    _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Error, Generation = gen, Text = ex.Message });
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                string stage = ManagerUpdateBackend.PrepareUpdate(AppPaths.Root, rel, route,
+                    delegate(double? percent, string text)
+                    {
+                        _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Progress, Generation = gen, Progress = percent, Text = text });
+                    }, workers, control);
+                _managerEvents.Enqueue(new ManagerEvent { Kind = ManagerEventKind.Ready, Generation = gen, Stage = stage });
+            }, error => ReportManagerFailure(gen, error));
         }
 
         private IManagerPage ActiveTaskControlPage()
@@ -966,6 +950,16 @@ namespace CpaManager
                 }
             }
             return null;
+        }
+
+        internal void PostTaskEvents(Action drain)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                drain();
+                if (IsLoaded) RefreshLogTaskControls();
+                CloseWhenIdle();
+            }));
         }
 
         public void RefreshLogTaskControls()
@@ -1002,112 +996,110 @@ namespace CpaManager
             }
         }
 
-        private void PollManagerUpdate()
+        private void HandleManagerEvent(ManagerEvent ev)
         {
-            _softwareTasks.Drain();
-            RefreshLogTaskControls();
-            ManagerEvent ev;
-            while (_managerEvents.TryDequeue(out ev))
+            if (ev.Generation != _managerGeneration) return;
+            if (ev.Kind == ManagerEventKind.Progress)
             {
-                if (ev.Generation != _managerGeneration) continue;
-                if (ev.Kind == ManagerEventKind.Progress)
-                {
-                    ManagerProgressValue = ev.Progress;
-                    SetManagerStatus(ev.Text);
-                    continue;
-                }
-                ManagerBusy = false;
-                if (_managerControl != null)
-                {
-                    try { _managerControl.Dispose(); } catch { }
-                    _managerControl = null;
-                }
-                if (ev.Kind == ManagerEventKind.Release)
-                {
-                    Releases.ManagerRelease = ev.Release;
-                    Releases.ManagerLastCheck = UnixNow();
-                    bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release.Tag);
-                    ManagerProgressValue = 0;
-                    SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release.Tag) : ""));
-                    try { Save(); } catch { }
-                    ScheduleNextManagerAutoCheck();
-                }
-                else if (ev.Kind == ManagerEventKind.Cancelled)
-                {
-                    ManagerProgressValue = 0;
-                    SetManagerStatus("管理器更新已取消。");
-                }
-                else if (ev.Kind == ManagerEventKind.Error)
-                {
-                    Releases.ManagerLastCheck = UnixNow();
-                    ManagerProgressValue = 0;
-                    SetManagerStatus("管理器更新失败：" + ev.Text);
-                    try { Save(); } catch { }
-                    ScheduleNextManagerAutoCheck();
-                }
-                else if (ev.Kind == ManagerEventKind.Ready)
-                {
-                    ManagerProgressValue = 100;
-                    try
-                    {
-                        for (int i = 0; i < _pages.Count; i++)
-                        {
-                            if (_pages[i].Busy || _pages[i].Checking || _pages[i].PendingDownloads)
-                            {
-                                throw new InvalidOperationException("项目操作正在进行，请完成后重新更新管理器。");
-                            }
-                        }
-                        if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
-                        {
-                            throw new InvalidOperationException("设置尚未保存，请处理后重试。");
-                        }
-                        for (int i = 0; i < _pages.Count; i++)
-                        {
-                            if (!_pages[i].Persist(false)) throw new InvalidOperationException("设置保存失败，已取消更新。");
-                        }
-                        ManagerUpdateBackend.LaunchUpdate(AppPaths.ExecutablePath, ev.Stage);
-                        _forceCloseNow = true;
-                        Close();
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        ManagerProgressValue = 0;
-                        SetManagerStatus("管理器更新失败：" + ex.Message);
-                    }
-                }
-                if (_settingsWindow != null) _settingsWindow.RefreshManagerControls();
+                ManagerProgressValue = ev.Progress;
+                SetManagerStatus(ev.Text);
+                return;
             }
+            ManagerBusy = false;
+            _managerCheck = null;
+            if (_managerControl != null)
+            {
+                try { _managerControl.Dispose(); } catch { }
+                _managerControl = null;
+            }
+            if (ev.Kind == ManagerEventKind.Release)
+            {
+                Releases.ManagerRelease = ev.Release;
+                Releases.ManagerLastCheck = UnixNow();
+                bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release.Tag);
+                ManagerProgressValue = 0;
+                SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release.Tag) : ""));
+                try { Save(); } catch { }
+                ScheduleNextManagerAutoCheck();
+            }
+            else if (ev.Kind == ManagerEventKind.Cancelled)
+            {
+                ManagerProgressValue = 0;
+                SetManagerStatus("管理器更新已取消。");
+            }
+            else if (ev.Kind == ManagerEventKind.Error)
+            {
+                Releases.ManagerLastCheck = UnixNow();
+                ManagerProgressValue = 0;
+                SetManagerStatus("管理器更新失败：" + ev.Text);
+                try { Save(); } catch { }
+                ScheduleNextManagerAutoCheck();
+            }
+            else if (ev.Kind == ManagerEventKind.Ready)
+            {
+                ManagerProgressValue = 100;
+                try
+                {
+                    if (HasPageWork())
+                    {
+                        throw new InvalidOperationException("项目操作正在进行，请完成后重新更新管理器。");
+                    }
+                    if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
+                    {
+                        throw new InvalidOperationException("设置尚未保存，请处理后重试。");
+                    }
+                    for (int i = 0; i < _pages.Count; i++)
+                    {
+                        if (!_pages[i].Persist(false)) throw new InvalidOperationException("设置保存失败，已取消更新。");
+                    }
+                    ManagerUpdateBackend.LaunchUpdate(AppPaths.ExecutablePath, ev.Stage);
+                    _forceCloseNow = true;
+                    Close();
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    ManagerProgressValue = 0;
+                    SetManagerStatus("管理器更新失败：" + ex.Message);
+                }
+            }
+            if (_settingsWindow != null) _settingsWindow.RefreshManagerControls();
+        }
+
+        private bool HasPageWork()
+        {
+            foreach (IManagerPage page in _pages)
+            {
+                if (page.Busy || page.Checking || page.PendingDownloads) return true;
+            }
+            return false;
+        }
+
+        private void CloseWhenIdle()
+        {
+            if (!_closingInProgress || ManagerBusy || _cacheWriting || HasPageWork()) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                if (_closingInProgress && IsLoaded) Close();
+            }));
         }
 
         private void OnWindowClosing(object sender, CancelEventArgs e)
         {
             if (_forceCloseNow) return;
             _managerAutoCheckTimer.Stop();
-
-            bool anyBusy = ManagerBusy;
-            if (!anyBusy)
-            {
-                for (int i = 0; i < _pages.Count; i++)
-                {
-                    if (_pages[i].Busy || _pages[i].Checking || _pages[i].PendingDownloads)
-                    {
-                        anyBusy = true;
-                        break;
-                    }
-                }
-            }
-            if (anyBusy)
+            if (ManagerBusy || _cacheWriting || HasPageWork())
             {
                 e.Cancel = true;
                 if (!_closingInProgress)
                 {
                     _closingInProgress = true;
+                    if (_managerCheck != null) _managerCheck.RequestCancel();
                     if (_managerControl != null) { try { _managerControl.RequestCancel(); } catch { } }
                     for (int i = 0; i < _pages.Count; i++) _pages[i].RequestStop();
                     SetManagerStatus("正在停止下载；文件写入完成后自动退出…");
+                    CloseWhenIdle();
                 }
-                _closeWaitTimer.Start();
                 return;
             }
 
@@ -1135,9 +1127,8 @@ namespace CpaManager
         private void OnWindowClosed(object sender, EventArgs e)
         {
             try { _windowSaveTimer.Stop(); } catch { }
-            try { _managerPollTimer.Stop(); } catch { }
+            _managerEvents.Dispose();
             try { _managerAutoCheckTimer.Stop(); } catch { }
-            try { _closeWaitTimer.Stop(); } catch { }
             if (_managerControl != null) { try { _managerControl.Dispose(); } catch { } _managerControl = null; }
             for (int i = 0; i < _pages.Count; i++)
             {

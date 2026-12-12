@@ -32,8 +32,6 @@ namespace CpaManager
     public sealed class DownloadControl : IDisposable
     {
         public Action<DownloadProgress> TransferProgress;
-        private readonly ManualResetEventSlim _cancelled = new ManualResetEventSlim(false);
-        private readonly ManualResetEventSlim _paused = new ManualResetEventSlim(false);
         private readonly object _phaseLock = new object();
         private readonly object _reqLock = new object();
         private readonly List<HttpWebRequest> _activeRequests = new List<HttpWebRequest>();
@@ -47,13 +45,13 @@ namespace CpaManager
             if (req == null) return;
             lock (_reqLock)
             {
-                if (_isCancelled || _isPaused || _disposed)
+                if (!_isCancelled && !_disposed)
                 {
-                    try { req.Abort(); } catch { }
+                    _activeRequests.Add(req);
                     return;
                 }
-                _activeRequests.Add(req);
             }
+            try { req.Abort(); } catch { }
         }
 
         public void UnregisterRequest(HttpWebRequest req)
@@ -70,6 +68,7 @@ namespace CpaManager
             HttpWebRequest[] snapshot;
             lock (_reqLock)
             {
+                if (_activeRequests.Count == 0) return;
                 snapshot = _activeRequests.ToArray();
             }
             for (int i = 0; i < snapshot.Length; i++)
@@ -93,54 +92,35 @@ namespace CpaManager
             get { return _isPaused; }
         }
 
+        public bool CanPause
+        {
+            get { lock (_phaseLock) { return _phase == "running" && !_isCancelled && !_disposed; } }
+        }
+
         public void SetCancelled()
         {
-            lock (_phaseLock)
-            {
-                _isCancelled = true;
-                _isPaused = false;
-                if (!_disposed)
-                {
-                    try { _cancelled.Set(); _paused.Reset(); } catch (ObjectDisposedException) { }
-                }
-            }
-            AbortActiveRequests();
+            RequestCancel();
         }
 
         public bool RequestCancel()
         {
-            bool accepted = false;
             lock (_phaseLock)
             {
-                if (_phase != "committing")
-                {
-                    _isCancelled = true;
-                    _isPaused = false;
-                    if (!_disposed)
-                    {
-                        try { _cancelled.Set(); _paused.Reset(); } catch (ObjectDisposedException) { }
-                    }
-                    accepted = true;
-                }
+                if (_phase == "committing") return false;
+                if (_isCancelled) return true;
+                _isCancelled = true;
+                _isPaused = false;
+                Monitor.PulseAll(_phaseLock);
             }
-            if (accepted) AbortActiveRequests();
-            return accepted;
+            AbortActiveRequests();
+            return true;
         }
 
         public void BeginCommit()
         {
-            CheckCancel();
             lock (_phaseLock)
             {
-                if (_isCancelled)
-                {
-                    throw new DownloadCancelled("任务已取消，下载缓存已保留。");
-                }
-                _isPaused = false;
-                if (!_disposed)
-                {
-                    try { _paused.Reset(); } catch (ObjectDisposedException) { }
-                }
+                CheckCancel();
                 _phase = "committing";
             }
         }
@@ -159,25 +139,17 @@ namespace CpaManager
             lock (_phaseLock)
             {
                 _phase = "finished";
+                _isPaused = false;
+                Monitor.PulseAll(_phaseLock);
             }
         }
 
         public void Pause()
         {
-            bool pausedNow = false;
             lock (_phaseLock)
             {
-                if (_phase != "committing")
-                {
-                    _isPaused = true;
-                    if (!_disposed)
-                    {
-                        try { _paused.Set(); } catch (ObjectDisposedException) { }
-                    }
-                    pausedNow = true;
-                }
+                if (CanPause) _isPaused = true;
             }
-            if (pausedNow) AbortActiveRequests();
         }
 
         public void Resume()
@@ -185,23 +157,37 @@ namespace CpaManager
             lock (_phaseLock)
             {
                 _isPaused = false;
-                if (!_disposed)
-                {
-                    try { _paused.Reset(); } catch (ObjectDisposedException) { }
-                }
+                Monitor.PulseAll(_phaseLock);
             }
         }
 
         public void CheckCancel()
         {
-            while (_isPaused && !_isCancelled && !_disposed)
+            if (_isPaused)
             {
-                try { _cancelled.Wait(100); }
-                catch (ObjectDisposedException) { break; }
+                lock (_phaseLock)
+                {
+                    while (_isPaused) Monitor.Wait(_phaseLock);
+                }
             }
-            if (_isCancelled)
+            if (_isCancelled || _disposed)
             {
                 throw new DownloadCancelled("下载已中断，缓存已保留；支持分段的附件可在下次继续下载。");
+            }
+        }
+
+        internal static void Delay(int milliseconds, DownloadControl control)
+        {
+            if (control == null)
+            {
+                Thread.Sleep(milliseconds);
+                return;
+            }
+            lock (control._phaseLock)
+            {
+                control.CheckCancel();
+                Monitor.Wait(control._phaseLock, milliseconds);
+                control.CheckCancel();
             }
         }
 
@@ -211,9 +197,10 @@ namespace CpaManager
             {
                 if (_disposed) return;
                 _disposed = true;
-                try { _cancelled.Dispose(); } catch { }
-                try { _paused.Dispose(); } catch { }
+                _isPaused = false;
+                Monitor.PulseAll(_phaseLock);
             }
+            AbortActiveRequests();
         }
     }
 }

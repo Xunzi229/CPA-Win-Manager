@@ -192,6 +192,7 @@ namespace CpaManager
         public string GitHubMirror { get; private set; }
         public bool MirrorUseProxy { get; private set; }
         public Action<double?, string> Report { get; private set; }
+        internal DownloadControl Control { get; private set; }
 
         public NetworkRoute(string proxy, string githubMirror, bool mirrorUseProxy, Action<double?, string> report)
         {
@@ -201,14 +202,19 @@ namespace CpaManager
             Report = report;
         }
 
+        internal NetworkRoute WithControl(DownloadControl control)
+        {
+            return new NetworkRoute(Proxy, GitHubMirror, MirrorUseProxy, Report) { Control = control };
+        }
+
         public NetworkRoute WithReport(Action<double?, string> report)
         {
-            return new NetworkRoute(Proxy, GitHubMirror, MirrorUseProxy, report ?? Report);
+            return new NetworkRoute(Proxy, GitHubMirror, MirrorUseProxy, report ?? Report) { Control = Control };
         }
 
         public NetworkRoute WithoutMirror(Action<double?, string> report)
         {
-            return new NetworkRoute(Proxy, "", MirrorUseProxy, report ?? Report);
+            return new NetworkRoute(Proxy, "", MirrorUseProxy, report ?? Report) { Control = Control };
         }
     }
 }

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -151,7 +150,7 @@ namespace CpaManager
 
         private void StartBackupCleanup(Action<Action<double?, string>, DownloadControl> task)
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing)
+            if (_busy || PendingDownloads || _app.ManagerBusy || _app.IsClosing)
             {
                 SetStatus("请等待当前操作完成。");
                 return;
@@ -162,35 +161,27 @@ namespace CpaManager
             _ownsCancelEvent = true;
             _downloading = false;
             _cancelBtn.Visibility = Visibility.Visible;
+            _app.RefreshLogTaskControls();
             int token = _generation;
             DownloadControl control = _cancelEvent;
             SetWidgetStates(false);
 
-            Thread t = new Thread(delegate()
+            WorkScheduler.Operations.Run(delegate
             {
-                try
+                control.CheckCancel();
+                task((percent, text) => _events.Enqueue(new PageEvent
                 {
-                    task((percent, text) => _events.Enqueue(new PageEvent
-                    {
-                        Kind = PageEventKind.Progress, Token = token, Progress = percent, Text = text
-                    }), control);
-                }
-                catch (DownloadCancelled dc)
-                {
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Cancelled, Token = token, Text = dc.Message });
-                }
-                catch (Exception ex)
-                {
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Error, Token = token, Text = ex.Message });
-                }
-                finally
-                {
-                    control.Finish();
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Done, Token = token });
-                }
+                    Kind = PageEventKind.Progress, Token = token, Progress = percent, Text = text
+                }), control);
+            }, error => _events.Enqueue(new PageEvent
+            {
+                Kind = error is DownloadCancelled ? PageEventKind.Cancelled : PageEventKind.Error,
+                Token = token, Text = error.Message
+            }), delegate
+            {
+                control.Finish();
+                _events.Enqueue(new PageEvent { Kind = PageEventKind.Done, Token = token });
             });
-            t.IsBackground = true;
-            t.Start();
         }
 
         private void Check(bool allRows)
@@ -328,7 +319,7 @@ namespace CpaManager
             {
                 _grid.RefreshRowActionsById(identity);
                 SetWidgetStates(false);
-                if (!_tasks.HasPage(PageKey))
+                if (!_busy && !_tasks.HasPage(PageKey))
                 {
                     _cancelBtn.Visibility = Visibility.Collapsed;
                 }
@@ -362,6 +353,7 @@ namespace CpaManager
                     _pauseBtn.Content = "⏸";
                     _pauseBtn.Visibility = Visibility.Visible;
                 }
+                _app.RefreshLogTaskControls();
             }
             else if (message.Kind == SoftwareEventKind.Catalog)
             {
@@ -393,61 +385,60 @@ namespace CpaManager
             }
         }
 
-        private void Poll()
+        private void HandlePageEvent(PageEvent ev)
         {
-            PageEvent ev;
-            while (_events.TryDequeue(out ev))
+            if (ev.Kind == PageEventKind.Backups)
             {
-                if (ev.Kind == PageEventKind.Backups)
+                _backupScanRunning = false;
+                if (ev.Token != _backupScanGen) RefreshBackupCacheAsync();
+                else if (ev.BackupLabels == null) Write("备份扫描失败：" + ev.Text);
+                else
                 {
-                    if (ev.Token == _backupScanGen && ev.BackupLabels != null)
-                    {
-                        _rowBackupLabels.Clear();
-                        foreach (KeyValuePair<string, string> kv in ev.BackupLabels) _rowBackupLabels[kv.Key] = kv.Value;
-                        _anyBackupAvailable = ev.AnyBackup;
-                        _grid.RefreshAllActions();
-                        RefreshClearAllButton();
-                    }
-                    continue;
+                    _rowBackupLabels.Clear();
+                    foreach (KeyValuePair<string, string> kv in ev.BackupLabels) _rowBackupLabels[kv.Key] = kv.Value;
+                    _anyBackupAvailable = ev.AnyBackup;
+                    _grid.RefreshAllActions();
+                    RefreshClearAllButton();
                 }
-                if (ev.Kind == PageEventKind.Done)
+                return;
+            }
+            if (ev.Kind == PageEventKind.Done)
+            {
+                _busy = false;
+                _downloading = false;
+                _pauseBtn.Visibility = Visibility.Collapsed;
+                if (!_tasks.HasPage(PageKey)) _cancelBtn.Visibility = Visibility.Collapsed;
+                _progressBar.IsIndeterminate = false;
+                SetWidgetStates(false);
+                UpdateLabels(null);
+                RefreshBackupCacheAsync();
+            }
+            else if (ev.Token != _generation)
+            {
+                return;
+            }
+            else if (ev.Kind == PageEventKind.Progress)
+            {
+                if (_cancelEvent.IsCancelled || _cancelEvent.IsPaused) return;
+                if (_cancelEvent.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 75.0))
                 {
-                    _busy = false;
                     _downloading = false;
                     _pauseBtn.Visibility = Visibility.Collapsed;
-                    _cancelBtn.Visibility = Visibility.Collapsed;
-                    _progressBar.IsIndeterminate = false;
                     SetWidgetStates(false);
-                    UpdateLabels(null);
-                    RefreshBackupCacheAsync();
                 }
-                else if (ev.Token != _generation)
-                {
-                    continue;
-                }
-                else if (ev.Kind == PageEventKind.Progress)
-                {
-                    if (_cancelEvent.IsCancelled || _cancelEvent.IsPaused) continue;
-                    if (_cancelEvent.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 75.0))
-                    {
-                        _downloading = false;
-                        _pauseBtn.Visibility = Visibility.Collapsed;
-                        SetWidgetStates(false);
-                    }
-                    _progress.Report(_cancelEvent, ev.Progress, ev.Text);
-                }
-                else if (ev.Kind == PageEventKind.Error || ev.Kind == PageEventKind.Cancelled)
-                {
-                    SetStatus(ev.Text);
-                    Write(ev.Text);
-                }
+                _progress.Report(_cancelEvent, ev.Progress, ev.Text);
+            }
+            else if (ev.Kind == PageEventKind.Error || ev.Kind == PageEventKind.Cancelled)
+            {
+                SetStatus(ev.Text);
+                Write(ev.Text);
             }
         }
 
         public void DisposeResources()
         {
             _autoSave.Stop();
-            try { _pollTimer.Stop(); } catch { }
+            _events.Dispose();
             if (_ownsCancelEvent && _cancelEvent != null)
             {
                 try { _cancelEvent.Dispose(); } catch { }

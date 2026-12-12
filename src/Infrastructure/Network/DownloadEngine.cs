@@ -63,7 +63,7 @@ namespace CpaManager
                     if (!(ex is WebException) && !(ex is IOException)) throw;
                     if (attempt == 2) throw;
                 }
-                Thread.Sleep(attempt == 0 ? 300 : 800);
+                DownloadControl.Delay(attempt == 0 ? 300 : 800, cancel);
             }
             throw new InvalidOperationException("连接失败。");
         }
@@ -293,7 +293,7 @@ namespace CpaManager
                                                 {
                                                     CheckCancel(cancel);
                                                     if (Volatile.Read(ref stoppedFlag) != 0) return;
-                                                    read = resp.Stream.Read(buf, 0, buf.Length);
+                                                    read = resp.Read(buf);
                                                     if (read <= 0) break;
                                                     if (offset + read > partTotal)
                                                     {
@@ -322,7 +322,7 @@ namespace CpaManager
                                         if (ex is DownloadCancelled || ex is RangeUnsupportedException || ex is InvalidOperationException) throw;
                                         if (attempt == 2) throw;
                                     }
-                                    Thread.Sleep(attempt == 0 ? 300 : 800);
+                                    DownloadControl.Delay(attempt == 0 ? 300 : 800, cancel);
                                 }
                                 throw new InvalidOperationException("分段下载失败。");
                             }
@@ -331,7 +331,7 @@ namespace CpaManager
                                 Volatile.Write(ref stoppedFlag, 1);
                                 errors[partIndex] = ex;
                             }
-                        }, TaskCreationOptions.LongRunning);
+                        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                     }
                     Task.WaitAll(tasks);
                     CheckCancel(cancel);
@@ -389,8 +389,7 @@ namespace CpaManager
                         int read;
                         while (true)
                         {
-                            CheckCancel(cancel);
-                            read = resp.Stream.Read(buf, 0, buf.Length);
+                            read = resp.Read(buf);
                             if (read <= 0) break;
                             output.Write(buf, 0, read);
                             received += read;

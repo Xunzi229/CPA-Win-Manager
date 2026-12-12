@@ -124,6 +124,7 @@ namespace CpaManager
                             int read;
                             while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
                             {
+                                if (cancel != null) cancel.CheckCancel();
                                 totalWritten += read;
                                 if (totalWritten > maxExeBytes)
                                 {
@@ -137,6 +138,7 @@ namespace CpaManager
                     {
                         throw new InvalidOperationException("管理器程序架构不匹配，已取消更新。");
                     }
+                    if (cancel != null) cancel.BeginCommit();
                     if (report != null) report(100, "下载及校验完成，准备重启管理器。");
                     return stage;
                 }

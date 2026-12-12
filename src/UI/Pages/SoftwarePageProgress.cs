@@ -33,6 +33,7 @@ namespace CpaManager
             else
             {
                 control.Pause();
+                if (!control.IsPaused) return;
                 _pause.Content = "▶";
                 _bar.IsIndeterminate = false;
                 _status("已暂停下载，点击 ▶ 继续。");

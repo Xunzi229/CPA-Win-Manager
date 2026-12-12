@@ -44,6 +44,13 @@ mac/                            # macOS 独立实现
 - `ReleaseCatalog` 提供版本查找和标签列表，`ReleaseSelection` 记录版本和附件选择，`InstallerRefresh` 将目录与选择一起交给界面。检查结果不再借用软件配置中的 `release_catalog` 字段传递。GitHub 原始响应、缓存记录和部分后端接口仍使用字典，磁盘格式不变。
 - `SoftwareJobKind` 描述队列类型，`InstallerAction` 描述安装操作，`SoftwareTaskEvent` 用工厂方法构造带类型的事件。进度、版本结果和已完成的下载使用各自的字段传递。各页面独有的扫描、备份和自更新事件使用局部枚举，表格动作字符串只在界面入口解析。
 
+## 后台任务与 UI 调度
+
+- `WorkScheduler.Operations` 最多并行执行 8 个顶层操作，包含项目操作、软件任务、管理器更新、软件库搜索和缓存写入。`WorkScheduler.Scans` 独立限制为 2 个并发扫描，用于项目状态、备份和已安装软件。重复的备份刷新只在扫描结束后补做最新一次。两者使用系统线程池，不为每次页面操作新建线程。
+- `SoftwareTasks` 仍在 UI 线程维护行状态和等待队列。两个软件页面合计最多并发检查 4 项、同时下载 1 项。文件分段数由下载设置控制，分段显式使用默认调度器，避免父任务占满调度名额后等待子任务。进程输出管道仍使用专用读取线程。
+- `TaskEventQueue<TEvent>` 按入队顺序交付事件，首次入队经 `MainWindow.PostTaskEvents` 投递到 WPF `Dispatcher` 的后台优先级，同一队列不重复投递。每批最多 32 条，每处理一条后检查 8 毫秒预算，剩余事件在下一批继续。页面释放后丢弃迟到事件。单次返回值可用 `await` 回到 UI 线程；定时器只用于定期刷新、自动检查、防抖等需要计时的场景。
+- `DownloadControl` 在暂停时等待信号，继续或取消时唤醒。版本检查与搜索通过 `NetworkRoute.WithControl` 绑定本次操作，派生路由继承控制器。取消可中断连接、响应正文读取和重试等待；`BeginCommit` 后拒绝暂停与取消。关闭窗口时请求停止可中断操作，等待业务任务收尾及正在进行的缓存写入，再由完成通知触发关闭。
+
 ## 软件页面共享流程
 
 - `MainWindow.CreateSoftwareBatch` 为每次操作捕获页面、版本会话、网络路由和下载并发数。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。

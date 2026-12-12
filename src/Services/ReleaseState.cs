@@ -30,6 +30,7 @@ namespace CpaManager
                 }
             }
             List<Dictionary<string, object>> catalog = _fetch(repo, route, IncludePrerelease);
+            if (route != null && route.Control != null) route.Control.CheckCancel();
             if (!_catalogs.Put(repo, catalog, IncludePrerelease, null))
                 throw new InvalidOperationException("版本目录无效，请重新检查。");
             return new ReleaseCatalog(catalog);

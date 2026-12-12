@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
 
@@ -18,20 +17,11 @@ namespace CpaManager
             {
                 Write("正在扫描 Windows 已安装软件记录…");
             }
-            Thread t = new Thread(delegate()
+            WorkScheduler.Scans.Run(delegate
             {
-                try
-                {
-                    List<InstalledRecord> records = InstalledSoftware.ScanInstalled();
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.Installed, Records = records, Silent = silent });
-                }
-                catch (Exception ex)
-                {
-                    _events.Enqueue(new PageEvent { Kind = PageEventKind.InstalledError, Text = ex.Message });
-                }
-            });
-            t.IsBackground = true;
-            t.Start();
+                List<InstalledRecord> records = InstalledSoftware.ScanInstalled();
+                _events.Enqueue(new PageEvent { Kind = PageEventKind.Installed, Records = records, Silent = silent });
+            }, error => _events.Enqueue(new PageEvent { Kind = PageEventKind.InstalledError, Text = error.Message }));
         }
 
         private void AssociateInstalled()
