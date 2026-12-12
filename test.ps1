@@ -37,7 +37,7 @@ foreach ($reference in $refs) { $cscArgs += "/r:$reference" }
 
 $layerSources = @(Join-Path $srcDir 'AppVersion.cs')
 $layerCheck = Join-Path $buildDir 'LayerCheck.dll'
-foreach ($layer in @('Core', 'Infrastructure', 'Services')) {
+foreach ($layer in @('Core', 'Infrastructure', 'Services', 'UI\ViewModels')) {
     $prefix = (Join-Path $srcDir $layer) + '\'
     $sources = @($srcFiles | Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
     if (!$sources.Count) { throw "Missing source layer: $layer" }

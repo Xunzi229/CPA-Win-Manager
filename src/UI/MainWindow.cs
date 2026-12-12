@@ -93,12 +93,8 @@ namespace CpaManager
         public string ManagerStatusText { get; private set; }
         public bool IsClosing { get { return _closingInProgress; } }
 
-        internal SoftwareProfileStore ProfileStore { get; private set; }
+        private SoftwareProfileStore ProfileStore { get; set; }
         internal OperationLog Log { get; private set; }
-        internal void UpdateSoftwareDownload(SoftwareJob job, SoftwareTaskEvent message, string name)
-        {
-            _logPanel.UpdateDownload(job, message, name);
-        }
 
         public SoftwareTasks SharedTasks { get { return _softwareTasks; } }
         public bool ProxyEnabled { get { return JsonUtil.GetBool(ProxySettings, "enabled", false); } }
@@ -365,8 +361,17 @@ namespace CpaManager
 
             _cliPage = new ProjectPage(this, "cli", !string.IsNullOrEmpty(smokeReport));
             _plusPage = new ProjectPage(this, "plus", !string.IsNullOrEmpty(smokeReport));
-            _portablePage = new PortablePage(this, AppPaths.Root);
-            _installerPage = new InstallerPage(this);
+            var session = new SoftwareTaskSession(_softwareTasks, ProfileStore, Releases, BuildNetworkRoute, () => DownloadWorkers);
+            session.CatalogChanged += SaveCatalogs;
+            var portableTasks = new PortableTasksViewModel(session, CustomProfiles, Log);
+            var installerTasks = new InstallerTasksViewModel(session, InstallerProfiles, Log);
+            foreach (var tasks in new SoftwareTasksViewModel[] { portableTasks, installerTasks })
+            {
+                tasks.DownloadChanged += _logPanel.UpdateDownload;
+                tasks.ControlsChanged += RefreshLogTaskControls;
+            }
+            _portablePage = new PortablePage(this, AppPaths.Root, portableTasks);
+            _installerPage = new InstallerPage(this, installerTasks);
 
             _pages.Add(_cliPage);
             _pages.Add(_plusPage);
@@ -622,11 +627,6 @@ namespace CpaManager
             return new NetworkRoute(ProxyEnabled ? ProxyUrl.Trim() : "", GitHubMirror, MirrorUseProxy, null);
         }
 
-        internal SoftwareTaskBatch CreateSoftwareBatch(string page, List<Dictionary<string, object>> profiles, bool allRows)
-        {
-            return new SoftwareTaskBatch(_softwareTasks, page, profiles, Releases, BuildNetworkRoute(), DownloadWorkers, allRows);
-        }
-
         private void SavePreference(string context)
         {
             try { Save(); }
@@ -767,7 +767,7 @@ namespace CpaManager
             if (!string.IsNullOrEmpty(errors)) Log.Report("版本缓存写入失败，配置仍可保存", new OperationFailure(FailureKind.Storage, errors));
         }
 
-        internal async void SaveCatalogs()
+        private async void SaveCatalogs()
         {
             if (!string.IsNullOrEmpty(_smokeReport)) return;
             if (_cacheWriting)

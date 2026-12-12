@@ -17,9 +17,10 @@ src/
     Configuration/              # AppConfig 配置规则、SoftwareProfileStore 迁移与恢复
     Diagnostics/                # 异常分类、日志条目、提示与记录策略
   UI/                           # 主窗口、窗口状态、WPF 主题与通知
-    Controls/                   # 日志面板、冻结操作表格、表格行模型与高度调节
+    Controls/                   # 日志面板、软件任务面板、冻结操作表格、表格行模型与高度调节
     Dialogs/                    # 设置、软件库、已安装软件关联、目录选择与提示框
     Pages/                      # IManagerPage、项目、免安装和安装向导页面
+    ViewModels/                 # 软件任务状态、命令、批量操作与结果处理
 tests/
   CpaManagerTests.cs            # 零依赖 C# 单元测试与本地 HTTP 集成测试
 build.ps1 / build.bat           # 调用系统自带 csc.exe 的构建脚本（含优雅关闭与重启生命周期）
@@ -34,7 +35,7 @@ mac/                            # macOS 独立实现
 ## 源码分层约定
 
 - 依赖方向为 `UI → Services → Infrastructure → Core`。上层可以直接使用更低层，反向引用不允许。`Program.cs` 负责启动，`AppVersion.cs` 各层可用。各目录沿用 `CpaManager` 命名空间，不引入新的运行时程序集。
-- `build.ps1` 和 `test.ps1` 递归收集 `src/` 下的 `.cs` 文件。测试先用 `csc.exe` 累加编译前三个非界面层，检查各层不依赖更高层；完整测试用测试入口替代 `src/Program.cs`。生成代码和临时文件放在 `.build/`，不要放入 `src/`。
+- `build.ps1` 和 `test.ps1` 递归收集 `src/` 下的 `.cs` 文件。测试先用 `csc.exe` 依次累加编译 `Core`、`Infrastructure`、`Services` 和 `UI/ViewModels`，检查各层不依赖更高层，确保 ViewModel 无需主窗口、页面和自定义控件即可编译。完整测试用测试入口替代 `src/Program.cs`。生成代码和临时文件放在 `.build/`，不要放入 `src/`。
 - 独立职责按类型拆分，小型配套类型可与主要类型同文件。`PortablePage` 和 `InstallerPage` 使用 `partial`：主文件保留字段、构造及界面初始化，`.Profiles.cs` 处理条目编辑与保存，`.Tasks.cs` 处理任务和事件，`PortablePage.Backups.cs` 负责备份列表和清理。
 - 配置文件读写在 `Infrastructure/Storage/SettingsStore.cs`，版本目录落盘在 `Infrastructure/Storage/ReleaseCache.cs`。跨两者的迁移和恢复由 `Services/Configuration/SoftwareProfileStore.cs` 协调，查询会话由 `Services/ReleaseState.cs` 管理。
 
@@ -59,12 +60,14 @@ mac/                            # macOS 独立实现
 - `MainWindow.Log.ForSource` 为页面和对话框绑定来源。`Info`、`Warn` 记录普通消息；`Report` 写一条带分类的记录并返回状态文案，调用者可以选择同时显示通知。静默保存和批量操作不逐条弹窗。状态保留外层说明，日志补充未包含的底层原因。多行消息的各行共用时间戳、级别和来源。
 - 管理器运行日志沿用当前窗口的有界日志面板，不新增日志文件，也不改变子进程的 `manager-service.log`。程序入口无法继续运行时向标准错误输出记录并返回非零退出码；正常交互模式下另显示错误对话框，冒烟测试模式不弹窗。
 
-## 软件页面共享流程
+## 软件页面的轻量级 MVVM
 
-- `MainWindow.CreateSoftwareBatch` 为每次操作捕获页面、版本会话、网络路由和下载并发数。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。
+- `MainWindow` 为两个软件页面组装同一个 `SoftwareTaskSession`，分别注入 `PortableTasksViewModel`、`InstallerTasksViewModel`，并订阅任务控制、下载计量和目录保存事件。页面保留表格编辑、对话框、确认、配置保存和系统启动操作。项目页面仍通过原有 `IManagerPage` 接口与主窗口协作。
+- `SoftwareTasksViewModel` 不持有窗口或控件。`SoftwareTaskPanel` 通过 `INotifyPropertyChanged` 单向绑定状态、进度和可见性，暂停、继续和取消使用 `ICommand`。日志面板通过 `IManagerPage` 读取同一份状态，不再从按钮可见性反推任务能否暂停。安装向导收到 `Transfer` 后才支持暂停；进入提交阶段或进度达到 75% 时禁用暂停。进度照常刷新，仅重复下载日志按 1.5 秒间隔输出。
+- `PortableTasksViewModel` 汇总批量检查结果，并单独管理备份清理的取消与提交保护。`InstallerTasksViewModel` 管理已安装软件索引、批量跳过策略和下载历史合并。安装包即使在提交时收到取消请求，仍保存历史，但不请求启动安装器。
+- `SoftwareTaskSession` 在每次操作时捕获版本会话、网络路由和下载并发数，并按当前偏好读写版本目录。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。
 - 工作线程只使用提交时的参数和快照。回调在界面线程上用 `SoftwareProfiles` 核对行 ID 和原仓库地址，旧会话的版本结果转为 `StaleRelease`，但仍处理 `Done`。`InstallerDownloadResult` 只携带历史、文件路径和启动意图，不回写旧版本或附件选择。
 - `SoftwareProfiles.FindByRepository` 对新增和编辑的软件源做规范化查重。`ProfileAutoSave` 合并 600 毫秒内的保存请求，页面或管理器忙时延后；显式保存和页面销毁时停止计时。页面各自保留输入校验、失败提示和安装确认。
-- `SoftwarePageProgress` 统一暂停、继续、进度显示和下载日志节流。进度照常刷新，仅重复下载日志按 1.5 秒间隔输出。
 
 ## 版本查询与设置切换
 

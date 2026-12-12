@@ -12,7 +12,7 @@ namespace CpaManager
         {
             if (_localScanning || _app.IsClosing) return;
             _localScanning = true;
-            bool isFirst = !_localScanned;
+            bool isFirst = !_tasks.Scanned;
             if (!silent || isFirst)
             {
                 _log.Info("正在扫描 Windows 已安装软件记录…");
@@ -28,13 +28,13 @@ namespace CpaManager
         {
             Dictionary<string, object> prof = CurrentProfile();
             if (prof == null || Busy || _app.ManagerBusy) return;
-            if (!_localScanned)
+            if (!_tasks.Scanned)
             {
                 RefreshInstalled(false);
-                _statusText.Text = "正在读取系统软件列表，请稍后再选择关联。";
+                _tasks.Status = "正在读取系统软件列表，请稍后再选择关联。";
                 return;
             }
-            List<InstalledRecord> snapshot = new List<InstalledRecord>(_installedRecords);
+            List<InstalledRecord> snapshot = _tasks.InstalledSnapshot();
             AssociateInstalledWindow dlg = new AssociateInstalledWindow(_app, JsonUtil.GetString(prof, "name", ""), snapshot,
                 delegate(InstalledRecord rec) { return BindInstalled(prof, rec); });
             dlg.ShowDialog();
@@ -56,7 +56,7 @@ namespace CpaManager
             }
             UpdateRow(prof);
             string msg = JsonUtil.GetString(prof, "name", "") + "：已关联 " + record.Name;
-            _statusText.Text = msg;
+            _tasks.Status = msg;
             _log.Info(msg);
             return true;
         }
@@ -76,52 +76,52 @@ namespace CpaManager
             }
             UpdateRow(prof);
             string name = JsonUtil.GetString(prof, "name", "");
-            _statusText.Text = name + "：已取消关联，需要时可重新手动关联。";
+            _tasks.Status = name + "：已取消关联，需要时可重新手动关联。";
             _log.Info(name + "：已取消关联。");
         }
 
         private void OpenInstalledFolder()
         {
             Dictionary<string, object> prof = CurrentProfile();
-            InstalledRecord installed = prof != null ? InstalledSoftware.MatchInstalled(prof, _installedIndex) : null;
+            InstalledRecord installed = prof != null ? _tasks.MatchInstalled(prof) : null;
             string dir = installed != null ? installed.Directory : null;
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
             {
-                _statusText.Text = "未找到安装目录，请刷新本地版本或手动关联已安装软件。";
+                _tasks.Status = "未找到安装目录，请刷新本地版本或手动关联已安装软件。";
                 return;
             }
-            DesktopActions.Open(_log, dir, "打开安装目录失败", text => _statusText.Text = text);
+            DesktopActions.Open(_log, dir, "打开安装目录失败", text => _tasks.Status = text);
         }
 
         private void CopyInstalledFolder()
         {
             Dictionary<string, object> prof = CurrentProfile();
-            InstalledRecord installed = prof != null ? InstalledSoftware.MatchInstalled(prof, _installedIndex) : null;
+            InstalledRecord installed = prof != null ? _tasks.MatchInstalled(prof) : null;
             string dir = installed != null ? installed.Directory : null;
             if (string.IsNullOrEmpty(dir))
             {
-                _statusText.Text = "系统记录中未提供安装目录。";
+                _tasks.Status = "系统记录中未提供安装目录。";
                 return;
             }
             if (!DesktopActions.Copy(_log, dir)) return;
-            _statusText.Text = "安装目录已复制：" + dir;
+            _tasks.Status = "安装目录已复制：" + dir;
         }
 
         private void UninstallSelected()
         {
             Dictionary<string, object> prof = CurrentProfile();
             if (prof != null && RowPending(JsonUtil.GetString(prof, "id", ""))) return;
-            InstalledRecord installed = prof != null ? InstalledSoftware.MatchInstalled(prof, _installedIndex) : null;
+            InstalledRecord installed = prof != null ? _tasks.MatchInstalled(prof) : null;
             if (installed == null)
             {
-                _statusText.Text = "请先关联已安装软件，再执行卸载。";
+                _tasks.Status = "请先关联已安装软件，再执行卸载。";
                 return;
             }
             if (!PromptHelper.Confirm(_app, "卸载软件", "打开“" + installed.Name + "”的系统卸载程序？", false)) return;
             try
             {
                 InstalledSoftware.LaunchUninstaller(installed);
-                _statusText.Text = JsonUtil.GetString(prof, "name", "") + "：已打开卸载程序，完成后自动刷新本地版本。";
+                _tasks.Status = JsonUtil.GetString(prof, "name", "") + "：已打开卸载程序，完成后自动刷新本地版本。";
                 if (_uninstallTimer != null) _uninstallTimer.Stop();
                 _uninstallTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
                 _uninstallTimer.Tick += delegate
@@ -133,7 +133,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = _log.Report("卸载失败", ex);
+                _tasks.Status = _log.Report("卸载失败", ex);
             }
         }
 
@@ -151,11 +151,11 @@ namespace CpaManager
             if (Busy || RowPending(rowId) || prof == null || JsonUtil.GetString(prof, "id", "") != rowId) return false;
             string repo;
             try { repo = RepositoryUtil.Normalize(value); }
-            catch (Exception ex) { _statusText.Text = _log.Report("软件源校验失败", ex); return false; }
+            catch (Exception ex) { _tasks.Status = _log.Report("软件源校验失败", ex); return false; }
 
-            if (SoftwareProfiles.FindByRepository(_app.InstallerProfiles, repo, prof) != null)
+            if (SoftwareProfiles.FindByRepository(_tasks.Profiles, repo, prof) != null)
             {
-                _statusText.Text = "该 GitHub 软件源已存在，请使用对应的软件记录。";
+                _tasks.Status = "该 GitHub 软件源已存在，请使用对应的软件记录。";
                 return false;
             }
             Dictionary<string, object> previous = (Dictionary<string, object>)JsonUtil.DeepClone(prof);
@@ -191,7 +191,7 @@ namespace CpaManager
                 return false;
             }
             UpdateRow(prof);
-            _statusText.Text = "GitHub 地址已保存，请检查此行获取新软件源的附件。";
+            _tasks.Status = "GitHub 地址已保存，请检查此行获取新软件源的附件。";
             return true;
         }
 
@@ -205,7 +205,7 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = _log.Report("配置保存失败", ex, !quiet);
+                _tasks.Status = _log.Report("配置保存失败", ex, !quiet);
                 return false;
             }
         }
@@ -213,7 +213,7 @@ namespace CpaManager
         public void ResetRemoteVersions()
         {
             _grid.CloseEditor();
-            foreach (Dictionary<string, object> profile in _app.InstallerProfiles) UpdateRow(profile, true);
+            foreach (Dictionary<string, object> profile in _tasks.Profiles) UpdateRow(profile, true);
             _grid.ApplyOrder();
             _grid.RefreshAllActions();
         }
@@ -230,9 +230,9 @@ namespace CpaManager
             Dictionary<string, object> asset = InstallerBackend.SelectedAsset(prof);
             string pkg = asset != null ? JsonUtil.GetString(asset, "name", "—") :
                 (string.IsNullOrEmpty(profile.PreferredAsset) ? "—" : "未找到同类型附件");
-            InstalledRecord installed = InstalledSoftware.MatchInstalled(prof, _installedIndex);
+            InstalledRecord installed = _tasks.MatchInstalled(prof);
             string local;
-            if (!_localScanned) local = "检测中…";
+            if (!_tasks.Scanned) local = "检测中…";
             else if (installed != null) local = !string.IsNullOrEmpty(installed.Version) ? installed.Version : "版本未知";
             else local = !string.IsNullOrEmpty(profile.InstalledId) ? "未检测到" : "未关联";
 
@@ -246,7 +246,7 @@ namespace CpaManager
                 asset != null ? DownloadEngine.SizeText(JsonUtil.GetLong(asset, "size")) : "—"
             };
 
-            ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+            ReleaseCatalog catalog = _tasks.Catalog(profile);
             Dictionary<string, object> latest = catalog.Latest ?? release;
             bool hasNewer = installed != null && latest != null &&
                             VersionUtil.InstalledUpdateAvailable(installed.Version, JsonUtil.GetString(latest, "tag", ""));
@@ -268,7 +268,7 @@ namespace CpaManager
             if (colKey == "version")
             {
                 SoftwareProfile profile = new SoftwareProfile(prof);
-                ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+                ReleaseCatalog catalog = _tasks.Catalog(profile);
                 return new KeyValuePair<List<string>, string>(catalog.Tags(), JsonUtil.GetString(profile.Release, "tag", ""));
             }
             Dictionary<string, object> curRel = JsonUtil.GetDict(prof, "release") ?? new Dictionary<string, object>(StringComparer.Ordinal);
@@ -288,7 +288,7 @@ namespace CpaManager
             if (colKey == "version")
             {
                 SoftwareProfile profile = new SoftwareProfile(prof);
-                ReleaseCatalog catalog = _app.ProfileStore.InstallerCatalog(profile, _app.IncludePrerelease);
+                ReleaseCatalog catalog = _tasks.Catalog(profile);
                 Dictionary<string, object> rel = catalog.Find(value);
                 if (rel == null) return;
                 Dictionary<string, object> prev = profile.Snapshot().Data;
@@ -300,14 +300,14 @@ namespace CpaManager
                     foreach (KeyValuePair<string, object> kv in prev) prof[kv.Key] = kv.Value;
                     return;
                 }
-                _progressBar.Value = 0;
+                _tasks.ResetProgress();
                 UpdateRow(prof);
                 return;
             }
             if (colKey == "package")
             {
                 GitHubBackend.RememberAsset(prof, value ?? "", JsonUtil.GetString(JsonUtil.GetDict(prof, "release"), "tag", ""));
-                _progressBar.Value = 0;
+                _tasks.ResetProgress();
                 UpdateRow(prof);
                 Persist(false);
             }
@@ -324,7 +324,7 @@ namespace CpaManager
             _libraryWindow = new SoftwareLibraryWindow(
                 _app,
                 delegate(CatalogEntry entry, Window w) { return Add(entry.Repository, entry.Name, false); },
-                address => SoftwareProfiles.FindByRepository(_app.InstallerProfiles, address) != null,
+                address => SoftwareProfiles.FindByRepository(_tasks.Profiles, address) != null,
                 delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
                 delegate { return _app.BuildNetworkRoute(); },
                 false);
@@ -342,10 +342,10 @@ namespace CpaManager
             }
             catch (Exception ex)
             {
-                _statusText.Text = _log.Report("软件源校验失败", ex);
+                _tasks.Status = _log.Report("软件源校验失败", ex);
                 return false;
             }
-            Dictionary<string, object> prof = SoftwareProfiles.FindByRepository(_app.InstallerProfiles, repo);
+            Dictionary<string, object> prof = SoftwareProfiles.FindByRepository(_tasks.Profiles, repo);
             bool created = prof == null;
             if (created)
             {
@@ -359,7 +359,7 @@ namespace CpaManager
                 prof["selected_asset"] = "";
                 prof["preferred_asset"] = "";
                 prof["history"] = new List<object>();
-                _app.InstallerProfiles.Add(prof);
+                _tasks.Profiles.Add(prof);
                 UpdateRow(prof);
             }
             string id = JsonUtil.GetString(prof, "id", "");
@@ -372,7 +372,7 @@ namespace CpaManager
             }
             if (created)
             {
-                _app.InstallerProfiles.Remove(prof);
+                _tasks.Profiles.Remove(prof);
                 _grid.RemoveRow(id);
             }
             return false;
@@ -399,11 +399,11 @@ namespace CpaManager
             List<object> hist = JsonUtil.GetList(prof, "history");
             if (hist != null && hist.Count > 0)
             {
-                _statusText.Text = "请先清空此行下载包，再移除记录。";
+                _tasks.Status = "请先清空此行下载包，再移除记录。";
                 return;
             }
             string id = JsonUtil.GetString(prof, "id", "");
-            _app.InstallerProfiles.Remove(prof);
+            _tasks.Profiles.Remove(prof);
             _grid.RemoveRow(id);
             Persist(false);
         }

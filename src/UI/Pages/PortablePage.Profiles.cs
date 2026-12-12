@@ -12,23 +12,10 @@ namespace CpaManager
     {
         private Dictionary<string, object> FindProfileById(string id)
         {
-            return SoftwareProfiles.FindById(_app.CustomProfiles, id);
+            return SoftwareProfiles.FindById(_tasks.Profiles, id);
         }
 
-        private static string ProfileLabel(Dictionary<string, object> profile)
-        {
-            string dir = JsonUtil.GetString(profile, "directory", "");
-            return !string.IsNullOrEmpty(dir) ? dir : JsonUtil.GetString(profile, "name", "");
-        }
-
-        private void SetStatus(string text)
-        {
-            _statusText.Text = text ?? "";
-            bool showAdmin = (text != null) &&
-                ((text.Contains("无法结束占用安装目录的进程") && text.Contains("请以相同权限运行管理器")) ||
-                 (text.Contains("无法停止占用安装目录的服务") && text.Contains("请以管理员身份运行管理器")));
-            _restartAdminBtn.Visibility = showAdmin ? Visibility.Visible : Visibility.Collapsed;
-        }
+        private void SetStatus(string text) { _tasks.Status = text; }
 
         private void SetSaveStatus(string text)
         {
@@ -54,10 +41,10 @@ namespace CpaManager
         public void UpdateLabels(Dictionary<string, object> only)
         {
             HashSet<string> desired = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < _app.CustomProfiles.Count; i++) desired.Add(JsonUtil.GetString(_app.CustomProfiles[i], "id", ""));
+            for (int i = 0; i < _tasks.Profiles.Count; i++) desired.Add(JsonUtil.GetString(_tasks.Profiles[i], "id", ""));
             _grid.RemoveMissingRows(desired);
 
-            List<Dictionary<string, object>> targets = only != null ? new List<Dictionary<string, object>> { only } : _app.CustomProfiles;
+            List<Dictionary<string, object>> targets = only != null ? new List<Dictionary<string, object>> { only } : _tasks.Profiles;
             for (int i = 0; i < targets.Count; i++)
             {
                 SoftwareProfile profile = new SoftwareProfile(targets[i]);
@@ -96,7 +83,7 @@ namespace CpaManager
 
                 ReleaseCatalog catalog;
                 if (!_rowCatalogs.TryGetValue(id, out catalog))
-                    catalog = new ReleaseCatalog(_cache.Get(repo, _app.IncludePrerelease, null));
+                    catalog = _tasks.Catalog(repo);
                 string selVer = profile.SelectedVersion;
                 Dictionary<string, object> matched = catalog.Find(selVer);
                 Dictionary<string, object> asset = profile.FindSelectedAsset(matched);
@@ -151,7 +138,7 @@ namespace CpaManager
         private void InlineCommit(string rowId, string colKey, string value)
         {
             if (RowPending(rowId) || _profile == null || JsonUtil.GetString(_profile, "id", "") != rowId) return;
-            if (_busy && !_cancelEvent.RequestCancel()) return;
+            if (!_tasks.CancelCleanup()) return;
             if (colKey == "version")
             {
                 _selectedVersionTag = value;
@@ -168,7 +155,7 @@ namespace CpaManager
 
         private string AddressValue(string rowId, string colKey)
         {
-            if ((colKey != "repository" && colKey != "directory") || _busy || RowPending(rowId) || _app.ManagerBusy) return null;
+            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _app.ManagerBusy) return null;
             _grid.SelectRow(rowId);
             OnTableSelected(rowId);
             if (_profile == null || JsonUtil.GetString(_profile, "id", "") != rowId) return null;
@@ -177,7 +164,7 @@ namespace CpaManager
 
         private bool AddressCommit(string rowId, string colKey, string value)
         {
-            if ((colKey != "repository" && colKey != "directory") || _busy || RowPending(rowId) || _app.ManagerBusy ||
+            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _app.ManagerBusy ||
                 _profile == null || JsonUtil.GetString(_profile, "id", "") != rowId)
             {
                 return false;
@@ -211,7 +198,7 @@ namespace CpaManager
 
         private void UpdateOneEntryState(TextBox tb, bool editing)
         {
-            if (_profile == null || _busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy)
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy)
             {
                 tb.IsEnabled = false;
                 return;
@@ -222,7 +209,7 @@ namespace CpaManager
 
         private void FocusEntry(string key)
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing || _profile == null) return;
+            if (Busy || _app.ManagerBusy || _app.IsClosing || _profile == null) return;
             TextBox tb = key == "repository" ? _repoEntry : _preserveEntry;
             if (string.IsNullOrWhiteSpace(tb.Text))
             {
@@ -234,7 +221,7 @@ namespace CpaManager
 
         private void EditEntry(string key)
         {
-            if (_profile == null || _busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy || _app.IsClosing) return;
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy || _app.IsClosing) return;
             if (key == "repository") _repositoryEditing = true;
             else _preserveEditing = true;
             TextBox tb = key == "repository" ? _repoEntry : _preserveEntry;
@@ -271,7 +258,7 @@ namespace CpaManager
 
         private bool ChangeDirectory(string value)
         {
-            if (_profile == null || _busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy) return false;
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy) return false;
             string resolved;
             try
             {
@@ -300,7 +287,7 @@ namespace CpaManager
 
         private void ChooseDirectory()
         {
-            if (_profile == null || _busy || _app.ManagerBusy) return;
+            if (_profile == null || Busy || _app.ManagerBusy) return;
             string t = TargetDirectory();
             string initial = Directory.Exists(t) ? t : _root;
             string picked = FolderPicker.PickFolder(_app, "更改软件安装目录", initial);
@@ -311,13 +298,13 @@ namespace CpaManager
         {
             if (string.IsNullOrEmpty(rowId)) return;
             int idx = -1;
-            for (int i = 0; i < _app.CustomProfiles.Count; i++)
+            for (int i = 0; i < _tasks.Profiles.Count; i++)
             {
-                if (JsonUtil.GetString(_app.CustomProfiles[i], "id", "") == rowId) { idx = i; break; }
+                if (JsonUtil.GetString(_tasks.Profiles[i], "id", "") == rowId) { idx = i; break; }
             }
             if (idx < 0) return;
-            if (ReferenceEquals(_profile, _app.CustomProfiles[idx])) return;
-            if (_busy && (!_downloading || _cancelEvent.Phase == "committing"))
+            if (ReferenceEquals(_profile, _tasks.Profiles[idx])) return;
+            if (Busy)
             {
                 if (_profile != null) _grid.SelectRow(JsonUtil.GetString(_profile, "id", ""));
                 return;
@@ -327,7 +314,7 @@ namespace CpaManager
 
         private void RunRowAction(string rowId, string action)
         {
-            if (_busy || (action != "open" && RowPending(rowId)) || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || (action != "open" && RowPending(rowId)) || _app.ManagerBusy || _app.IsClosing) return;
             _grid.SelectRow(rowId);
             OnTableSelected(rowId);
             if (_profile == null || JsonUtil.GetString(_profile, "id", "") != rowId) return;
@@ -339,7 +326,7 @@ namespace CpaManager
 
         private void OnContextMenu(string rowId, MouseButtonEventArgs e)
         {
-            if (_busy || _app.ManagerBusy) return;
+            if (Busy || _app.ManagerBusy) return;
             ContextMenu menu = new ContextMenu();
             if (!string.IsNullOrEmpty(rowId))
             {
@@ -442,7 +429,7 @@ namespace CpaManager
         private void RefreshNames()
         {
             UpdateLabels(null);
-            if (_app.CustomProfiles.Count > 0)
+            if (_tasks.Profiles.Count > 0)
             {
                 SelectIndex(0);
             }
@@ -454,26 +441,26 @@ namespace CpaManager
                 _preserveEntry.Text = "";
                 _loadingProfile = false;
                 InvalidateSelection();
-                SetWidgetStates(false);
+                SetWidgetStates();
             }
         }
 
         private void SelectIndex(int index)
         {
-            if (_busy && !_cancelEvent.RequestCancel())
+            if (!_tasks.CancelCleanup())
             {
                 if (_profile != null) _grid.SelectRow(JsonUtil.GetString(_profile, "id", ""));
                 return;
             }
             if (_profile != null && !Persist(true))
             {
-                if (_app.CustomProfiles.Contains(_profile))
+                if (_tasks.Profiles.Contains(_profile))
                 {
                     _grid.SelectRow(JsonUtil.GetString(_profile, "id", ""));
                 }
                 return;
             }
-            _profile = (index >= 0 && index < _app.CustomProfiles.Count) ? _app.CustomProfiles[index] : null;
+            _profile = (index >= 0 && index < _tasks.Profiles.Count) ? _tasks.Profiles[index] : null;
             _repositoryEditing = false;
             _preserveEditing = false;
 
@@ -495,7 +482,7 @@ namespace CpaManager
                 SoftwareProfile profile = new SoftwareProfile(_profile);
                 if (!_rowCatalogs.TryGetValue(profile.Id, out _catalog) || _catalog.Count == 0)
                 {
-                    _catalog = new ReleaseCatalog(_cache.Get(profile.Repository, _app.IncludePrerelease, null));
+                    _catalog = _tasks.Catalog(profile.Repository);
                 }
                 if (_catalog.Count > 0)
                 {
@@ -504,14 +491,14 @@ namespace CpaManager
                     SetStatus("");
                 }
             }
-            SetWidgetStates(false);
+            SetWidgetStates();
         }
 
         private void ChoosePortable(string directory)
         {
             string resolved = Path.GetFullPath(directory);
             List<string> excluded = new List<string>();
-            for (int i = 0; i < _app.CustomProfiles.Count; i++) excluded.Add(JsonUtil.GetString(_app.CustomProfiles[i], "repository", ""));
+            for (int i = 0; i < _tasks.Profiles.Count; i++) excluded.Add(JsonUtil.GetString(_tasks.Profiles[i], "repository", ""));
             Dictionary<string, string> meta = PortableBackend.ReadInstalledMetadata(resolved, excluded);
             string repo = meta != null ? meta["repository"] : "";
             string version = meta != null ? meta["version"] : "";
@@ -539,12 +526,12 @@ namespace CpaManager
 
         private bool ContainsRepository(string address)
         {
-            return SoftwareProfiles.FindByRepository(_app.CustomProfiles, address) != null;
+            return SoftwareProfiles.FindByRepository(_tasks.Profiles, address) != null;
         }
 
         private void OpenSoftwareLibrary()
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || _app.ManagerBusy || _app.IsClosing) return;
             if (_libraryWindow != null && _libraryWindow.IsVisible)
             {
                 _libraryWindow.Activate();
@@ -554,7 +541,7 @@ namespace CpaManager
                 _app,
                 AddLibraryEntry,
                 ContainsRepository,
-                delegate { return !_busy && !_app.ManagerBusy && !_app.IsClosing; },
+                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
                 delegate { return _app.BuildNetworkRoute(); },
                 true);
             _libraryWindow.Closed += delegate { _libraryWindow = null; };
@@ -563,7 +550,7 @@ namespace CpaManager
 
         private bool AddLibraryEntry(CatalogEntry entry, Window libWin)
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing) return false;
+            if (Busy || _app.ManagerBusy || _app.IsClosing) return false;
             if (ContainsRepository(entry.Repository) || !Persist(true)) return false;
             string directory = FolderPicker.PickFolder(libWin, "选择该软件的安装目录", _root);
             if (string.IsNullOrEmpty(directory)) return false;
@@ -577,20 +564,20 @@ namespace CpaManager
             profile["preserve"] = "";
             profile["preferred_asset"] = "";
 
-            _app.CustomProfiles.Add(profile);
-            AppConfig.EnsureIds(_app.CustomProfiles);
+            _tasks.Profiles.Add(profile);
+            AppConfig.EnsureIds(_tasks.Profiles);
             _profile = null;
             UpdateLabels(null);
-            SelectIndex(_app.CustomProfiles.Count - 1);
+            SelectIndex(_tasks.Profiles.Count - 1);
             if (Persist(true)) return true;
 
-            _app.CustomProfiles.Remove(profile);
+            _tasks.Profiles.Remove(profile);
             string pid = JsonUtil.GetString(profile, "id", "");
             _rowCatalogs.Remove(pid);
             _localVersions.Remove(pid);
             _profile = null;
             UpdateLabels(null);
-            int prevIdx = previous != null ? _app.CustomProfiles.IndexOf(previous) : -1;
+            int prevIdx = previous != null ? _tasks.Profiles.IndexOf(previous) : -1;
             if (prevIdx >= 0) SelectIndex(prevIdx);
             else RefreshNames();
             SetSaveStatus("自动保存失败：软件库添加未保存，请重试。");
@@ -599,11 +586,11 @@ namespace CpaManager
 
         private void AddProfile(Dictionary<string, object> profile)
         {
-            _app.CustomProfiles.Add(profile);
-            AppConfig.EnsureIds(_app.CustomProfiles);
+            _tasks.Profiles.Add(profile);
+            AppConfig.EnsureIds(_tasks.Profiles);
             _profile = null;
             UpdateLabels(null);
-            SelectIndex(_app.CustomProfiles.Count - 1);
+            SelectIndex(_tasks.Profiles.Count - 1);
             Persist(false);
         }
 
@@ -618,7 +605,7 @@ namespace CpaManager
         {
             if (_profile == null || RowPending(JsonUtil.GetString(_profile, "id", ""))) return;
             if (!PromptHelper.Confirm(_app, "移除记录", "仅移除软件配置，保留已安装文件。", false)) return;
-            _app.CustomProfiles.Remove(_profile);
+            _tasks.Profiles.Remove(_profile);
             _profile = null;
             RefreshNames();
             Persist(false);
@@ -642,7 +629,7 @@ namespace CpaManager
                     Dictionary<string, object> duplicate;
                     try
                     {
-                        duplicate = SoftwareProfiles.FindByRepository(_app.CustomProfiles, repo, _profile);
+                        duplicate = SoftwareProfiles.FindByRepository(_tasks.Profiles, repo, _profile);
                     }
                     catch (Exception ex)
                     {
@@ -673,10 +660,10 @@ namespace CpaManager
             }
             try
             {
-                if (!ProfilesEqual(_app.CustomProfiles, _savedProfilesSnapshot))
+                if (!ProfilesEqual(_tasks.Profiles, _savedProfilesSnapshot))
                 {
                     _app.Save();
-                    _savedProfilesSnapshot = CloneProfiles(_app.CustomProfiles);
+                    _savedProfilesSnapshot = CloneProfiles(_tasks.Profiles);
                 }
                 UpdateLabels(_profile);
                 SetSaveStatus("配置已自动保存");

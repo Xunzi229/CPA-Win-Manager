@@ -23,40 +23,30 @@ namespace CpaManager
 
         private readonly MainWindow _app;
         private readonly OperationLog _log;
-        private readonly SoftwareTasks _tasks;
+        private readonly InstallerTasksViewModel _tasks;
         private readonly TaskEventQueue<PageEvent> _events;
         private readonly DispatcherTimer _installedPollTimer;
         private readonly DispatcherTimer _initScanTimer;
         private readonly ProfileAutoSave _autoSave;
         private DispatcherTimer _uninstallTimer;
-        private readonly SoftwarePageProgress _progress;
 
         private readonly StackPanel _rootPanel;
         private readonly TextBox _repoInput;
         private readonly FrozenActionGrid _grid;
         private readonly TableResizerControl _resizer;
-        private readonly TextBlock _statusText;
-        private readonly ProgressBar _progressBar;
-        private readonly Button _pauseBtn;
-        private readonly Button _cancelBtn;
-
-        private List<InstalledRecord> _installedRecords = new List<InstalledRecord>();
-        private InstalledSoftware.InstalledIndex _installedIndex = InstalledSoftware.BuildIndex(new List<InstalledRecord>());
-        private string _installedSignature;
         private bool _localScanning;
-        private bool _localScanned;
         private bool _clearing;
-        private DownloadControl _control = new DownloadControl();
-        private bool _ownsControl = true;
         private SoftwareLibraryWindow _libraryWindow;
 
-        public string PageKey { get { return "installers"; } }
+        public string PageKey { get { return _tasks.PageKey; } }
         public bool Busy { get { return _clearing; } }
-        public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
-        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
-        public bool CanPause { get { return _pauseBtn.Visibility == Visibility.Visible && _control.CanPause; } }
-        public bool IsPaused { get { return _control.IsPaused; } }
-        public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
+        public bool Checking { get { return _tasks.Checking; } }
+        public bool PendingDownloads { get { return _tasks.PendingDownloads; } }
+        public bool CanPause { get { return _tasks.CanPause; } }
+        public bool IsPaused { get { return _tasks.IsPaused; } }
+        public bool CanCancel { get { return _tasks.CanCancel; } }
+        public void TogglePause() { _tasks.PauseCommand.Execute(null); }
+        public void RequestStop() { _tasks.RequestStop(); }
         public UIElement RootElement { get { return _rootPanel; } }
 
         public string TargetDirectory()
@@ -64,12 +54,12 @@ namespace CpaManager
             return Path.GetFullPath(_app.InstallerDownloadDirectory);
         }
 
-        public InstallerPage(MainWindow app)
+        internal InstallerPage(MainWindow app, InstallerTasksViewModel tasks)
         {
             _app = app;
-            _log = app.Log.ForSource("安装向导软件");
+            _tasks = tasks;
+            _log = tasks.Log;
             _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
-            _tasks = app.SharedTasks;
 
             _rootPanel = new StackPanel { Margin = new Thickness(16, 12, 16, 6) };
 
@@ -155,7 +145,7 @@ namespace CpaManager
                 delegate { return !Busy; },
                 AddressValue,
                 AddressCommit,
-                delegate { return _app.InstallerProfiles; },
+                delegate { return _tasks.Profiles; },
                 delegate { return Persist(true); });
 
             _grid.SetRowPendingCheck(RowPending);
@@ -182,39 +172,16 @@ namespace CpaManager
                 TextWrapping = TextWrapping.Wrap
             });
 
-            _statusText = new TextBlock
-            {
-                Text = "填写 GitHub 地址添加软件，或选择一行检查、安装、更新。",
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 6, 0, 8)
-            };
-            _rootPanel.Children.Add(_statusText);
-
-            Grid progRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _progressBar = new ProgressBar { Maximum = 100, Minimum = 0, VerticalAlignment = VerticalAlignment.Center };
-            Grid.SetColumn(_progressBar, 0);
-            progRow.Children.Add(_progressBar);
-
-            _pauseBtn = new Button { Content = "⏸", Width = 34, Padding = new Thickness(4, 2, 4, 2), Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
-            _pauseBtn.Click += delegate { TogglePause(); };
-            Grid.SetColumn(_pauseBtn, 1);
-            progRow.Children.Add(_pauseBtn);
-            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, text => _statusText.Text = text, _log.Info);
-
-            _cancelBtn = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
-            _cancelBtn.Click += delegate { RequestStop(); };
-            Grid.SetColumn(_cancelBtn, 2);
-            progRow.Children.Add(_cancelBtn);
-            _rootPanel.Children.Add(progRow);
+            _rootPanel.Children.Add(new SoftwareTaskPanel(tasks, 6));
+            tasks.RowChanged += _grid.RefreshRowActionsById;
+            tasks.Refreshed += ApplyRefresh;
+            tasks.SaveHistory = SaveDownloadHistory;
+            tasks.LaunchRequested += LaunchInstaller;
 
             _log.Info("管理页面已就绪。");
-            for (int i = 0; i < app.InstallerProfiles.Count; i++)
+            for (int i = 0; i < _tasks.Profiles.Count; i++)
             {
-                UpdateRow(app.InstallerProfiles[i], true);
+                UpdateRow(_tasks.Profiles[i], true);
             }
             _grid.ApplyOrder();
 
@@ -254,11 +221,11 @@ namespace CpaManager
         public void SetTableHeight(int rows) { _grid.SetVisibleRows(rows); }
         public void SetRowHeight(int height) { _grid.SetRowHeight(height); }
 
-        private bool RowPending(string rowId) { return _tasks.Contains(PageKey, rowId); }
+        private bool RowPending(string rowId) { return _tasks.RowPending(rowId); }
 
         private Dictionary<string, object> FindProfileById(string id)
         {
-            return SoftwareProfiles.FindById(_app.InstallerProfiles, id);
+            return SoftwareProfiles.FindById(_tasks.Profiles, id);
         }
 
         private Dictionary<string, object> CurrentProfile()
@@ -273,7 +240,7 @@ namespace CpaManager
             hasNewer = false;
             Dictionary<string, object> prof = FindProfileById(rowId);
             if (prof == null) return;
-            InstalledRecord rec = InstalledSoftware.MatchInstalled(prof, _installedIndex);
+            InstalledRecord rec = _tasks.MatchInstalled(prof);
             if (rec == null) return;
             installed = true;
             Dictionary<string, object> release = JsonUtil.GetDict(prof, "release");
@@ -294,16 +261,13 @@ namespace CpaManager
         {
             if (action != "uninstall") return true;
             Dictionary<string, object> prof = FindProfileById(rowId);
-            return prof != null && InstalledSoftware.MatchInstalled(prof, _installedIndex) != null;
+            return prof != null && _tasks.MatchInstalled(prof) != null;
         }
 
         private string ActionLabel(string rowId, string action, string defaultLabel)
         {
-            SoftwareJob job = _tasks.GetJob(PageKey, rowId);
-            if (job != null && action == (job.Kind == SoftwareJobKind.Check ? "check" : "install"))
-            {
-                return job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
-            }
+            string taskLabel = _tasks.ActionLabel(rowId, action);
+            if (taskLabel != null) return taskLabel;
             if (action == "install")
             {
                 bool installed, hasNewer;

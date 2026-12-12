@@ -31,15 +31,13 @@ namespace CpaManager
         private readonly MainWindow _app;
         private readonly OperationLog _log;
         private readonly string _root;
-        private readonly SoftwareTasks _tasks;
-        private readonly ReleaseCache _cache;
+        private readonly PortableTasksViewModel _tasks;
         private readonly TaskEventQueue<PageEvent> _events;
         private readonly Dictionary<string, ReleaseCatalog> _rowCatalogs = new Dictionary<string, ReleaseCatalog>(StringComparer.Ordinal);
         private readonly Dictionary<string, LocalCacheItem> _localVersions = new Dictionary<string, LocalCacheItem>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _rowBackupLabels = new Dictionary<string, string>(StringComparer.Ordinal);
         private bool _anyBackupAvailable;
         private int _backupScanGen;
-        private readonly SoftwarePageProgress _progress;
         private List<Dictionary<string, object>> _savedProfilesSnapshot;
         private readonly ProfileAutoSave _autoSave;
 
@@ -56,11 +54,6 @@ namespace CpaManager
         private readonly ComboBox _assetCombo;
         private readonly Button _checkBtn;
         private readonly TextBlock _saveNoticeText;
-        private readonly TextBlock _statusText;
-        private readonly Button _restartAdminBtn;
-        private readonly ProgressBar _progressBar;
-        private readonly Button _pauseBtn;
-        private readonly Button _cancelBtn;
 
         private Dictionary<string, object> _profile;
         private ReleaseCatalog _catalog = new ReleaseCatalog(new List<Dictionary<string, object>>());
@@ -68,24 +61,22 @@ namespace CpaManager
         private List<Dictionary<string, object>> _assets = new List<Dictionary<string, object>>();
         private string _selectedVersionTag = "";
         private List<string> _versionChoices = new List<string>();
-        private bool _busy;
-        private bool _downloading;
         private bool _loadingProfile = true;
         private bool _repositoryEditing;
         private bool _preserveEditing;
         private bool _suppressAssetChanged;
         private int _generation;
-        private DownloadControl _cancelEvent = new DownloadControl();
-        private bool _ownsCancelEvent = true;
         private SoftwareLibraryWindow _libraryWindow;
 
-        public string PageKey { get { return "custom"; } }
-        public bool Busy { get { return _busy; } }
-        public bool Checking { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Check); } }
-        public bool PendingDownloads { get { return _tasks.HasPage(PageKey, SoftwareJobKind.Download); } }
-        public bool CanPause { get { return _downloading && _pauseBtn.Visibility == Visibility.Visible && _cancelEvent.CanPause; } }
-        public bool IsPaused { get { return _cancelEvent.IsPaused; } }
-        public bool CanCancel { get { return _cancelBtn.Visibility == Visibility.Visible; } }
+        public string PageKey { get { return _tasks.PageKey; } }
+        public bool Busy { get { return _tasks.Cleaning; } }
+        public bool Checking { get { return _tasks.Checking; } }
+        public bool PendingDownloads { get { return _tasks.PendingDownloads; } }
+        public bool CanPause { get { return _tasks.CanPause; } }
+        public bool IsPaused { get { return _tasks.IsPaused; } }
+        public bool CanCancel { get { return _tasks.CanCancel; } }
+        public void TogglePause() { _tasks.PauseCommand.Execute(null); }
+        public void RequestStop() { _tasks.RequestStop(); }
         public UIElement RootElement { get { return _rootPanel; } }
 
         public string TargetDirectory()
@@ -101,37 +92,35 @@ namespace CpaManager
             _rowCatalogs.Clear();
             ResetSelection();
             UpdateLabels(null);
-            SetWidgetStates(false);
+            SetWidgetStates();
         }
 
-        public PortablePage(MainWindow app, string root)
+        internal PortablePage(MainWindow app, string root, PortableTasksViewModel tasks)
         {
             _app = app;
-            _log = app.Log.ForSource("免安装软件");
+            _tasks = tasks;
+            _log = tasks.Log;
             _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
             _root = root;
-            _tasks = app.SharedTasks;
-            _cache = app.ProfileStore.Portable;
 
-            AppConfig.EnsureIds(app.CustomProfiles);
-            bool prerelease = app.IncludePrerelease;
-            for (int i = 0; i < app.CustomProfiles.Count; i++)
+            AppConfig.EnsureIds(_tasks.Profiles);
+            for (int i = 0; i < _tasks.Profiles.Count; i++)
             {
-                Dictionary<string, object> prof = app.CustomProfiles[i];
+                Dictionary<string, object> prof = _tasks.Profiles[i];
                 if (!prof.ContainsKey("directory") || !(prof["directory"] is string)) prof["directory"] = "";
                 if (!prof.ContainsKey("repository") || !(prof["repository"] is string)) prof["repository"] = "";
                 if (!prof.ContainsKey("preserve") || !(prof["preserve"] is string)) prof["preserve"] = "";
                 SoftwareProfile profile = new SoftwareProfile(prof);
                 if (!prof.ContainsKey("preferred_asset"))
                     GitHubBackend.RememberAsset(prof, profile.SelectedAsset, profile.SelectedVersion);
-                ReleaseCatalog cached = new ReleaseCatalog(_cache.Get(profile.Repository, prerelease, null));
+                ReleaseCatalog cached = _tasks.Catalog(profile.Repository);
                 if (cached.Count > 0)
                 {
                     _rowCatalogs[profile.Id] = cached;
                     profile.LatestVersion = JsonUtil.GetString(cached.PreferredPortable(profile), "tag", "");
                 }
             }
-            _savedProfilesSnapshot = CloneProfiles(app.CustomProfiles);
+            _savedProfilesSnapshot = CloneProfiles(_tasks.Profiles);
 
             _autoSave = new ProfileAutoSave(() => Busy || _app.ManagerBusy, () => Persist(true));
 
@@ -213,7 +202,7 @@ namespace CpaManager
                 cols, acts,
                 app.TableHeightPortable, app.TableRowHeight,
                 RunRowAction,
-                delegate { return !_busy && !_app.ManagerBusy && !_app.IsClosing; },
+                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
                 delegate { return true; },
                 delegate(string row, string action) { return action == "open" || !RowPending(row); },
                 ActionMuted,
@@ -221,10 +210,10 @@ namespace CpaManager
                 actHelp,
                 InlineChoices,
                 InlineCommit,
-                delegate { return !_busy || (_downloading && _cancelEvent.Phase != "committing"); },
+                delegate { return !Busy; },
                 AddressValue,
                 AddressCommit,
-                delegate { return _app.CustomProfiles; },
+                delegate { return _tasks.Profiles; },
                 delegate { return Persist(true); });
 
             _grid.SetRowPendingCheck(RowPending);
@@ -286,44 +275,21 @@ namespace CpaManager
             };
             _rootPanel.Children.Add(_saveNoticeText);
 
-            _statusText = new TextBlock
-            {
-                Text = "添加软件，填写 GitHub 地址后获取发布附件。",
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 8, 0, 8)
-            };
-            _rootPanel.Children.Add(_statusText);
-
-            _restartAdminBtn = new Button
+            var restartAdmin = new Button
             {
                 Content = "以管理员身份重启",
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Margin = new Thickness(0, 0, 0, 8),
-                Visibility = Visibility.Collapsed
+                Margin = new Thickness(0, 0, 0, 8)
             };
-            _restartAdminBtn.Click += delegate { RestartAsAdmin(); };
-            _rootPanel.Children.Add(_restartAdminBtn);
-
-            Grid progRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            progRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _progressBar = new ProgressBar { Maximum = 100, Minimum = 0, VerticalAlignment = VerticalAlignment.Center };
-            Grid.SetColumn(_progressBar, 0);
-            progRow.Children.Add(_progressBar);
-
-            _pauseBtn = new Button { Content = "⏸", Width = 34, Padding = new Thickness(4, 2, 4, 2), Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
-            _pauseBtn.Click += delegate { TogglePause(); };
-            Grid.SetColumn(_pauseBtn, 1);
-            progRow.Children.Add(_pauseBtn);
-            _progress = new SoftwarePageProgress(_progressBar, _pauseBtn, SetStatus, _log.Info);
-
-            _cancelBtn = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
-            _cancelBtn.Click += delegate { RequestStop(); };
-            Grid.SetColumn(_cancelBtn, 2);
-            progRow.Children.Add(_cancelBtn);
-            _rootPanel.Children.Add(progRow);
+            restartAdmin.Click += delegate { RestartAsAdmin(); };
+            _rootPanel.Children.Add(new SoftwareTaskPanel(tasks, 8, restartAdmin));
+            tasks.RowChanged += delegate(string rowId)
+            {
+                _grid.RefreshRowActionsById(rowId);
+                SetWidgetStates();
+            };
+            tasks.CatalogReady += ApplyCatalog;
+            tasks.Installed += OnInstalled;
 
             RefreshNames();
             RefreshBackupCacheAsync();
@@ -364,7 +330,7 @@ namespace CpaManager
 
         private bool RowPending(string rowId)
         {
-            return _tasks.Contains(PageKey, rowId);
+            return _tasks.RowPending(rowId);
         }
 
         private void GetInstallState(string rowId, out bool installed, out bool hasNewer)
@@ -399,11 +365,8 @@ namespace CpaManager
                 string cachedLabel;
                 return _rowBackupLabels.TryGetValue(rowId, out cachedLabel) ? cachedLabel : "清空安装备份";
             }
-            SoftwareJob job = _tasks.GetJob(PageKey, rowId);
-            if (job != null && action == (job.Kind == SoftwareJobKind.Check ? "check" : "install"))
-            {
-                return job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中");
-            }
+            string taskLabel = _tasks.ActionLabel(rowId, action);
+            if (taskLabel != null) return taskLabel;
             if (action == "install")
             {
                 bool installed, hasNewer;

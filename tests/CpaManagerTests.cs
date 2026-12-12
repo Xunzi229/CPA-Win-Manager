@@ -192,7 +192,10 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("TypedReleaseCompatibility", TestTypedReleaseCompatibility),
                 new KeyValuePair<string, Action>("SoftwareProfileLookup", TestSoftwareProfileLookup),
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
-                new KeyValuePair<string, Action>("SoftwarePageProgressAndAutoSave", TestSoftwarePageProgressAndAutoSave),
+                new KeyValuePair<string, Action>("PortableTasksViewModel", TestPortableTasksViewModel),
+                new KeyValuePair<string, Action>("InstallerTasksViewModel", TestInstallerTasksViewModel),
+                new KeyValuePair<string, Action>("SoftwareTaskPanelBindings", TestSoftwareTaskPanelBindings),
+                new KeyValuePair<string, Action>("ProfileAutoSave", TestProfileAutoSave),
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
                 new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
                 new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
@@ -1154,27 +1157,151 @@ namespace CpaManager.Tests
             Assert.Throws(typeof(ArgumentException), delegate { SoftwareProfiles.FindByRepository(profiles, "invalid"); }, "reject invalid input");
         }
 
-        private static void TestSoftwarePageProgressAndAutoSave()
+        private static SoftwareTaskSession TestSession(SoftwareTasks queue, ReleaseState releases)
         {
-            var bar = new System.Windows.Controls.ProgressBar();
-            var pause = new System.Windows.Controls.Button();
-            var log = new List<string>();
-            string status = "";
-            var progress = new SoftwarePageProgress(bar, pause, text => status = text, log.Add);
-            using (var control = new DownloadControl())
-            {
-                progress.Report(control, null, "正在下载", "Tool：");
-                Assert.IsTrue(bar.IsIndeterminate && status == "Tool：正在下载", "indeterminate progress with label");
-                progress.Report(control, 20, "Tool：下载：20%");
-                Assert.IsTrue(bar.Value == 20 && log.Count == 1, "log throttling does not block progress");
-                progress.TogglePause(control);
-                progress.Report(control, 40, "下载：40%");
-                Assert.IsTrue(control.IsPaused && bar.Value == 20, "ignore progress while paused");
-                progress.TogglePause(control);
-                progress.Report(control, 75, "正在下载");
-                Assert.IsTrue(!control.IsPaused && pause.Visibility == Visibility.Collapsed && log.Count == 2, "show final progress without throttling");
-            }
+            var store = new SoftwareProfileStore(Path.Combine(Path.GetTempPath(), "cpa-test-" + Guid.NewGuid().ToString("N")));
+            return new SoftwareTaskSession(queue, store, releases, () => null, () => 2);
+        }
 
+        private static void TestPortableTasksViewModel()
+        {
+            var entries = new List<LogEntry>();
+            var queue = new SoftwareTasks(1);
+            var releases = new ReleaseState(new Dictionary<string, object>(), delegate(string repo, NetworkRoute route, bool preview)
+            {
+                if (repo.Contains("broken")) throw new IOException("offline");
+                return new List<Dictionary<string, object>> { MakeDummyRelease("v1", false, "tool.zip") };
+            });
+            var rows = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object> { { "id", "ok" }, { "repository", "https://github.com/owner/tool" } },
+                new Dictionary<string, object> { { "id", "bad" }, { "repository", "https://github.com/owner/broken" } },
+                new Dictionary<string, object> { { "id", "empty" } }
+            };
+            var session = TestSession(queue, releases);
+            var tasks = new PortableTasksViewModel(session, rows, new OperationLog("test", entries.Add, null));
+            int catalogs = 0, saves = 0, commandChanges = 0;
+            session.CatalogChanged += delegate { saves++; };
+            tasks.CatalogReady += delegate { catalogs++; };
+            tasks.CancelCommand.CanExecuteChanged += delegate { commandChanges++; };
+            tasks.Check(true, null);
+            Assert.IsTrue(tasks.Checking && tasks.CancelCommand.CanExecute(null) && !tasks.CanPause, "check is cancellable but not pausable");
+            Assert.Equal("检查中", tasks.ActionLabel("ok", "check"), "row state from queue");
+            DrainSoftwareTasks(queue);
+            Assert.Equal(1, catalogs, "only successful catalog applied");
+            Assert.IsTrue(saves == 1 && tasks.Catalog("https://github.com/owner/tool").Count == 1, "catalog ready before save request");
+            Assert.Equal("全部检查完成：成功 1，失败 1，跳过 1。", tasks.Status, "batch result");
+            Assert.IsTrue(commandChanges > 0 && !tasks.CancelCommand.CanExecute(null), "command re-evaluated after done");
+            Assert.IsTrue(entries.Exists(entry => entry.Source == "免安装软件" && entry.Level == LogLevel.Error), "failure recorded by page log");
+
+            tasks.Check(false, rows[0]);
+            rows[0]["repository"] = "https://github.com/owner/changed";
+            DrainSoftwareTasks(queue);
+            Assert.IsTrue(catalogs == 1 && tasks.Status.Contains("软件源已更改") && !tasks.Checking, "ignore stale catalog, still finish");
+            releases.SavePreferences(true, new List<Dictionary<string, object>>(), rows, new List<Dictionary<string, object>>(), delegate { });
+            Assert.IsTrue(saves == 1 && tasks.Catalog("https://github.com/owner/tool").Count == 0, "catalog reads follow current preference");
+            DownloadControl cleanup = tasks.BeginCleanup();
+            cleanup.BeginCommit();
+            tasks.CancelCommand.Execute(null);
+            Assert.IsTrue(tasks.Cleaning && !cleanup.IsCancelled && tasks.Status.Contains("正在写入"), "cleanup commit resists cancellation");
+            cleanup.Finish();
+            tasks.EndCleanup();
+            Assert.IsFalse(tasks.CanCancel, "cleanup releases controls");
+        }
+
+        private static void TestInstallerTasksViewModel()
+        {
+            var row = new Dictionary<string, object> { { "name", "Tool" }, { "id", "tool" }, { "repository", "https://github.com/owner/tool" } };
+            var rows = new List<Dictionary<string, object>> { row };
+            var queue = new SoftwareTasks(1);
+            var releases = new ReleaseState(new Dictionary<string, object>(),
+                delegate { return new List<Dictionary<string, object>> { MakeDummyRelease("v1.0", false, "tool-setup.exe") }; });
+            var tasks = new InstallerTasksViewModel(TestSession(queue, releases), rows, new OperationLog("test", delegate { }, null));
+            var profile = new SoftwareProfile(row);
+            tasks.Run(InstallerAction.Check, false, row, "");
+            DrainSoftwareTasks(queue);
+            Assert.IsTrue(profile.Release != null && tasks.Catalog(profile).Count == 1, "installer refresh applied to profile and cache");
+            var records = new List<InstalledRecord> { new InstalledRecord { Name = "Tool", Id = "local", Version = "2.0" } };
+            Assert.IsTrue(tasks.ApplyInstalled(records, true) && tasks.Scanned, "scan auto-associates matching software");
+            Assert.IsFalse(tasks.ApplyInstalled(records, true), "repeat scan does not dirty settings");
+            tasks.Run(InstallerAction.Download, true, null, "");
+            Assert.IsTrue(tasks.Status.Contains("跳过安装") && !tasks.PendingDownloads, "skip installed batch");
+
+            var job = new SoftwareJob { Kind = SoftwareJobKind.Download, Started = true, RowId = profile.Id };
+            using (job.Control)
+            {
+                tasks.Handle(job, SoftwareTaskEvent.Started, profile);
+                Assert.IsFalse(tasks.CanPause, "do not pause metadata lookup");
+                tasks.Handle(job, SoftwareTaskEvent.Transfer, profile);
+                Assert.IsTrue(tasks.CanPause, "allow pause once transferring");
+                job.Control.BeginCommit();
+                tasks.Handle(job, SoftwareTaskEvent.Progress(35, "写入"), profile);
+                Assert.IsFalse(tasks.CanPause, "commit overrides percentage");
+                bool saved = false, launched = false;
+                tasks.SaveHistory = current => saved = true;
+                tasks.LaunchRequested += delegate { launched = true; };
+                job.CancelRequested = true;
+                tasks.Handle(job, SoftwareTaskEvent.Downloaded(new InstallerDownloadResult(row, "tool.exe", true)), profile);
+                Assert.IsTrue(saved && !launched, "cancel during commit saves history without launching");
+                tasks.Handle(job, SoftwareTaskEvent.Done, null);
+            }
+        }
+
+        private static void TestSoftwareTaskPanelBindings()
+        {
+            var queue = new SoftwareTasks(1);
+            var entries = new List<LogEntry>();
+            var profile = new SoftwareProfile(new Dictionary<string, object> { { "id", "row" }, { "name", "Tool" } });
+            var session = TestSession(queue, new ReleaseState(new Dictionary<string, object>(), null));
+            var tasks = new PortableTasksViewModel(session, new List<Dictionary<string, object>> { profile.Data },
+                new OperationLog("test", entries.Add, null));
+            var restart = new System.Windows.Controls.Button();
+            var panel = new SoftwareTaskPanel(tasks, 8, restart);
+            var status = (System.Windows.Controls.TextBlock)panel.Children[0];
+            var grid = (System.Windows.Controls.Grid)panel.Children[2];
+            var bar = (System.Windows.Controls.ProgressBar)grid.Children[0];
+            var pause = (System.Windows.Controls.Button)grid.Children[1];
+            var cancel = (System.Windows.Controls.Button)grid.Children[2];
+            var changes = new List<string>();
+            tasks.PropertyChanged += (sender, args) => changes.Add(args.PropertyName);
+            using (var finish = new ManualResetEventSlim(false))
+            {
+                queue.Submit("custom", profile.Id, SoftwareJobKind.Download, delegate { finish.Wait(5000); },
+                    (current, message) => tasks.Handle(current, message, profile));
+                try
+                {
+                    SoftwareJob job = queue.GetJob("custom", profile.Id);
+                    Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background, new Action(delegate { }));
+                    Assert.IsTrue(pause.Visibility == Visibility.Visible && cancel.Visibility == Visibility.Visible, "active buttons bound");
+                    tasks.Handle(job, SoftwareTaskEvent.Progress(null, "正在下载"), profile);
+                    Assert.IsTrue(bar.IsIndeterminate && status.Text == "Tool：正在下载", "indeterminate progress with label");
+                    tasks.Handle(job, SoftwareTaskEvent.Progress(20, "下载：20%"), profile);
+                    Assert.IsTrue(bar.Value == 20 && entries.Count == 1, "throttling only affects log");
+                    pause.Command.Execute(null);
+                    tasks.Handle(job, SoftwareTaskEvent.Progress(40, "下载：40%"), profile);
+                    Assert.IsTrue(job.Control.IsPaused && bar.Value == 20 && (string)pause.Content == "▶", "ignore progress while paused");
+                    pause.Command.Execute(null);
+                    tasks.Handle(job, SoftwareTaskEvent.Progress(75, "正在下载"), profile);
+                    Assert.IsTrue(!job.Control.IsPaused && pause.Visibility == Visibility.Collapsed && entries.Count == 2, "unthrottled late progress");
+                    Assert.IsFalse(pause.Command.CanExecute(null), "late pause disabled");
+                    cancel.Command.Execute(null);
+                    Assert.IsTrue(job.Control.IsCancelled && changes.Contains("Percent"), "cancel command reaches active job");
+                }
+                finally
+                {
+                    finish.Set();
+                    DrainSoftwareTasks(queue);
+                }
+            }
+            Assert.IsTrue(cancel.Visibility == Visibility.Collapsed && !tasks.PendingDownloads, "done resets bindings");
+            tasks.Status = "无法停止占用安装目录的服务，请以管理员身份运行管理器";
+            Assert.Equal(Visibility.Visible, restart.Visibility, "administrator action follows status");
+            tasks.Status = null;
+            Assert.Equal(Visibility.Collapsed, restart.Visibility, "clear administrator action");
+        }
+
+        private static void TestProfileAutoSave()
+        {
             var frame = new DispatcherFrame();
             var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
             timeout.Tick += delegate { frame.Continue = false; };

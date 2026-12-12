@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Windows;
 using System.Windows.Controls;
 
 namespace CpaManager
@@ -31,15 +30,9 @@ namespace CpaManager
         private bool ClearDownloadState()
         {
             if (PendingDownloads) return true;
-            if (_busy && !_cancelEvent.RequestCancel()) return false;
+            if (!_tasks.CancelCleanup()) return false;
             _generation++;
-            _cancelEvent.SetCancelled();
-            _cancelEvent.Resume();
-            _downloading = false;
-            _progressBar.IsIndeterminate = false;
-            _progressBar.Value = 0;
-            _pauseBtn.Visibility = Visibility.Collapsed;
-            _pauseBtn.Content = "⏸";
+            _tasks.ResetProgress();
             return true;
         }
 
@@ -111,38 +104,20 @@ namespace CpaManager
                 : "此版本没有支持的 ZIP / EXE 附件。");
         }
 
-        public void TogglePause()
-        {
-            if (!CanPause) return;
-            _progress.TogglePause(_cancelEvent);
-            _app.RefreshLogTaskControls();
-        }
-
-        public void RequestStop()
-        {
-            _tasks.CancelPage(PageKey);
-            if (_busy)
-            {
-                bool cancelled = _cancelEvent.RequestCancel();
-                SetStatus(cancelled ? "正在取消任务，保留下载缓存…" : "正在写入安装文件，完成后即可退出。");
-            }
-            _app.RefreshLogTaskControls();
-        }
-
-        private void SetWidgetStates(bool downloading)
+        private void SetWidgetStates()
         {
             _grid.RefreshAllActions();
-            if (_busy) _grid.CloseEditor();
+            if (Busy) _grid.CloseEditor();
 
-            bool globalOk = !_busy;
+            bool globalOk = !Busy;
             _addBtn.IsEnabled = globalOk;
             _checkAllBtn.IsEnabled = globalOk;
             _removeBtn.IsEnabled = globalOk;
             _libraryBtn.IsEnabled = globalOk;
 
             bool locked = _profile != null && RowPending(JsonUtil.GetString(_profile, "id", ""));
-            _assetCombo.IsEnabled = (!_busy || downloading) && !locked;
-            _checkBtn.IsEnabled = !_busy && !locked;
+            _assetCombo.IsEnabled = !Busy && !locked;
+            _checkBtn.IsEnabled = !Busy && !locked;
 
             RefreshClearAllButton();
             UpdateEntryStates();
@@ -150,21 +125,14 @@ namespace CpaManager
 
         private void StartBackupCleanup(Action<Action<double?, string>, DownloadControl> task)
         {
-            if (_busy || PendingDownloads || _app.ManagerBusy || _app.IsClosing)
+            if (Busy || PendingDownloads || _app.ManagerBusy || _app.IsClosing)
             {
                 SetStatus("请等待当前操作完成。");
                 return;
             }
-            _busy = true;
-            if (_ownsCancelEvent && _cancelEvent != null) { try { _cancelEvent.Dispose(); } catch { } }
-            _cancelEvent = new DownloadControl();
-            _ownsCancelEvent = true;
-            _downloading = false;
-            _cancelBtn.Visibility = Visibility.Visible;
-            _app.RefreshLogTaskControls();
+            DownloadControl control = _tasks.BeginCleanup();
             int token = _generation;
-            DownloadControl control = _cancelEvent;
-            SetWidgetStates(false);
+            SetWidgetStates();
 
             WorkScheduler.Operations.Run(delegate
             {
@@ -185,74 +153,18 @@ namespace CpaManager
 
         private void Check(bool allRows)
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing)
+            if (Busy || _app.ManagerBusy || _app.IsClosing)
             {
                 SetStatus("请等待当前操作完成。");
                 return;
             }
-            if (_app.CustomProfiles.Count == 0 || (!allRows && _profile == null))
-            {
-                SetStatus("请先添加软件。");
-                return;
-            }
-            if (!Persist(false)) return;
-
-            SoftwareTaskBatch batch = _app.CreateSoftwareBatch(PageKey, _app.CustomProfiles, allRows);
-            List<Dictionary<string, object>> rows = allRows
-                ? new List<Dictionary<string, object>>(_app.CustomProfiles)
-                : new List<Dictionary<string, object>> { _profile };
-
-            int pending = 0, success = 0, failed = 0, skipped = 0, cancelled = 0;
-
-            for (int i = 0; i < rows.Count; i++)
-            {
-                SoftwareProfile prof = new SoftwareProfile(rows[i]);
-                try { RepositoryUtil.Normalize(prof.Repository); }
-                catch
-                {
-                    skipped++;
-                    SetStatus("请先填写有效的 GitHub 地址。");
-                    continue;
-                }
-                if (batch.CheckPortable(prof,
-                    delegate(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile current)
-                    {
-                        if (message.Kind == SoftwareEventKind.StaleRelease)
-                        {
-                            skipped++;
-                            SetStatus(message.Text);
-                            return;
-                        }
-                        HandleTaskEvent(job, message, current);
-                        if (message.Kind == SoftwareEventKind.Catalog) success++;
-                        else if (message.Kind == SoftwareEventKind.Error) failed++;
-                        else if (message.Kind == SoftwareEventKind.Cancelled) cancelled++;
-                        else if (message.Kind == SoftwareEventKind.Done)
-                        {
-                            pending--;
-                            if (allRows && pending == 0)
-                            {
-                                string text = string.Format(CultureInfo.InvariantCulture, "全部检查完成：成功 {0}，失败 {1}，跳过 {2}。", success, failed, skipped);
-                                if (cancelled > 0) text += string.Format(CultureInfo.InvariantCulture, "已取消 {0} 项。", cancelled);
-                                SetStatus(text);
-                                _log.Info(text);
-                            }
-                        }
-                    }))
-                {
-                    pending++;
-                }
-                else
-                {
-                    skipped++;
-                }
-            }
+            if (_tasks.Profiles.Count > 0 && (allRows || _profile != null) && !Persist(false)) return;
+            _tasks.Check(allRows, _profile);
         }
 
         private void ApplyCatalog(SoftwareProfile profile, ReleaseCatalog catalog)
         {
             _rowCatalogs[profile.Id] = catalog;
-            if (_cache.Put(profile.Repository, catalog.Records, _app.IncludePrerelease, null)) _app.SaveCatalogs();
             _localVersions.Remove(profile.Id);
             Dictionary<string, object> selected = catalog.PreferredPortable(profile);
             profile.LatestVersion = JsonUtil.GetString(selected, "tag", "");
@@ -274,7 +186,7 @@ namespace CpaManager
 
         private void Install()
         {
-            if (_busy)
+            if (Busy)
             {
                 SetStatus("请等待当前下载或安装操作结束。");
                 return;
@@ -305,81 +217,15 @@ namespace CpaManager
                 return;
             }
 
-            SoftwareTaskBatch batch = _app.CreateSoftwareBatch(PageKey, _app.CustomProfiles, false);
-            batch.InstallPortable(new SoftwareProfile(_profile), _release, asset, target, _preserveEntry.Text, HandleTaskEvent);
+            _tasks.Install(new SoftwareProfile(_profile), _release, asset, target, _preserveEntry.Text);
         }
 
-        private void HandleTaskEvent(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile prof)
+        private void OnInstalled(SoftwareProfile profile)
         {
-            string identity = job.RowId;
-            _app.UpdateSoftwareDownload(job, message, prof == null ? identity : ProfileLabel(prof.Data));
-
-            if (message.Kind == SoftwareEventKind.Done)
-            {
-                _grid.RefreshRowActionsById(identity);
-                SetWidgetStates(false);
-                if (!_busy && !_tasks.HasPage(PageKey))
-                {
-                    _cancelBtn.Visibility = Visibility.Collapsed;
-                }
-                if (job.Kind == SoftwareJobKind.Download && job.Started)
-                {
-                    _pauseBtn.Visibility = Visibility.Collapsed;
-                    _downloading = false;
-                    _progressBar.IsIndeterminate = false;
-                    _cancelEvent = new DownloadControl();
-                    _ownsCancelEvent = true;
-                }
-                return;
-            }
-            if (prof == null) return;
-            string label = ProfileLabel(prof.Data);
-
-            if (message.Kind == SoftwareEventKind.Queued || message.Kind == SoftwareEventKind.Started)
-            {
-                _grid.RefreshRowActionsById(identity);
-                SetWidgetStates(false);
-                _cancelBtn.Visibility = Visibility.Visible;
-                SetStatus(label + "：" + (job.Kind == SoftwareJobKind.Check ? "检查中" : (job.Started ? "下载中" : "排队中")));
-                if (message.Kind == SoftwareEventKind.Started && job.Kind == SoftwareJobKind.Download)
-                {
-                    if (_ownsCancelEvent && _cancelEvent != null) { try { _cancelEvent.Dispose(); } catch { } }
-                    _cancelEvent = job.Control;
-                    _ownsCancelEvent = false;
-                    _downloading = true;
-                    _progressBar.IsIndeterminate = false;
-                    _progressBar.Value = 0;
-                    _pauseBtn.Content = "⏸";
-                    _pauseBtn.Visibility = Visibility.Visible;
-                }
-                _app.RefreshLogTaskControls();
-            }
-            else if (message.Kind == SoftwareEventKind.Catalog)
-            {
-                ApplyCatalog(prof, message.Catalog);
-                SetStatus(label + "：检查完成。");
-                _log.Info(label + "：检查完成。");
-            }
-            else if (message.Kind == SoftwareEventKind.Progress)
-            {
-                _progress.Report(job.Control, message.Percent, message.Text, label + "：");
-            }
-            else if (message.Kind == SoftwareEventKind.Installed)
-            {
-                _localVersions.Remove(identity);
-                UpdateLabels(prof.Data);
-                RefreshBackupCacheAsync();
-                Persist(true);
-                SetStatus(label + "：安装完成。");
-            }
-            else if (message.Kind == SoftwareEventKind.Log)
-            {
-                _log.Info(label + "：" + message.Text);
-            }
-            else if (message.Failure != null)
-            {
-                SetStatus(_log.Report(label, message.Failure));
-            }
+            _localVersions.Remove(profile.Id);
+            UpdateLabels(profile.Data);
+            RefreshBackupCacheAsync();
+            Persist(true);
         }
 
         private void HandlePageEvent(PageEvent ev)
@@ -402,12 +248,8 @@ namespace CpaManager
             }
             if (ev.Kind == PageEventKind.Done)
             {
-                _busy = false;
-                _downloading = false;
-                _pauseBtn.Visibility = Visibility.Collapsed;
-                if (!_tasks.HasPage(PageKey)) _cancelBtn.Visibility = Visibility.Collapsed;
-                _progressBar.IsIndeterminate = false;
-                SetWidgetStates(false);
+                _tasks.EndCleanup();
+                SetWidgetStates();
                 UpdateLabels(null);
                 RefreshBackupCacheAsync();
             }
@@ -417,14 +259,7 @@ namespace CpaManager
             }
             else if (ev.Kind == PageEventKind.Progress)
             {
-                if (_cancelEvent.IsCancelled || _cancelEvent.IsPaused) return;
-                if (_cancelEvent.Phase == "committing" || (ev.Progress.HasValue && ev.Progress.Value >= 75.0))
-                {
-                    _downloading = false;
-                    _pauseBtn.Visibility = Visibility.Collapsed;
-                    SetWidgetStates(false);
-                }
-                _progress.Report(_cancelEvent, ev.Progress, ev.Text);
+                _tasks.ReportCleanup(ev.Progress, ev.Text);
             }
             else if (ev.Kind == PageEventKind.Failed)
             {
@@ -436,10 +271,7 @@ namespace CpaManager
         {
             _autoSave.Stop();
             _events.Dispose();
-            if (_ownsCancelEvent && _cancelEvent != null)
-            {
-                try { _cancelEvent.Dispose(); } catch { }
-            }
+            _tasks.EndCleanup();
         }
     }
 }

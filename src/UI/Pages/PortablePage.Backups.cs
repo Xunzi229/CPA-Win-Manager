@@ -16,9 +16,9 @@ namespace CpaManager
             if (_backupScanRunning) return;
             _backupScanRunning = true;
             List<KeyValuePair<string, KeyValuePair<string, string>>> snapshot = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
-            for (int i = 0; i < _app.CustomProfiles.Count; i++)
+            for (int i = 0; i < _tasks.Profiles.Count; i++)
             {
-                Dictionary<string, object> prof = _app.CustomProfiles[i];
+                Dictionary<string, object> prof = _tasks.Profiles[i];
                 string id = JsonUtil.GetString(prof, "id", "");
                 string dir = JsonUtil.GetString(prof, "directory", "");
                 string repo = JsonUtil.GetString(prof, "repository", "");
@@ -86,7 +86,7 @@ namespace CpaManager
 
         private void ClearBackups(bool? legacyOnly)
         {
-            if (_profile == null || _busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (_profile == null || Busy || _app.ManagerBusy || _app.IsClosing) return;
             if (PendingDownloads)
             {
                 SetStatus("请等待下载队列完成或取消任务后，再清理安装备份。");
@@ -135,9 +135,9 @@ namespace CpaManager
         private Dictionary<string, HashSet<string>> CollectAllBackups()
         {
             Dictionary<string, HashSet<string>> planned = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < _app.CustomProfiles.Count; i++)
+            for (int i = 0; i < _tasks.Profiles.Count; i++)
             {
-                string dir = JsonUtil.GetString(_app.CustomProfiles[i], "directory", "");
+                string dir = JsonUtil.GetString(_tasks.Profiles[i], "directory", "");
                 if (string.IsNullOrEmpty(dir)) continue;
                 string full = Path.GetFullPath(dir);
                 if (planned.ContainsKey(full)) continue;
@@ -149,12 +149,12 @@ namespace CpaManager
 
         public void RefreshClearAllButton()
         {
-            _clearAllBtn.IsEnabled = !_busy && !PendingDownloads && _anyBackupAvailable;
+            _clearAllBtn.IsEnabled = !Busy && !PendingDownloads && _anyBackupAvailable;
         }
 
         private void ClearAllBackups()
         {
-            if (_busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || _app.ManagerBusy || _app.IsClosing) return;
             if (PendingDownloads)
             {
                 SetStatus("请等待下载队列完成或取消任务后，再清理安装备份。");
