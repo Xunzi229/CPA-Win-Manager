@@ -624,6 +624,11 @@ namespace CpaManager
             return new NetworkRoute(ProxyEnabled ? ProxyUrl.Trim() : "", GitHubMirror, MirrorUseProxy, null);
         }
 
+        internal SoftwareTaskBatch CreateSoftwareBatch(string page, List<Dictionary<string, object>> profiles, bool allRows)
+        {
+            return new SoftwareTaskBatch(_softwareTasks, page, profiles, Releases, BuildNetworkRoute(), DownloadWorkers, allRows);
+        }
+
         public void WriteLog(string text)
         {
             _logPanel.Write(text);

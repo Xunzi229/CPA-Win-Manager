@@ -12,10 +12,11 @@ $wpfDir = Join-Path $fxDir 'WPF'
 $buildDir = Join-Path $PSScriptRoot '.build\tests'
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
 
-Write-Host '1. Compiling C# test suite...'
+Write-Host '1. Checking source layers and compiling C# test suite...'
 $testExe = Join-Path $buildDir 'CpaManagerTests.exe'
-$srcFiles = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Where-Object { $_.Name -ne 'Program.cs' } | Sort-Object Name | Select-Object -ExpandProperty FullName)
-$srcFiles += (Join-Path $PSScriptRoot 'tests\CpaManagerTests.cs')
+$srcDir = Join-Path $PSScriptRoot 'src'
+$entryPoint = Join-Path $srcDir 'Program.cs'
+$srcFiles = @(Get-ChildItem -LiteralPath $srcDir -Recurse -File -Filter '*.cs' | Where-Object { $_.FullName -ne $entryPoint } | Sort-Object FullName | Select-Object -ExpandProperty FullName)
 
 $refs = @(
     (Join-Path $fxDir 'System.dll'),
@@ -31,11 +32,23 @@ $refs = @(
     (Join-Path $wpfDir 'PresentationFramework.dll')
 )
 
-$cscArgs = @('/nologo', '/utf8output', '/codepage:65001', '/target:exe', '/platform:anycpu', "/out:$testExe")
-foreach ($r in $refs) { $cscArgs += "/r:$r" }
-$cscArgs += $srcFiles
+$cscArgs = @('/nologo', '/utf8output', '/codepage:65001', '/platform:anycpu')
+foreach ($reference in $refs) { $cscArgs += "/r:$reference" }
 
-& $csc @cscArgs
+$layerSources = @(Join-Path $srcDir 'AppVersion.cs')
+$layerCheck = Join-Path $buildDir 'LayerCheck.dll'
+foreach ($layer in @('Core', 'Infrastructure', 'Services')) {
+    $prefix = (Join-Path $srcDir $layer) + '\'
+    $sources = @($srcFiles | Where-Object { $_.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+    if (!$sources.Count) { throw "Missing source layer: $layer" }
+    $layerSources += $sources
+    & $csc @cscArgs /target:library "/out:$layerCheck" @layerSources
+    if ($LASTEXITCODE -ne 0) { throw "Failed to compile through $layer without higher layers." }
+    Write-Host "[PASS] Layer boundary: $layer"
+}
+
+$srcFiles += (Join-Path $PSScriptRoot 'tests\CpaManagerTests.cs')
+& $csc @cscArgs /target:exe "/out:$testExe" @srcFiles
 if ($LASTEXITCODE -ne 0) { throw 'Failed to compile C# test suite.' }
 
 Write-Host '2. Running C# unit & integration tests...'
@@ -111,7 +124,7 @@ $exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { J
 if (-not (Test-Path -LiteralPath $exeToTest -PathType Leaf)) { throw "Executable not found: $exeToTest" }
 if (-not $env:CPA_TEST_FROZEN_EXE) {
     $exeTime = (Get-Item -LiteralPath $exeToTest).LastWriteTimeUtc
-    $newerSrc = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Where-Object { $_.LastWriteTimeUtc -gt $exeTime } | Select-Object -First 1
+    $newerSrc = Get-ChildItem -LiteralPath $srcDir -Recurse -File -Filter '*.cs' | Where-Object { $_.LastWriteTimeUtc -gt $exeTime } | Select-Object -First 1
     if ($newerSrc) {
         Write-Warning "Executable $exeToTest is older than $($newerSrc.Name); run build.ps1 before trusting smoke results."
     }

@@ -6,23 +6,18 @@ Windows 主线采用 **C# 5（.NET Framework 4.8 + WPF）** 实现，零第三�
 src/
   app.manifest                  # Windows 10/11 兼容性与 PerMonitorV2 高 DPI 清单
   AppVersion.cs                 # 源码及编译注入版本号
-  JsonUtil.cs                   # 零依赖 RFC 8259 JSON 解析/序列化与 CLIProxyAPI YAML 读写
-  CoreUtils.cs                  # 路径、文件锁、安全路径校验、DPAPI、单实例、提权、PE/端口/进程/服务探测
-  NetworkAndDownload.cs         # 代理校验、GitHub 镜像路由与自动回退、脱敏日志、多线程断点下载引擎
-  SettingsAndCatalog.cs         # 配置迁移存储、内置软件库目录、注册表软件关联、备份清理、任务队列
-  GitHubAndCache.cs             # GitHub Release 查询/网页抓取回退/推荐打分/校验下载与版本缓存
-  ReleaseState.cs               # 版本偏好、会话缓存、切换时的状态失效与保存失败回滚
-  SoftwareProfileStore.cs       # 轻量软件配置、旧版目录迁移与磁盘缓存恢复
-  ProjectBackends.cs            # CLIProxyAPI、CPA-Manager-Plus 与管理器自更新后端
-  SoftwareBackends.cs           # 免安装软件事务安装/回滚与安装向导软件复用/清理后端
-  Theme.cs                      # WPF 矢量圆角/阴影主题资源、现代选目录弹窗、提示框
-  UiWidgets.cs                  # 日志面板、表格高度调节、双联动冻结操作表格、软件库与关联弹窗
-  ProjectPage.cs                # CLIProxyAPI 与 CPA-Manager-Plus 服务管理页面
-  PortablePage.cs               # 免安装软件列表页面
-  InstallerPage.cs              # 安装向导软件列表页面
-  SettingsWindow.cs             # 设置与管理器更新对话框
-  MainWindow.cs                 # 主窗口、页签管理、窗口几何状态与生命周期协调
   Program.cs                    # [STAThread] 入口、参数解析与单实例互斥锁
+  Core/                         # JSON/YAML 解析、仓库地址、版本比较、内置软件目录
+  Infrastructure/
+    Network/                    # 网络路由、HTTP、断点下载、GitHub Release 查询与校验
+    Storage/                    # 文件安全与锁、解压、配置读写、版本及磁盘缓存
+    Windows/                    # DPAPI、提权、单实例、系统架构、进程服务与已安装软件
+  Services/                     # 项目和软件安装、管理器自更新、备份清理、任务队列、版本会话
+    Configuration/              # AppConfig 配置规则、SoftwareProfileStore 迁移与恢复
+  UI/                           # 主窗口、窗口状态、WPF 主题与通知
+    Controls/                   # 日志面板、冻结操作表格、表格行模型与高度调节
+    Dialogs/                    # 设置、软件库、已安装软件关联、目录选择与提示框
+    Pages/                      # IManagerPage、项目、免安装和安装向导页面
 tests/
   CpaManagerTests.cs            # 零依赖 C# 单元测试与本地 HTTP 集成测试
 build.ps1 / build.bat           # 调用系统自带 csc.exe 的构建脚本（含优雅关闭与重启生命周期）
@@ -33,6 +28,20 @@ mac/                            # macOS 独立实现
 .github/workflows/test.yml      # Windows 构建与回归验证
 .github/workflows/release.yml   # Windows & macOS Release 发布
 ```
+
+## 源码分层约定
+
+- 依赖方向为 `UI → Services → Infrastructure → Core`。上层可以直接使用更低层，反向引用不允许。`Program.cs` 负责启动，`AppVersion.cs` 各层可用。各目录沿用 `CpaManager` 命名空间，不引入新的运行时程序集。
+- `build.ps1` 和 `test.ps1` 递归收集 `src/` 下的 `.cs` 文件。测试先用 `csc.exe` 累加编译前三个非界面层，检查各层不依赖更高层；完整测试用测试入口替代 `src/Program.cs`。生成代码和临时文件放在 `.build/`，不要放入 `src/`。
+- 独立职责按类型拆分，小型配套类型可与主要类型同文件。`PortablePage` 和 `InstallerPage` 使用 `partial`：主文件保留字段、构造及界面初始化，`.Profiles.cs` 处理条目编辑与保存，`.Tasks.cs` 处理任务和事件，`PortablePage.Backups.cs` 负责备份列表和清理。
+- 配置文件读写在 `Infrastructure/Storage/SettingsStore.cs`，版本目录落盘在 `Infrastructure/Storage/ReleaseCache.cs`。跨两者的迁移和恢复由 `Services/Configuration/SoftwareProfileStore.cs` 协调，查询会话由 `Services/ReleaseState.cs` 管理。
+
+## 软件页面共享流程
+
+- `MainWindow.CreateSoftwareBatch` 为每次操作捕获页面、版本会话、网络路由和下载并发数。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。
+- 工作线程只使用提交时的参数和快照。回调在界面线程上用 `SoftwareProfiles` 核对行 ID 和原仓库地址，旧会话的版本结果转为 `stale_release`，但仍处理 `done`。`InstallerDownloadResult` 只携带历史、文件路径和启动意图，不回写旧版本或附件选择。
+- `SoftwareProfiles.FindByRepository` 对新增和编辑的软件源做规范化查重。`ProfileAutoSave` 合并 600 毫秒内的保存请求，页面或管理器忙时延后；显式保存和页面销毁时停止计时。页面各自保留输入校验、失败提示和安装确认。
+- `SoftwarePageProgress` 统一暂停、继续、进度显示和下载日志节流。进度照常刷新，仅重复下载日志按 1.5 秒间隔输出。
 
 ## 版本查询与设置切换
 

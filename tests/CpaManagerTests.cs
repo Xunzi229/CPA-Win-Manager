@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace CpaManager.Tests
 {
@@ -177,7 +178,10 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("PortableInstallBackupRollbackAndConflict", TestPortableInstallAndBackup),
                 new KeyValuePair<string, Action>("InstallerReuseAndClearHistory", TestInstallerBackend),
                 new KeyValuePair<string, Action>("SoftwareCatalogAndTasksQueue", TestCatalogAndTasks),
+                new KeyValuePair<string, Action>("SoftwareTaskBatches", TestSoftwareTaskBatches),
+                new KeyValuePair<string, Action>("SoftwareProfileLookup", TestSoftwareProfileLookup),
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
+                new KeyValuePair<string, Action>("SoftwarePageProgressAndAutoSave", TestSoftwarePageProgressAndAutoSave),
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
                 new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
                 new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
@@ -676,6 +680,24 @@ namespace CpaManager.Tests
                 string foundPath;
                 Dictionary<string, object> updated = InstallerBackend.Prepare(profile, dlDir, new NetworkRoute("", "", false, null), null, null, 4, out foundPath);
                 Assert.Equal(installerFile, foundPath, "reused local installer");
+                var releases = new ReleaseState(new Dictionary<string, object>(), delegate { throw new Exception("Unexpected catalog lookup"); });
+                var tasks = new SoftwareTasks(1);
+                var rows = new List<Dictionary<string, object>> { profile };
+                var batch = new SoftwareTaskBatch(tasks, "installers", rows, releases, null, 4, false);
+                InstallerDownloadResult download = null;
+                batch.RunInstaller(profile, "install", dlDir, new List<InstalledRecord>(),
+                    delegate(SoftwareJob job, string kind, object value, Dictionary<string, object> current)
+                    {
+                        if (kind == "error") throw new Exception("Unexpected installer error: " + value);
+                        if (kind != "downloaded") return;
+                        Assert.IsTrue(ReferenceEquals(profile, current), "same row after preference change");
+                        download = (InstallerDownloadResult)value;
+                    });
+                var empty = new List<Dictionary<string, object>>();
+                releases.SavePreferences(true, empty, empty, rows, delegate { });
+                DrainSoftwareTasks(tasks);
+                Assert.IsTrue(download != null && download.Launch && download.Path == installerFile, "completed download survives preference change");
+                Assert.IsTrue(download.History.Count == 1 && !profile.ContainsKey("release"), "preserve history without restoring stale version");
                 List<string> errors;
                 Dictionary<string, object> cleared = InstallerBackend.ClearHistory(updated, out errors);
                 Assert.Equal(0, errors.Count, "clear history no errors");
@@ -702,6 +724,133 @@ namespace CpaManager.Tests
                 tasks.Drain();
             }
             Assert.IsTrue(completed, "tasks drained");
+        }
+
+        private static void DrainSoftwareTasks(SoftwareTasks tasks)
+        {
+            Stopwatch wait = Stopwatch.StartNew();
+            while (tasks.HasPage("custom", null) || tasks.HasPage("installers", null))
+            {
+                Assert.IsTrue(wait.ElapsedMilliseconds < 5000, "software tasks finish within timeout");
+                Thread.Sleep(5);
+                tasks.Drain();
+            }
+        }
+
+        private static void TestSoftwareTaskBatches()
+        {
+            const string repo = "https://github.com/owner/tool";
+            int requests = 0;
+            var releases = new ReleaseState(new Dictionary<string, object>(), delegate(string repository, NetworkRoute route, bool preview)
+            {
+                Interlocked.Increment(ref requests);
+                return new List<Dictionary<string, object>> { MakeDummyRelease("v1", preview, "tool-setup.exe") };
+            });
+            var tasks = new SoftwareTasks(1);
+            var portable = new Dictionary<string, object> { { "id", "row" }, { "repository", repo } };
+            var installer = new Dictionary<string, object>(portable) { { "name", "Tool" } };
+            var custom = new List<Dictionary<string, object>> { portable };
+            var installers = new List<Dictionary<string, object>> { installer };
+            var installed = new List<InstalledRecord>();
+            var events = new List<string>();
+            SoftwareTaskHandler handle = delegate(SoftwareJob job, string kind, object value, Dictionary<string, object> current)
+            {
+                if (kind == "error") throw new Exception("Unexpected software task error: " + value);
+                if (kind == "catalog") Assert.IsTrue(ReferenceEquals(current, portable), "resolved portable row");
+                if (kind == "profile")
+                {
+                    Assert.IsTrue(ReferenceEquals(current, installer), "resolved installer row");
+                    Assert.Equal("v1", JsonUtil.GetString((Dictionary<string, object>)value, "selected_version", ""), "installer selection");
+                }
+                events.Add(job.Page + ":" + kind);
+            };
+            var portableBatch = new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, true);
+            var installerBatch = new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, true);
+            Assert.IsTrue(portableBatch.CheckPortable(portable, handle), "first row accepted");
+            Assert.IsFalse(portableBatch.CheckPortable(portable, handle), "duplicate rejected");
+            Assert.IsTrue(installerBatch.RunInstaller(installer, "check", "", installed, handle), "same id on other page accepted");
+            DrainSoftwareTasks(tasks);
+            Assert.Equal(1, requests, "batch checks share the release cache");
+            Assert.IsTrue(events.Contains("custom:catalog") && events.Contains("installers:profile"), "both results delivered");
+            Assert.IsFalse(installer.ContainsKey("release"), "worker never mutates the UI profile");
+
+            events.Clear();
+            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, false).CheckPortable(portable, handle);
+            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, false).RunInstaller(installer, "check", "", installed, handle);
+            var projects = new List<Dictionary<string, object>>();
+            releases.SavePreferences(true, projects, custom, installers, delegate { });
+            releases.SavePreferences(false, projects, custom, installers, delegate { });
+            DrainSoftwareTasks(tasks);
+            Assert.Equal(3, requests, "individual checks bypass the cache");
+            Assert.IsTrue(events.Contains("custom:stale_release") && events.Contains("installers:stale_release"), "reject both old sessions");
+            Assert.IsFalse(events.Contains("custom:catalog") || events.Contains("installers:profile"), "no stale payload reaches pages");
+            Assert.IsTrue(events.Contains("custom:done") && events.Contains("installers:done"), "stale jobs still finish");
+
+            events.Clear();
+            new SoftwareTaskBatch(tasks, "custom", custom, releases, null, 2, true).CheckPortable(portable, handle);
+            new SoftwareTaskBatch(tasks, "installers", installers, releases, null, 2, true).RunInstaller(installer, "check", "", installed, handle);
+            portable["repository"] = "https://github.com/owner/other";
+            tasks.CancelPage("installers");
+            DrainSoftwareTasks(tasks);
+            Assert.IsTrue(events.Contains("custom:stale_release") && !events.Contains("custom:catalog"), "reject changed repository");
+            Assert.IsTrue(events.Contains("installers:cancelled") && !events.Contains("installers:started"), "queued cancellation is page-local");
+        }
+
+        private static void TestSoftwareProfileLookup()
+        {
+            const string repo = "https://github.com/owner/tool";
+            var row = new Dictionary<string, object> { { "id", "one" }, { "repository", repo } };
+            var profiles = new List<Dictionary<string, object>> { new Dictionary<string, object>(), row };
+            Assert.IsTrue(ReferenceEquals(row, SoftwareProfiles.FindById(profiles, "one", repo)), "find exact task source");
+            Assert.IsTrue(SoftwareProfiles.FindById(profiles, "one", repo + "2") == null, "reject old task source");
+            Assert.IsTrue(ReferenceEquals(row, SoftwareProfiles.FindByRepository(profiles, "https://github.com/OWNER/Tool.git/releases")), "normalized duplicate after blank row");
+            Assert.IsTrue(SoftwareProfiles.FindByRepository(profiles, repo, row) == null, "ignore row being edited");
+            Assert.Throws(typeof(ArgumentException), delegate { SoftwareProfiles.FindByRepository(profiles, "invalid"); }, "reject invalid input");
+        }
+
+        private static void TestSoftwarePageProgressAndAutoSave()
+        {
+            var bar = new System.Windows.Controls.ProgressBar();
+            var pause = new System.Windows.Controls.Button();
+            var log = new List<string>();
+            string status = "";
+            var progress = new SoftwarePageProgress(bar, pause, text => status = text, log.Add);
+            using (var control = new DownloadControl())
+            {
+                progress.Report(control, null, "正在下载", "Tool：");
+                Assert.IsTrue(bar.IsIndeterminate && status == "Tool：正在下载", "indeterminate progress with label");
+                progress.Report(control, 20, "Tool：下载：20%");
+                Assert.IsTrue(bar.Value == 20 && log.Count == 1, "log throttling does not block progress");
+                progress.TogglePause(control);
+                progress.Report(control, 40, "下载：40%");
+                Assert.IsTrue(control.IsPaused && bar.Value == 20, "ignore progress while paused");
+                progress.TogglePause(control);
+                progress.Report(control, 75, "正在下载");
+                Assert.IsTrue(!control.IsPaused && pause.Visibility == Visibility.Collapsed && log.Count == 2, "show final progress without throttling");
+            }
+
+            var frame = new DispatcherFrame();
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeout.Tick += delegate { frame.Continue = false; };
+            int attempts = 0, saves = 0;
+            var autoSave = new ProfileAutoSave(() => ++attempts == 1, delegate { saves++; frame.Continue = false; });
+            var cancelled = new ProfileAutoSave(() => false, delegate { saves++; });
+            try
+            {
+                timeout.Start();
+                cancelled.Schedule();
+                cancelled.Stop();
+                autoSave.Schedule();
+                autoSave.Schedule();
+                Dispatcher.PushFrame(frame);
+                Assert.IsTrue(attempts == 2 && saves == 1, "defer busy saves, coalesce changes and cancel pending saves");
+            }
+            finally
+            {
+                timeout.Stop();
+                autoSave.Stop();
+                cancelled.Stop();
+            }
         }
 
         private static void TestThemeLoading()

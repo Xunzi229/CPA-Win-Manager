@@ -10,29 +10,11 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace CpaManager
 {
-    public interface IManagerPage
-    {
-        string PageKey { get; }
-        bool Busy { get; }
-        bool Checking { get; }
-        bool PendingDownloads { get; }
-        bool CanPause { get; }
-        bool IsPaused { get; }
-        bool CanCancel { get; }
-        UIElement RootElement { get; }
-        string TargetDirectory();
-        bool Persist(bool quiet);
-        void TogglePause();
-        void RequestStop();
-        void DisposeResources();
-    }
-
     public sealed class ProjectPage : IManagerPage
     {
         private sealed class PageEvent

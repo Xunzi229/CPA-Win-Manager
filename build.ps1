@@ -156,7 +156,7 @@ using System.Runtime.Versioning;
 "@
 Set-Content -LiteralPath $asmInfoPath -Value $asmInfoContent -Encoding UTF8
 
-$sourceFiles = @(Get-ChildItem -LiteralPath $srcDir -Filter '*.cs' | Sort-Object Name | Select-Object -ExpandProperty FullName)
+$sourceFiles = @(Get-ChildItem -LiteralPath $srcDir -Recurse -File -Filter '*.cs' | Sort-Object FullName | Select-Object -ExpandProperty FullName)
 $sourceFiles += $asmInfoPath
 
 $references = @(
