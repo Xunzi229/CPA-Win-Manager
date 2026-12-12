@@ -73,7 +73,8 @@ namespace CpaManager
         public string ManagerVersion { get; private set; }
         public Dictionary<string, Dictionary<string, object>> ProjectProfiles { get; private set; }
         public Dictionary<string, object> ProxySettings { get; private set; }
-        public bool IncludePrerelease { get; private set; }
+        internal ReleaseState Releases { get; private set; }
+        public bool IncludePrerelease { get { return Releases.Current.IncludePrerelease; } }
         public List<string> VisibleTabs { get; private set; }
         public int DownloadWorkers { get; private set; }
         public int TableHeightPortable { get; private set; }
@@ -84,8 +85,8 @@ namespace CpaManager
         public List<Dictionary<string, object>> PendingLegacyInstallers { get; private set; }
         public List<Dictionary<string, object>> InstallerProfiles { get; private set; }
         public string InstallerDownloadDirectory { get; private set; }
-        public double? ManagerLastCheck { get; private set; }
-        public string[] ManagerRelease { get; private set; }
+        public double? ManagerLastCheck { get { return Releases.ManagerLastCheck; } }
+        public string[] ManagerRelease { get { return Releases.ManagerRelease; } }
         public bool ManagerBusy { get; private set; }
         public double? ManagerProgressValue { get; private set; }
         public string ManagerStatusText { get; private set; }
@@ -158,7 +159,7 @@ namespace CpaManager
             }
 
             ProxySettings = AppConfig.SharedProxySettings(saved, ProjectProfiles);
-            IncludePrerelease = JsonUtil.GetBool(saved, "include_prerelease", false);
+            Releases = new ReleaseState(saved, GitHubBackend.FetchCatalog);
             List<string> parsedTabs = AppConfig.ParseVisibleTabs(saved.ContainsKey("visible_tabs") ? saved["visible_tabs"] : null);
             VisibleTabs = parsedTabs.Count > 0 ? parsedTabs : new List<string>(AppConfig.TabKeys);
             _windowPreferences = JsonUtil.GetDict(saved, "window");
@@ -245,12 +246,6 @@ namespace CpaManager
                 prof.Remove("proxy_enabled");
             }
 
-            ManagerLastCheck = JsonUtil.GetDouble(saved, "manager_last_check");
-            List<object> cachedRel = JsonUtil.GetList(saved, "manager_release");
-            if (cachedRel != null && cachedRel.Count >= 3 && cachedRel[0] is string && cachedRel[1] is string && cachedRel[2] is string)
-            {
-                ManagerRelease = new string[] { (string)cachedRel[0], (string)cachedRel[1], (string)cachedRel[2] };
-            }
             ManagerStatusText = "管理器版本：v" + ManagerVersion;
             if (ManagerRelease != null && VersionUtil.HasUpdate(ManagerVersion, ManagerRelease[0]))
             {
@@ -714,7 +709,6 @@ namespace CpaManager
             Dictionary<string, object> oldProxy = ProxySettings;
             string oldDir = InstallerDownloadDirectory;
             int oldWorkers = DownloadWorkers;
-            bool oldPre = IncludePrerelease;
 
             string rawDir = string.IsNullOrWhiteSpace(downloadDirectory) ? RuntimeInfo.DefaultDownloadDirectory() : downloadDirectory.Trim();
             string resolvedDir = System.IO.Path.GetFullPath(rawDir);
@@ -731,61 +725,32 @@ namespace CpaManager
             InstallerDownloadDirectory = resolvedDir;
             DownloadWorkers = workers;
 
-            bool preChanged = includePrerelease != oldPre;
-            Dictionary<string, Dictionary<string, object>> oldProjectChecks = null;
-            string[] oldManagerRelease = ManagerRelease;
-            double? oldManagerCheck = ManagerLastCheck;
-            if (preChanged)
-            {
-                ManagerRelease = null;
-                ManagerLastCheck = null;
-                oldProjectChecks = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
-                foreach (KeyValuePair<string, Dictionary<string, object>> kv in ProjectProfiles)
-                {
-                    Dictionary<string, object> checksMap = JsonUtil.GetDict(kv.Value, "checks");
-                    if (checksMap != null)
-                    {
-                        oldProjectChecks[kv.Key] = (Dictionary<string, object>)JsonUtil.DeepClone(checksMap);
-                        kv.Value.Remove("checks");
-                    }
-                }
-            }
-            IncludePrerelease = includePrerelease;
-
+            bool preChanged;
             try
             {
-                Save();
+                preChanged = Releases.SavePreferences(includePrerelease, ProjectProfiles.Values, CustomProfiles, InstallerProfiles, Save);
             }
             catch
             {
                 ProxySettings = oldProxy;
                 InstallerDownloadDirectory = oldDir;
                 DownloadWorkers = oldWorkers;
-                IncludePrerelease = oldPre;
-                if (preChanged)
-                {
-                    ManagerRelease = oldManagerRelease;
-                    ManagerLastCheck = oldManagerCheck;
-                    if (oldProjectChecks != null)
-                    {
-                        foreach (KeyValuePair<string, Dictionary<string, object>> kv in oldProjectChecks)
-                        {
-                            ProjectProfiles[kv.Key]["checks"] = kv.Value;
-                        }
-                    }
-                }
                 throw;
-            }
-            if (preChanged)
-            {
-                _releaseCache.Clear();
-                GitHubBackend.ClearCatalogCache(null);
-                _portablePage.ClearRowCatalogs();
             }
             UpdateProxyPillStyle();
             if (preChanged)
             {
-                SetManagerStatus("管理器版本：v" + ManagerVersion);
+                if (_managerControl == null)
+                {
+                    _managerGeneration++;
+                    ManagerBusy = false;
+                }
+                if (!_releaseCache.Clear()) WriteLog("部分旧版本缓存无法删除，本次运行将忽略这些文件。");
+                _cliPage.ResetRemoteVersion();
+                _plusPage.ResetRemoteVersion();
+                _portablePage.ResetRemoteVersions();
+                _installerPage.ResetRemoteVersions();
+                if (!ManagerBusy) SetManagerStatus("管理器版本：v" + ManagerVersion);
                 ScheduleNextManagerAutoCheck();
             }
         }
@@ -799,7 +764,7 @@ namespace CpaManager
                 rootObj[kv.Key] = kv.Value;
             }
             rootObj["proxy_settings"] = ProxySettings;
-            rootObj["include_prerelease"] = IncludePrerelease;
+            Releases.WriteTo(rootObj);
 
             List<object> tabsObj = new List<object>(VisibleTabs.Count);
             for (int i = 0; i < VisibleTabs.Count; i++) tabsObj.Add(VisibleTabs[i]);
@@ -830,15 +795,6 @@ namespace CpaManager
 
             rootObj["installer_download_directory"] = InstallerDownloadDirectory;
             rootObj["window"] = _windowPreferences;
-            rootObj["manager_last_check"] = ManagerLastCheck.HasValue ? (object)ManagerLastCheck.Value : null;
-            if (ManagerRelease != null)
-            {
-                rootObj["manager_release"] = new List<object> { ManagerRelease[0], ManagerRelease[1], ManagerRelease[2] };
-            }
-            else
-            {
-                rootObj["manager_release"] = null;
-            }
 
             string payload = JsonUtil.Stringify(rootObj, true);
             if (payload == _savedPayload) return;
@@ -1057,8 +1013,8 @@ namespace CpaManager
                 }
                 if (ev.Kind == "release")
                 {
-                    ManagerRelease = ev.Release;
-                    ManagerLastCheck = UnixNow();
+                    Releases.ManagerRelease = ev.Release;
+                    Releases.ManagerLastCheck = UnixNow();
                     bool avail = VersionUtil.HasUpdate(ManagerVersion, ev.Release[0]);
                     ManagerProgressValue = 0;
                     SetManagerStatus("管理器版本：v" + ManagerVersion + (avail ? ("  可更新至 " + ev.Release[0]) : ""));
@@ -1072,7 +1028,7 @@ namespace CpaManager
                 }
                 else if (ev.Kind == "error")
                 {
-                    ManagerLastCheck = UnixNow();
+                    Releases.ManagerLastCheck = UnixNow();
                     ManagerProgressValue = 0;
                     SetManagerStatus("管理器更新失败：" + ev.Text);
                     try { Save(); } catch { }

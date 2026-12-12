@@ -182,6 +182,7 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("GitHubRepoRedirectParsing", TestGitHubRepoRedirectParsing),
                 new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
                 new KeyValuePair<string, Action>("PrereleaseSelectionAndComparison", TestPrereleaseSelectionAndComparison),
+                new KeyValuePair<string, Action>("ReleaseSessionIsolationAndRollback", TestReleaseSessionIsolationAndRollback),
                 new KeyValuePair<string, Action>("CoreAndBackendHardening", TestCoreAndBackendHardening)
             };
 
@@ -466,6 +467,17 @@ namespace CpaManager.Tests
                 List<Dictionary<string, object>> cands = GitHubBackend.Candidates(got[0], "便携安装");
                 Assert.Equal(1, cands.Count, "only zip/exe portable candidate");
                 Assert.Equal("tool-windows-amd64-portable.zip", JsonUtil.GetString(cands[0], "name", ""), "selected portable zip");
+                string repo = "https://github.com/owner/tool";
+                string cacheFile = reloaded.FilePathForKey(reloaded.Key(repo, false));
+                using (FileStream locked = File.Open(cacheFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    Assert.IsFalse(reloaded.Clear(), "report locked cache file");
+                    Assert.Equal(0, reloaded.Get(repo, false, null).Count, "ignore invalidated file after delete failure");
+                }
+                Assert.IsTrue(reloaded.Put(repo, got, false, null), "accept new catalog after invalidation");
+                reloaded.Flush();
+                Assert.Equal(1, reloaded.Get(repo, false, null).Count, "new catalog remains visible");
+                Assert.IsTrue(reloaded.Clear(), "clear after file is unlocked");
             }
         }
 
@@ -1034,6 +1046,72 @@ namespace CpaManager.Tests
             Assert.Equal(Visibility.Visible, row.PreviewBadgeVisibility, "preview badge visible when IsPreview=true");
         }
 
+        private static void TestReleaseSessionIsolationAndRollback()
+        {
+            const string repo = "https://github.com/owner/tool";
+            int requests = 0;
+            Dictionary<string, object> saved = new Dictionary<string, object>
+            {
+                { "include_prerelease", true }, { "manager_last_check", 123.0 },
+                { "manager_release", new List<object> { "v2-beta", "url", "digest" } }
+            };
+            ReleaseState state = new ReleaseState(saved, delegate(string repository, NetworkRoute route, bool preview)
+            {
+                Assert.Equal(repo, repository, "normalized repository");
+                requests++;
+                return new List<Dictionary<string, object>>
+                {
+                    MakeDummyRelease(preview ? "v2-beta" : "v1", preview, "tool-windows-amd64-setup.exe")
+                };
+            });
+            ReleaseSession initial = state.Current;
+            Dictionary<string, object> project = new Dictionary<string, object> { { "checks", "yesterday" }, { "latest", "v2-beta" } };
+            Dictionary<string, object> portable = new Dictionary<string, object>
+            {
+                { "selected_version", "v2-beta" }, { "selected_prerelease", true }, { "selected_asset", "beta.zip" },
+                { "preferred_asset", "tool.zip" }, { "local_version", "v1" }, { "latest_version", "v2-beta" }
+            };
+            Dictionary<string, object> installer = InstallerBackend.Refresh(new Dictionary<string, object>
+            {
+                { "repository", repo }, { "history", new List<object> { "download" } }, { "installed_id", "id" }
+            }, null, initial, false);
+            object originalCatalog = installer["release_catalog"];
+            initial.Catalog(repo, null, false);
+            Assert.Equal(1, requests, "installer and portable share session cache");
+            bool persisted = false;
+            Action save = delegate { persisted = true; state.WriteTo(saved); };
+            Assert.IsFalse(state.SavePreferences(true, new[] { project }, new[] { portable }, new[] { installer }, save), "no change");
+            Assert.IsTrue(persisted && state.Current == initial, "unrelated settings save preserves session");
+            Assert.Throws(typeof(IOException), delegate
+            {
+                state.SavePreferences(false, new[] { project }, new[] { portable }, new[] { installer }, delegate
+                {
+                    Assert.IsFalse(installer.ContainsKey("release"), "invalidate before writing");
+                    throw new IOException("write failed");
+                });
+            }, "propagate settings write failure");
+            Assert.IsTrue(state.Current == initial && state.ManagerLastCheck == 123.0, "restore session and check time");
+            Assert.Equal("v2-beta", state.ManagerRelease[0], "restore manager version");
+            Assert.Equal("yesterday", (string)project["checks"], "restore project checks");
+            Assert.Equal("beta.zip", (string)portable["selected_asset"], "restore portable selection");
+            Assert.IsTrue(ReferenceEquals(originalCatalog, installer["release_catalog"]), "restore installer catalog");
+
+            Assert.IsTrue(state.SavePreferences(false, new[] { project }, new[] { portable }, new[] { installer }, save), "switch to stable");
+            Assert.IsTrue(saved["manager_release"] == null && saved["manager_last_check"] == null && !(bool)saved["include_prerelease"], "reset saved manager fields");
+            Assert.IsTrue(project.Count == 0 && portable.Count == 2, "clear derived version fields");
+            Assert.Equal("tool.zip", (string)portable["preferred_asset"], "retain asset preference");
+            Assert.Equal("v1", (string)portable["local_version"], "retain local version");
+            Assert.IsFalse(installer.ContainsKey("release_catalog") || installer.ContainsKey("release") || installer.ContainsKey("selected_asset"), "clear installer selection");
+            Assert.Equal("id", (string)installer["installed_id"], "retain installed association");
+            Assert.Equal(1, JsonUtil.GetList(installer, "history").Count, "retain download history");
+            Assert.Equal("v1", (string)state.Current.Catalog(repo, null, false)[0]["tag"], "stable lookup");
+            state.SavePreferences(true, new[] { project }, new[] { portable }, new[] { installer }, save);
+            initial.Catalog(repo, null, true);
+            Assert.IsFalse(initial == state.Current, "old result stays stale after switching back");
+            state.Current.Catalog(repo, null, false);
+            Assert.Equal(4, requests, "late old response cannot populate new session cache");
+        }
+
         private static void TestCoreAndBackendHardening()
         {
             // 1. ProcessRunner timeout
@@ -1066,7 +1144,17 @@ namespace CpaManager.Tests
                 Assert.Throws(typeof(InvalidOperationException), delegate
                 {
                     ZipExtractHelper.ExtractZip(bigZip, extractStage, 100, 1024);
-                }, "actual byte limit enforced");
+                }, "declared byte limit enforced");
+
+                byte[] zipBytes = File.ReadAllBytes(bigZip);
+                int centralDirectory = BitConverter.ToInt32(zipBytes, zipBytes.Length - 6);
+                Assert.Equal(0x02014b50, BitConverter.ToInt32(zipBytes, centralDirectory), "central directory header");
+                BitConverter.GetBytes(128).CopyTo(zipBytes, centralDirectory + 24);
+                File.WriteAllBytes(bigZip, zipBytes);
+                Assert.Throws(typeof(InvalidOperationException), delegate
+                {
+                    ZipExtractHelper.ExtractZip(bigZip, extractStage, 100, 1024);
+                }, "actual byte limit enforced even when declared size is smaller");
 
                 // 4. ReadInstalledMetadata software url/repo fallback
                 string repoUrl = "https://github.com/owner/fallback-app";
@@ -1086,7 +1174,7 @@ namespace CpaManager.Tests
 
             // 6. JsonUtil depth guard & YAML edge cases
             string deepJson = new string('[', 80) + "1" + new string(']', 80);
-            Assert.Throws(typeof(InvalidOperationException), delegate
+            Assert.Throws(typeof(FormatException), delegate
             {
                 JsonUtil.Parse(deepJson);
             }, "JsonParser rejects excessive nesting");

@@ -101,21 +101,18 @@ namespace CpaManager
             {
                 if (e.Key == Key.Return) { Add(null, null, true); e.Handled = true; }
             };
-            _toolbarWidgets.Add(_repoInput);
             Grid.SetColumn(_repoInput, 1);
             addRow.Children.Add(_repoInput);
 
             Button addBtn = new Button { Content = "添加软件", Margin = new Thickness(8, 0, 0, 0) };
             ApplyStyle(addBtn, "PrimaryButton");
             addBtn.Click += delegate { Add(null, null, true); };
-            _toolbarWidgets.Add(addBtn);
             Grid.SetColumn(addBtn, 2);
             addRow.Children.Add(addBtn);
 
             Button libBtn = new Button { Content = "软件库", Margin = new Thickness(8, 0, 0, 0) };
             ApplyStyle(libBtn, "SoftAccentButton");
             libBtn.Click += delegate { OpenSoftwareLibrary(); };
-            _toolbarWidgets.Add(libBtn);
             Grid.SetColumn(libBtn, 3);
             addRow.Children.Add(libBtn);
             _rootPanel.Children.Add(addRow);
@@ -663,6 +660,14 @@ namespace CpaManager
             }
         }
 
+        public void ResetRemoteVersions()
+        {
+            _grid.CloseEditor();
+            foreach (Dictionary<string, object> profile in _app.InstallerProfiles) UpdateRow(profile, true);
+            _grid.ApplyOrder();
+            _grid.RefreshAllActions();
+        }
+
         private void UpdateRow(Dictionary<string, object> prof)
         {
             UpdateRow(prof, false);
@@ -963,7 +968,7 @@ namespace CpaManager
             NetworkRoute route = _app.BuildNetworkRoute();
             string directory = TargetDirectory();
             int workers = _app.DownloadWorkers;
-            bool prerelease = _app.IncludePrerelease;
+            ReleaseSession session = _app.Releases.Current;
             List<InstalledRecord> installedSnapshot = new List<InstalledRecord>(_installedRecords);
 
             for (int i = 0; i < rows.Count; i++)
@@ -982,7 +987,7 @@ namespace CpaManager
                         ctrl.CheckCancel();
                         if (action == "check" || action == "update" || action == "download" || JsonUtil.GetDict(profile, "release") == null)
                         {
-                            profile = InstallerBackend.Refresh(profile, logged, prerelease, forceRefresh);
+                            profile = InstallerBackend.Refresh(profile, logged, session, forceRefresh);
                             ctrl.CheckCancel();
                             emit("profile", profile);
                         }
@@ -1005,6 +1010,11 @@ namespace CpaManager
                     },
                     delegate(SoftwareJob job, string ev, object val)
                     {
+                        if (ev == "profile" && session != _app.Releases.Current)
+                        {
+                            _statusText.Text = "版本偏好已更改，已忽略旧检查结果，请重新检查。";
+                            return;
+                        }
                         HandleTaskEvent(job, ev, val, snapRepo);
                     });
             }
@@ -1105,7 +1115,7 @@ namespace CpaManager
                     Dictionary<string, object> updated = tuple[0] as Dictionary<string, object>;
                     string path = tuple[1] as string;
                     bool launch = (bool)tuple[2];
-                    ReplaceProfile(updated);
+                    ApplyHistory(updated, false);
                     string updatedName = JsonUtil.GetString(updated, "name", "");
                     Write(updatedName + "：安装包已就绪。");
                     if (Persist(true) && launch && !job.Control.IsCancelled && !job.CancelRequested && !_app.IsClosing && !string.IsNullOrEmpty(path))
@@ -1241,32 +1251,12 @@ namespace CpaManager
             t.Start();
         }
 
-        private void ReplaceProfile(Dictionary<string, object> prof)
+        private void ApplyHistory(Dictionary<string, object> result, bool deferOrder)
         {
-            ReplaceProfile(prof, false);
-        }
-
-        private void ReplaceProfile(Dictionary<string, object> prof, bool deferOrder)
-        {
-            string id = JsonUtil.GetString(prof, "id", "");
-            for (int i = 0; i < _app.InstallerProfiles.Count; i++)
-            {
-                Dictionary<string, object> existing = _app.InstallerProfiles[i];
-                if (JsonUtil.GetString(existing, "id", "") == id)
-                {
-                    prof["installed_id"] = JsonUtil.GetString(existing, "installed_id", "");
-                    object autoObj;
-                    prof["installed_auto"] = !existing.TryGetValue("installed_auto", out autoObj) || !(autoObj is bool) || (bool)autoObj;
-                    bool existingPinned;
-                    if (JsonUtil.TryGetExactBool(existing, "pinned", out existingPinned)) prof["pinned"] = existingPinned;
-                    else prof.Remove("pinned");
-                    string existingName = JsonUtil.GetString(existing, "name", "");
-                    if (!string.IsNullOrEmpty(existingName)) prof["name"] = existingName;
-                    _app.InstallerProfiles[i] = prof;
-                    UpdateRow(prof, deferOrder);
-                    return;
-                }
-            }
+            Dictionary<string, object> current = FindProfileById(JsonUtil.GetString(result, "id", ""));
+            if (current == null || JsonUtil.GetString(current, "repository", "") != JsonUtil.GetString(result, "repository", "")) return;
+            current["history"] = JsonUtil.GetList(result, "history") ?? new List<object>();
+            UpdateRow(current, deferOrder);
         }
 
         private void OpenFolder()
@@ -1295,7 +1285,7 @@ namespace CpaManager
                     {
                         for (int i = 0; i < ev.Profiles.Count; i++)
                         {
-                            ReplaceProfile(ev.Profiles[i], true);
+                            ApplyHistory(ev.Profiles[i], true);
                         }
                         _grid.ApplyOrder();
                     }

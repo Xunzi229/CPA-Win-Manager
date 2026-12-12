@@ -2349,6 +2349,8 @@ namespace CpaManager
                 }
 
                 // Phase A2: try managed ZipArchive extraction
+                long actualTotal = 0;
+                byte[] buffer = new byte[65536];
                 for (int i = 0; i < validated.Count; i++)
                 {
                     ZipArchiveEntry entry = validated[i].Key;
@@ -2367,16 +2369,15 @@ namespace CpaManager
                             using (Stream src = entry.Open())
                             using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
                             {
-                                byte[] buf = new byte[65536];
                                 int read;
-                                while ((read = src.Read(buf, 0, buf.Length)) > 0)
+                                while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
                                 {
                                     actualTotal += read;
                                     if (maxTotalBytes > 0 && actualTotal > maxTotalBytes)
                                     {
                                         throw new InvalidOperationException("安装包包含重复路径、链接或解压体积超过 2 GB。");
                                     }
-                                    dst.Write(buf, 0, read);
+                                    dst.Write(buffer, 0, read);
                                 }
                             }
                         }
@@ -2398,6 +2399,31 @@ namespace CpaManager
             {
                 ExtractWithSystemTar(archivePath, stageDir, maxEntries, maxTotalBytes);
             }
+        }
+
+        private static string ResolveTarExecutable()
+        {
+            string systemTar = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
+            if (File.Exists(systemTar)) return systemTar;
+            string searchPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string directory in searchPath.Split(Path.PathSeparator))
+            {
+                string path = directory.Trim().Trim('"');
+                try
+                {
+                    if (!Path.IsPathRooted(path)) continue;
+                    string candidate = Path.Combine(path, "tar.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch (ArgumentException) { }
+            }
+            return null;
+        }
+
+        private static void RecreateEmptyDirectory(string directory)
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, true);
+            Directory.CreateDirectory(directory);
         }
 
         private static int RunTar(string tarExe, string arguments, string workingDir, int timeoutMs, out string stdout, out string stderr)

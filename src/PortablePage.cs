@@ -98,9 +98,13 @@ namespace CpaManager
             return Path.GetFullPath(dir);
         }
 
-        public void ClearRowCatalogs()
+        public void ResetRemoteVersions()
         {
+            _grid.CloseEditor();
             _rowCatalogs.Clear();
+            ResetSelection();
+            UpdateLabels(null);
+            SetWidgetStates(false);
         }
 
         public PortablePage(MainWindow app, string root)
@@ -1247,7 +1251,6 @@ namespace CpaManager
             {
                 if (!ProfilesEqual(_app.CustomProfiles, _savedProfilesSnapshot) || _cache.IsDirty)
                 {
-                    _cache.Flush();
                     _app.Save();
                     _savedProfilesSnapshot = CloneProfiles(_app.CustomProfiles);
                 }
@@ -1431,6 +1434,11 @@ namespace CpaManager
         private void InvalidateSelection()
         {
             ClearDownloadState();
+            ResetSelection();
+        }
+
+        private void ResetSelection()
+        {
             _release = null;
             _assets = new List<Dictionary<string, object>>();
             _catalog = new List<Dictionary<string, object>>();
@@ -1651,7 +1659,7 @@ namespace CpaManager
             if (!Persist(false)) return;
 
             NetworkRoute route = _app.BuildNetworkRoute();
-            bool prerelease = _app.IncludePrerelease;
+            ReleaseSession session = _app.Releases.Current;
             List<Dictionary<string, object>> rows = allRows
                 ? new List<Dictionary<string, object>>(_app.CustomProfiles)
                 : new List<Dictionary<string, object>> { _profile };
@@ -1680,12 +1688,18 @@ namespace CpaManager
                     delegate(Action<string, object> emit, DownloadControl ctrl)
                     {
                         NetworkRoute logged = GitHubMirrorUtil.LoggedRoute(route, delegate(double? p, string txt) { emit("log", txt); });
-                        List<Dictionary<string, object>> cat = GitHubBackend.ReleaseCatalog(repo, logged, prerelease, GitHubBackend.CatalogCacheTtlSeconds, forceRefresh);
+                        List<Dictionary<string, object>> cat = session.Catalog(repo, logged, forceRefresh);
                         if (ctrl.IsCancelled) throw new DownloadCancelled("版本检查已取消。");
-                        emit("catalog", new KeyValuePair<bool, List<Dictionary<string, object>>>(prerelease, cat));
+                        emit("catalog", cat);
                     },
                     delegate(SoftwareJob job, string ev, object val)
                     {
+                        if (ev == "catalog" && session != _app.Releases.Current)
+                        {
+                            skipped++;
+                            SetStatus("版本偏好已更改，已忽略旧检查结果，请重新检查。");
+                            return;
+                        }
                         HandleTaskEvent(job, ev, val, repo);
                         if (ev == "catalog") success++;
                         else if (ev == "error") failed++;
@@ -1712,12 +1726,12 @@ namespace CpaManager
             }
         }
 
-        private void ApplyCatalog(Dictionary<string, object> prof, List<Dictionary<string, object>> catalog, bool prerelease)
+        private void ApplyCatalog(Dictionary<string, object> prof, List<Dictionary<string, object>> catalog)
         {
             string id = JsonUtil.GetString(prof, "id", "");
             string repo = JsonUtil.GetString(prof, "repository", "");
             _rowCatalogs[id] = catalog;
-            _cache.Put(repo, catalog, prerelease, null);
+            _cache.Put(repo, catalog, _app.IncludePrerelease, null);
             _localVersions.Remove(id);
             Dictionary<string, object> selected = GitHubBackend.SelectPreferredRelease(catalog, "便携安装", prof) ?? catalog[0];
             prof["latest_version"] = JsonUtil.GetString(selected, "tag", "");
@@ -1847,26 +1861,9 @@ namespace CpaManager
             }
             else if (ev == "catalog")
             {
-                if (val is KeyValuePair<bool, List<Dictionary<string, object>>>)
-                {
-                    KeyValuePair<bool, List<Dictionary<string, object>>> pair = (KeyValuePair<bool, List<Dictionary<string, object>>>)val;
-                    if (pair.Value != null)
-                    {
-                        ApplyCatalog(prof, pair.Value, pair.Key);
-                        SetStatus(label + "：检查完成。");
-                        Write(label + "：检查完成。");
-                    }
-                }
-                else
-                {
-                    List<Dictionary<string, object>> cat = val as List<Dictionary<string, object>>;
-                    if (cat != null)
-                    {
-                        ApplyCatalog(prof, cat, _app.IncludePrerelease);
-                        SetStatus(label + "：检查完成。");
-                        Write(label + "：检查完成。");
-                    }
-                }
+                ApplyCatalog(prof, (List<Dictionary<string, object>>)val);
+                SetStatus(label + "：检查完成。");
+                Write(label + "：检查完成。");
             }
             else if (ev == "progress")
             {

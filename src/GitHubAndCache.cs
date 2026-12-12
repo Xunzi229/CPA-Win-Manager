@@ -24,9 +24,6 @@ namespace CpaManager
         private static readonly Stopwatch MonoWatch = Stopwatch.StartNew();
 
         public const double CatalogCacheTtlSeconds = 600.0;
-        private static readonly object CacheLock = new object();
-        private static readonly Dictionary<string, KeyValuePair<double, List<Dictionary<string, object>>>> CatalogCache =
-            new Dictionary<string, KeyValuePair<double, List<Dictionary<string, object>>>>(StringComparer.Ordinal);
 
         public static SearchResult SearchRepositories(string query, NetworkRoute route)
         {
@@ -104,69 +101,6 @@ namespace CpaManager
             if (hex != null && (hex.StatusCode == 403 || hex.StatusCode == 429)) return true;
             string msg = (ex != null ? ex.Message : "").ToLowerInvariant();
             return msg.Contains("403") || msg.Contains("rate limit") || msg.Contains("rate_limit");
-        }
-
-        private static double UnixSecondsNow()
-        {
-            return (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
-        }
-
-        public static List<Dictionary<string, object>> GetCachedCatalog(string repo, bool includePrerelease, double? maxAge)
-        {
-            string key;
-            try
-            {
-                key = RepositoryUtil.Normalize(repo).ToLowerInvariant() + ":" + (includePrerelease ? "1" : "0");
-            }
-            catch { return null; }
-            lock (CacheLock)
-            {
-                KeyValuePair<double, List<Dictionary<string, object>>> entry;
-                if (CatalogCache.TryGetValue(key, out entry))
-                {
-                    if (!maxAge.HasValue || (UnixSecondsNow() - entry.Key < maxAge.Value))
-                    {
-                        if (ValidCatalog(entry.Value, repo)) return new List<Dictionary<string, object>>(entry.Value);
-                    }
-                }
-            }
-            return null;
-        }
-
-        public static void SetCachedCatalog(string repo, List<Dictionary<string, object>> catalog, bool includePrerelease, double? timestamp)
-        {
-            if (!ValidCatalog(catalog, repo)) return;
-            string key;
-            try
-            {
-                key = RepositoryUtil.Normalize(repo).ToLowerInvariant() + ":" + (includePrerelease ? "1" : "0");
-            }
-            catch { return; }
-            double ts = timestamp.HasValue ? timestamp.Value : UnixSecondsNow();
-            List<Dictionary<string, object>> copy = new List<Dictionary<string, object>>(catalog);
-            lock (CacheLock)
-            {
-                CatalogCache[key] = new KeyValuePair<double, List<Dictionary<string, object>>>(ts, copy);
-            }
-        }
-
-        public static void ClearCatalogCache(string repo)
-        {
-            lock (CacheLock)
-            {
-                if (repo == null)
-                {
-                    CatalogCache.Clear();
-                    return;
-                }
-                try
-                {
-                    string prefix = RepositoryUtil.Normalize(repo).ToLowerInvariant() + ":";
-                    CatalogCache.Remove(prefix + "0");
-                    CatalogCache.Remove(prefix + "1");
-                }
-                catch { }
-            }
         }
 
         public static long? ParseAssetSize(string sizeStr)
@@ -492,22 +426,8 @@ namespace CpaManager
             }
         }
 
-        public static List<Dictionary<string, object>> ReleaseCatalog(string value, NetworkRoute route, bool includePrerelease, double? maxAge, bool force)
+        internal static List<Dictionary<string, object>> FetchCatalog(string repo, NetworkRoute route, bool includePrerelease)
         {
-            string repo = RepositoryUtil.Normalize(value);
-            if (!force && maxAge.HasValue)
-            {
-                List<Dictionary<string, object>> cached = GetCachedCatalog(repo, includePrerelease, maxAge);
-                if (cached != null)
-                {
-                    if (route != null && route.Report != null)
-                    {
-                        route.Report(null, "命中版本缓存：" + repo + "，跳过联网查询。");
-                    }
-                    return cached;
-                }
-            }
-
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
             string ownerRepo = repo.Substring("https://github.com/".Length);
@@ -522,9 +442,7 @@ namespace CpaManager
             {
                 if (IsRateLimited(ex))
                 {
-                    List<Dictionary<string, object>> scraped = ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
-                    SetCachedCatalog(repo, scraped, includePrerelease, null);
-                    return scraped;
+                    return ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
                 }
                 throw;
             }
@@ -552,16 +470,14 @@ namespace CpaManager
             {
                 try
                 {
-                    Dictionary<string, object> latest = Releases(value, route);
+                    Dictionary<string, object> latest = Releases(repo, route);
                     result.Add(latest);
                 }
                 catch (Exception ex)
                 {
                     if (IsRateLimited(ex))
                     {
-                        List<Dictionary<string, object>> scraped = ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
-                        SetCachedCatalog(repo, scraped, includePrerelease, null);
-                        return scraped;
+                        return ScrapeReleaseCatalog(repo, route, includePrerelease, 10);
                     }
                     throw;
                 }
@@ -572,7 +488,6 @@ namespace CpaManager
                 throw new InvalidOperationException("此仓库没有可下载附件的 Release。");
             }
             PromoteBestPrerelease(result, includePrerelease);
-            SetCachedCatalog(repo, result, includePrerelease, null);
             return result;
         }
 
@@ -1039,6 +954,7 @@ namespace CpaManager
         private readonly object _lock = new object();
         private readonly Dictionary<string, CacheItem> _items = new Dictionary<string, CacheItem>(StringComparer.Ordinal);
         private readonly HashSet<string> _dirty = new HashSet<string>(StringComparer.Ordinal);
+        private bool _ignoreOldFiles;
 
         public bool IsDirty { get { lock (_lock) { return _dirty.Count > 0; } } }
 
@@ -1077,7 +993,7 @@ namespace CpaManager
                     item = new CacheItem();
                     item.Timestamp = 0;
                     item.Catalog = new List<Dictionary<string, object>>();
-                    if (!string.IsNullOrEmpty(DirectoryPath))
+                    if (!_ignoreOldFiles && !string.IsNullOrEmpty(DirectoryPath))
                     {
                         string file = FilePathForKey(key);
                         try
@@ -1126,8 +1042,7 @@ namespace CpaManager
             List<Dictionary<string, object>> copy = new List<Dictionary<string, object>>(catalog);
             lock (_lock)
             {
-                Get(repo, includePrerelease, null);
-                _dirty.Add(key);
+                if (!string.IsNullOrEmpty(DirectoryPath)) _dirty.Add(key);
                 CacheItem item = new CacheItem();
                 item.Timestamp = ts;
                 item.Catalog = copy;
@@ -1143,20 +1058,27 @@ namespace CpaManager
             return res;
         }
 
-        public void Clear()
+        public bool Clear()
         {
             lock (_lock)
             {
                 _items.Clear();
                 _dirty.Clear();
-                if (!string.IsNullOrEmpty(DirectoryPath) && Directory.Exists(DirectoryPath))
+                _ignoreOldFiles = true;
+                if (string.IsNullOrEmpty(DirectoryPath)) return true;
+                string[] files;
+                try { files = Directory.GetFiles(DirectoryPath, "*.json"); }
+                catch (DirectoryNotFoundException) { return true; }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+                bool cleared = true;
+                foreach (string file in files)
                 {
-                    string[] files = Directory.GetFiles(DirectoryPath, "*.json");
-                    for (int i = 0; i < files.Length; i++)
-                    {
-                        try { File.Delete(files[i]); } catch { }
-                    }
+                    try { File.Delete(file); }
+                    catch (IOException) { cleared = false; }
+                    catch (UnauthorizedAccessException) { cleared = false; }
                 }
+                return cleared;
             }
         }
 

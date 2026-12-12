@@ -846,11 +846,10 @@ namespace CpaManager
             return result;
         }
 
-        public static Dictionary<string, object> Refresh(Dictionary<string, object> profile, NetworkRoute route, bool includePrerelease, bool force)
+        internal static Dictionary<string, object> Refresh(Dictionary<string, object> profile, NetworkRoute route, ReleaseSession session, bool force)
         {
             Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
-            List<Dictionary<string, object>> catalog = GitHubBackend.ReleaseCatalog(
-                JsonUtil.GetString(copy, "repository", ""), route, includePrerelease, GitHubBackend.CatalogCacheTtlSeconds, force);
+            List<Dictionary<string, object>> catalog = session.Catalog(JsonUtil.GetString(copy, "repository", ""), route, force);
             Dictionary<string, object> release = GitHubBackend.SelectPreferredRelease(catalog, "安装器", copy) ?? catalog[0];
             List<Dictionary<string, object>> assets = GitHubBackend.Candidates(release, "安装器");
             Dictionary<string, object> selected = GitHubBackend.SelectAsset(copy, release, assets, "安装器");

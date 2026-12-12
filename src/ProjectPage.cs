@@ -39,6 +39,7 @@ namespace CpaManager
         {
             public string Kind;
             public int Generation;
+            public ReleaseSession Session;
             public string TargetKey;
             public double? Progress;
             public string Text;
@@ -451,6 +452,16 @@ namespace CpaManager
             Write(string.Format(CultureInfo.InvariantCulture, "[{0}] 解压目录变更：{1}", _backend.DisplayName, TargetDirectory()));
         }
 
+        public void ResetRemoteVersion()
+        {
+            _remoteVersion = null;
+            _remoteCached = false;
+            _staleRefreshAttempts.Clear();
+            _versionsText.Text = "本地版本：" + (_localVersion ?? "未安装或无法识别") + "  " + RemoteLabel();
+            UpdateBadge();
+            UpdateButtonStates();
+        }
+
         public void UpdateBadge()
         {
             bool available = VersionUtil.HasUpdate(_localVersion, _remoteVersion);
@@ -757,7 +768,7 @@ namespace CpaManager
             _cancelBtn.Visibility = (action == "install" || action == "check") ? Visibility.Visible : Visibility.Collapsed;
             _app.RefreshLogTaskControls();
 
-            bool prerelease = _app.IncludePrerelease;
+            ReleaseSession session = _app.Releases.Current;
             int workers = _app.DownloadWorkers;
 
             Thread t = new Thread(delegate()
@@ -793,11 +804,12 @@ namespace CpaManager
                                 {
                                     Kind = "versions",
                                     Generation = generation,
+                                    Session = session,
                                     TargetKey = target.ToLowerInvariant(),
                                     Local = local,
                                     Latest = latest
                                 });
-                            }, prerelease, workers, control);
+                            }, session.IncludePrerelease, workers, control);
                     }
                     _events.Enqueue(CaptureSnapshot(target, generation));
                     _events.Enqueue(new PageEvent { Kind = "done" });
@@ -861,6 +873,7 @@ namespace CpaManager
                 }
                 if (ev.Kind == "versions")
                 {
+                    if (ev.Session != _app.Releases.Current) continue;
                     if (!string.IsNullOrEmpty(ev.Latest))
                     {
                         Dictionary<string, object> settings = _app.ProjectProfiles[_key];
