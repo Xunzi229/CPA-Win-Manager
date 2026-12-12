@@ -19,6 +19,13 @@ namespace CpaManager
         public bool IsDirty { get { return Portable.IsDirty || Installers.IsDirty; } }
         public bool HasLegacy { get { return _legacy.Count > 0; } }
 
+        public bool FinishMigration()
+        {
+            if (!HasLegacy || IsDirty) return false;
+            _legacy.Clear();
+            return true;
+        }
+
         public void Restore(List<Dictionary<string, object>> portable, List<Dictionary<string, object>> installers, bool prerelease)
         {
             foreach (Dictionary<string, object> profile in portable) Import(profile, Portable, prerelease);
@@ -29,6 +36,8 @@ namespace CpaManager
                 if (tag.Length == 0) continue;
                 List<Dictionary<string, object>> catalog = InstallerCatalog(profile, prerelease);
                 profile["release"] = catalog.Find(item => JsonUtil.GetString(item, "tag", "") == tag);
+                if (!string.IsNullOrEmpty(JsonUtil.GetString(profile, "selected_asset", "")) && InstallerBackend.SelectedAsset(profile) == null)
+                    profile.Remove("release");
             }
         }
 
@@ -62,6 +71,16 @@ namespace CpaManager
             return Installers.Get(JsonUtil.GetString(profile, "repository", ""), prerelease, null);
         }
 
+        public bool ApplyInstaller(Dictionary<string, object> profile, Dictionary<string, object> result, bool prerelease)
+        {
+            string repo = JsonUtil.GetString(profile, "repository", "");
+            if (!Installers.Put(repo, InstallerBackend.Catalog(result), prerelease, null)) return false;
+            profile["release"] = result["release"];
+            profile["selected_version"] = result["selected_version"];
+            profile["selected_asset"] = result["selected_asset"];
+            return true;
+        }
+
         public void WriteTo(Dictionary<string, object> settings, List<Dictionary<string, object>> portable,
             List<Dictionary<string, object>> pendingLegacy, List<Dictionary<string, object>> installers, bool prerelease)
         {
@@ -81,11 +100,14 @@ namespace CpaManager
                 copy.Remove("release_catalog");
                 Dictionary<string, object> release = JsonUtil.GetDict(profile, "release");
                 if (release != null) copy["selected_version"] = JsonUtil.GetString(release, "tag", "");
-                if (_legacy.Contains(profile) && cache.IsDirty)
+                if (_legacy.Contains(profile))
                 {
-                    List<Dictionary<string, object>> catalog = cache.Get(JsonUtil.GetString(profile, "repository", ""), prerelease, null);
-                    if (catalog.Count > 0) copy["release_catalog"] = new List<object>(catalog);
-                    if (release != null) copy["release"] = release;
+                    List<object> pending = cache.PendingCatalog(JsonUtil.GetString(profile, "repository", ""), prerelease);
+                    if (pending != null)
+                    {
+                        copy["release_catalog"] = pending;
+                        if (release != null) copy["release"] = release;
+                    }
                 }
                 result.Add(copy);
             }
@@ -95,7 +117,8 @@ namespace CpaManager
         public bool Clear()
         {
             _legacy.Clear();
-            return Portable.Clear() & Installers.Clear();
+            bool portableCleared = Portable.Clear();
+            return Installers.Clear() && portableCleared;
         }
 
         public string Flush()

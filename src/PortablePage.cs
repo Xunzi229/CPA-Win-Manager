@@ -112,7 +112,7 @@ namespace CpaManager
             _app = app;
             _root = root;
             _tasks = app.SharedTasks;
-            _cache = app.SharedReleaseCache;
+            _cache = app.ProfileStore.Portable;
 
             AppConfig.EnsureIds(app.CustomProfiles);
             bool prerelease = app.IncludePrerelease;
@@ -124,18 +124,6 @@ namespace CpaManager
                 if (!prof.ContainsKey("preserve") || !(prof["preserve"] is string)) prof["preserve"] = "";
                 if (!prof.ContainsKey("preferred_asset"))
                     GitHubBackend.RememberAsset(prof, JsonUtil.GetString(prof, "selected_asset", ""), JsonUtil.GetString(prof, "selected_version", ""));
-                object cachedObj;
-                if (prof.TryGetValue("release_catalog", out cachedObj) && GitHubBackend.ValidCatalog(cachedObj, JsonUtil.GetString(prof, "repository", "")))
-                {
-                    List<object> rawList = cachedObj as List<object>;
-                    if (rawList != null)
-                    {
-                        List<Dictionary<string, object>> catList = new List<Dictionary<string, object>>(rawList.Count);
-                        for (int c = 0; c < rawList.Count; c++) catList.Add((Dictionary<string, object>)rawList[c]);
-                        _cache.Put(JsonUtil.GetString(prof, "repository", ""), catList, prerelease, null);
-                    }
-                }
-                prof.Remove("release_catalog");
                 List<Dictionary<string, object>> cached = _cache.Get(JsonUtil.GetString(prof, "repository", ""), prerelease, null);
                 if (cached.Count > 0)
                 {
@@ -1249,7 +1237,7 @@ namespace CpaManager
             }
             try
             {
-                if (!ProfilesEqual(_app.CustomProfiles, _savedProfilesSnapshot) || _cache.IsDirty)
+                if (!ProfilesEqual(_app.CustomProfiles, _savedProfilesSnapshot))
                 {
                     _app.Save();
                     _savedProfilesSnapshot = CloneProfiles(_app.CustomProfiles);
@@ -1731,7 +1719,7 @@ namespace CpaManager
             string id = JsonUtil.GetString(prof, "id", "");
             string repo = JsonUtil.GetString(prof, "repository", "");
             _rowCatalogs[id] = catalog;
-            _cache.Put(repo, catalog, _app.IncludePrerelease, null);
+            if (_cache.Put(repo, catalog, _app.IncludePrerelease, null)) _app.SaveCatalogs();
             _localVersions.Remove(id);
             Dictionary<string, object> selected = GitHubBackend.SelectPreferredRelease(catalog, "便携安装", prof) ?? catalog[0];
             prof["latest_version"] = JsonUtil.GetString(selected, "tag", "");

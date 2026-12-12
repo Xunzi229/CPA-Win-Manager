@@ -7,6 +7,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -37,7 +38,8 @@ namespace CpaManager
 
         private readonly string _smokeReport;
         private readonly string _settingsFile;
-        private readonly ReleaseCache _releaseCache;
+        private bool _cacheWriting;
+        private bool _cacheWriteRequested;
         private readonly SoftwareTasks _softwareTasks = new SoftwareTasks(4);
         private readonly ConcurrentQueue<ManagerEvent> _managerEvents = new ConcurrentQueue<ManagerEvent>();
 
@@ -63,7 +65,7 @@ namespace CpaManager
         private readonly DispatcherTimer _closeWaitTimer;
 
         private Dictionary<string, object> _windowPreferences;
-        private string _savedPayload;
+        private Dictionary<string, object> _savedSettings;
         private SettingsWindow _settingsWindow;
         private int _managerGeneration;
         private DownloadControl _managerControl;
@@ -92,7 +94,7 @@ namespace CpaManager
         public string ManagerStatusText { get; private set; }
         public bool IsClosing { get { return _closingInProgress; } }
 
-        public ReleaseCache SharedReleaseCache { get { return _releaseCache; } }
+        internal SoftwareProfileStore ProfileStore { get; private set; }
         public void UpdateSoftwareDownload(SoftwareJob job, string ev, object value, string name)
         {
             _logPanel.UpdateDownload(job, ev, value, name);
@@ -116,7 +118,7 @@ namespace CpaManager
             if (icon != null) Icon = icon;
 
             _settingsFile = System.IO.Path.Combine(AppPaths.Root, SettingsStore.SettingsFilename);
-            _releaseCache = new ReleaseCache(System.IO.Path.Combine(AppPaths.Root, ".release-cache"));
+            ProfileStore = new SoftwareProfileStore(System.IO.Path.Combine(AppPaths.Root, ".release-cache"));
             ProjectProfiles = AppConfig.DefaultProfiles(AppPaths.Root);
 
             Dictionary<string, object> saved;
@@ -240,6 +242,7 @@ namespace CpaManager
                 }
             }
             CustomProfiles = filteredCustom;
+            ProfileStore.Restore(CustomProfiles, InstallerProfiles, IncludePrerelease);
             foreach (Dictionary<string, object> prof in ProjectProfiles.Values)
             {
                 prof.Remove("proxy");
@@ -424,6 +427,7 @@ namespace CpaManager
             }
             else
             {
+                if (ProfileStore.HasLegacy) Loaded += delegate { SaveCatalogs(); };
                 LocationChanged += delegate { OnWindowChanged(); };
                 SizeChanged += delegate { OnWindowChanged(); };
                 StateChanged += delegate { OnWindowChanged(); };
@@ -745,7 +749,7 @@ namespace CpaManager
                     _managerGeneration++;
                     ManagerBusy = false;
                 }
-                if (!_releaseCache.Clear()) WriteLog("部分旧版本缓存无法删除，本次运行将忽略这些文件。");
+                if (!ProfileStore.Clear()) WriteLog("部分旧版本缓存无法删除，本次运行将忽略这些文件。");
                 _cliPage.ResetRemoteVersion();
                 _plusPage.ResetRemoteVersion();
                 _portablePage.ResetRemoteVersions();
@@ -755,9 +759,33 @@ namespace CpaManager
             }
         }
 
+        internal async void SaveCatalogs()
+        {
+            if (!string.IsNullOrEmpty(_smokeReport)) return;
+            if (_cacheWriting)
+            {
+                _cacheWriteRequested = true;
+                return;
+            }
+            _cacheWriting = true;
+            try
+            {
+                do
+                {
+                    _cacheWriteRequested = false;
+                    string errors = await Task.Run(() => ProfileStore.Flush());
+                    if (!IsLoaded) return;
+                    if (errors.Length > 0) WriteLog("版本缓存写入失败，配置仍可保存：" + errors);
+                    if (ProfileStore.FinishMigration()) Save();
+                } while (_cacheWriteRequested && ProfileStore.IsDirty);
+            }
+            catch (Exception error) { WriteLog("保存版本缓存或迁移配置失败：" + error.Message); }
+            finally { _cacheWriting = false; }
+        }
+
         public void Save()
         {
-            _releaseCache.Flush();
+            if (!string.IsNullOrEmpty(_smokeReport)) return;
             Dictionary<string, object> rootObj = new Dictionary<string, object>(StringComparer.Ordinal);
             foreach (KeyValuePair<string, Dictionary<string, object>> kv in ProjectProfiles)
             {
@@ -776,30 +804,14 @@ namespace CpaManager
             rootObj["table_row_height"] = (long)TableRowHeight;
             rootObj["log_height"] = (long)LogHeight;
 
-            List<object> customObj = new List<object>();
-            for (int i = 0; i < CustomProfiles.Count; i++)
-            {
-                Dictionary<string, object> copy = new Dictionary<string, object>(StringComparer.Ordinal);
-                foreach (KeyValuePair<string, object> kv in CustomProfiles[i])
-                {
-                    if (kv.Key != "release_catalog") copy[kv.Key] = kv.Value;
-                }
-                customObj.Add(copy);
-            }
-            for (int i = 0; i < PendingLegacyInstallers.Count; i++) customObj.Add(PendingLegacyInstallers[i]);
-            rootObj["custom_software"] = customObj;
-
-            List<object> instObj = new List<object>(InstallerProfiles.Count);
-            for (int i = 0; i < InstallerProfiles.Count; i++) instObj.Add(InstallerProfiles[i]);
-            rootObj["installer_software"] = instObj;
+            ProfileStore.WriteTo(rootObj, CustomProfiles, PendingLegacyInstallers, InstallerProfiles, IncludePrerelease);
 
             rootObj["installer_download_directory"] = InstallerDownloadDirectory;
             rootObj["window"] = _windowPreferences;
 
-            string payload = JsonUtil.Stringify(rootObj, true);
-            if (payload == _savedPayload) return;
-            SettingsStore.WriteSettings(_settingsFile, payload);
-            _savedPayload = payload;
+            if (JsonUtil.JsonEquals(rootObj, _savedSettings)) return;
+            SettingsStore.WriteSettings(_settingsFile, JsonUtil.Stringify(rootObj, true));
+            _savedSettings = (Dictionary<string, object>)JsonUtil.DeepClone(rootObj);
         }
 
         private void OpenSettings()
@@ -1102,6 +1114,7 @@ namespace CpaManager
 
             _closingInProgress = false;
             _windowSaveTimer.Stop();
+            if (ProfileStore.IsDirty) ProfileStore.Flush();
             CaptureWindowState();
             if (_settingsWindow != null && !_settingsWindow.CloseWithCheck(true))
             {
@@ -1132,7 +1145,7 @@ namespace CpaManager
                 try { _pages[i].DisposeResources(); } catch { }
             }
             ToastService.Detach();
-            try { _releaseCache.Flush(); } catch { }
+            if (string.IsNullOrEmpty(_smokeReport) && ProfileStore.IsDirty) ProfileStore.Flush();
         }
     }
 }

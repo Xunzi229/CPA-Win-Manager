@@ -617,7 +617,7 @@ namespace CpaManager
                 }
                 prof["repository"] = repo;
                 prof["release"] = null;
-                prof["release_catalog"] = new List<object>();
+                prof.Remove("selected_version");
                 prof["selected_asset"] = "";
                 prof["preferred_asset"] = "";
                 prof.Remove("preferred_asset_tag");
@@ -696,7 +696,7 @@ namespace CpaManager
                 asset != null ? DownloadEngine.SizeText(JsonUtil.GetLong(asset, "size")) : "—"
             };
 
-            List<Dictionary<string, object>> cat = InstallerBackend.Catalog(prof);
+            List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
             Dictionary<string, object> latest = cat.Count > 0 ? cat[0] : release;
             bool hasNewer = installed != null && latest != null &&
                             VersionUtil.InstalledUpdateAvailable(installed.Version, JsonUtil.GetString(latest, "tag", ""));
@@ -719,7 +719,7 @@ namespace CpaManager
 
             if (colKey == "version")
             {
-                List<Dictionary<string, object>> cat = InstallerBackend.Catalog(prof);
+                List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
                 List<string> tags = new List<string>(cat.Count);
                 for (int i = 0; i < cat.Count; i++) tags.Add(JsonUtil.GetString(cat[i], "tag", ""));
                 Dictionary<string, object> rel = JsonUtil.GetDict(prof, "release");
@@ -741,7 +741,7 @@ namespace CpaManager
 
             if (colKey == "version")
             {
-                List<Dictionary<string, object>> cat = InstallerBackend.Catalog(prof);
+                List<Dictionary<string, object>> cat = _app.ProfileStore.InstallerCatalog(prof, _app.IncludePrerelease);
                 Dictionary<string, object> rel = null;
                 for (int i = 0; i < cat.Count; i++)
                 {
@@ -752,6 +752,7 @@ namespace CpaManager
                 List<Dictionary<string, object>> assets = GitHubBackend.Candidates(rel, "安装器");
                 Dictionary<string, object> chosen = GitHubBackend.SelectAsset(prof, rel, assets, "安装器");
                 prof["release"] = JsonUtil.DeepClone(rel);
+                prof["selected_version"] = value;
                 prof["selected_asset"] = chosen != null ? JsonUtil.GetString(chosen, "name", "") : "";
                 if (!Persist(false))
                 {
@@ -987,7 +988,7 @@ namespace CpaManager
                         ctrl.CheckCancel();
                         if (action == "check" || action == "update" || action == "download" || JsonUtil.GetDict(profile, "release") == null)
                         {
-                            profile = InstallerBackend.Refresh(profile, logged, session, forceRefresh);
+                            profile = InstallerBackend.Refresh(profile, logged, session, forceRefresh, action == "install");
                             ctrl.CheckCancel();
                             emit("profile", profile);
                         }
@@ -1091,12 +1092,13 @@ namespace CpaManager
                 Dictionary<string, object> v = val as Dictionary<string, object>;
                 if (v != null)
                 {
-                    object relObj, catObj;
-                    v.TryGetValue("release", out relObj);
-                    v.TryGetValue("release_catalog", out catObj);
-                    prof["release"] = relObj;
-                    prof["release_catalog"] = catObj ?? new List<object>();
-                    prof["selected_asset"] = JsonUtil.GetString(v, "selected_asset", "");
+                    if (!_app.ProfileStore.ApplyInstaller(prof, v, _app.IncludePrerelease))
+                    {
+                        _statusText.Text = profName + "：版本目录无效，请重新检查。";
+                        Write(_statusText.Text);
+                        return;
+                    }
+                    _app.SaveCatalogs();
                     UpdateRow(prof);
                     ScheduleSave();
                     if (job.Kind == "check")
@@ -1225,7 +1227,12 @@ namespace CpaManager
             _clearing = true;
             _statusText.Text = "正在清理安装包及下载缓存…";
             List<Dictionary<string, object>> snapshots = new List<Dictionary<string, object>>(rows.Count);
-            for (int i = 0; i < rows.Count; i++) snapshots.Add((Dictionary<string, object>)JsonUtil.DeepClone(rows[i]));
+            List<List<Dictionary<string, object>>> catalogs = new List<List<Dictionary<string, object>>>(rows.Count);
+            foreach (Dictionary<string, object> row in rows)
+            {
+                snapshots.Add((Dictionary<string, object>)JsonUtil.DeepClone(row));
+                catalogs.Add(_app.ProfileStore.InstallerCatalog(row, _app.IncludePrerelease));
+            }
             Thread t = new Thread(delegate()
             {
                 List<Dictionary<string, object>> updatedProfiles = new List<Dictionary<string, object>>(snapshots.Count);
@@ -1235,7 +1242,7 @@ namespace CpaManager
                     for (int i = 0; i < snapshots.Count; i++)
                     {
                         List<string> errs;
-                        Dictionary<string, object> updated = InstallerBackend.ClearHistory(snapshots[i], out errs);
+                        Dictionary<string, object> updated = InstallerBackend.ClearHistory(snapshots[i], out errs, catalogs[i]);
                         updatedProfiles.Add(updated);
                         if (errs != null && errs.Count > 0) allErrors.AddRange(errs);
                     }

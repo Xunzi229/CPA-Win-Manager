@@ -952,6 +952,7 @@ namespace CpaManager
 
         public string DirectoryPath { get; private set; }
         private readonly object _lock = new object();
+        private readonly object _fileLock = new object();
         private readonly Dictionary<string, CacheItem> _items = new Dictionary<string, CacheItem>(StringComparer.Ordinal);
         private readonly HashSet<string> _dirty = new HashSet<string>(StringComparer.Ordinal);
         private bool _ignoreOldFiles;
@@ -1051,15 +1052,20 @@ namespace CpaManager
             }
         }
 
-        private static List<object> ToObjList(List<Dictionary<string, object>> list)
+        internal List<object> PendingCatalog(string repo, bool includePrerelease)
         {
-            List<object> res = new List<object>(list.Count);
-            for (int i = 0; i < list.Count; i++) res.Add(list[i]);
-            return res;
+            string key;
+            try { key = Key(repo, includePrerelease); }
+            catch (ArgumentException) { return null; }
+            lock (_lock)
+            {
+                return _dirty.Contains(key) ? new List<object>(_items[key].Catalog) : null;
+            }
         }
 
         public bool Clear()
         {
+            lock (_fileLock)
             lock (_lock)
             {
                 _items.Clear();
@@ -1085,36 +1091,28 @@ namespace CpaManager
         public void Flush()
         {
             if (string.IsNullOrEmpty(DirectoryPath)) return;
-            lock (_lock)
+            lock (_fileLock)
             {
-                if (_dirty.Count == 0) return;
-                Directory.CreateDirectory(DirectoryPath);
-                List<string> keys = new List<string>(_dirty);
-                for (int i = 0; i < keys.Count; i++)
+                Dictionary<string, CacheItem> pending = new Dictionary<string, CacheItem>(StringComparer.Ordinal);
+                lock (_lock)
                 {
-                    string key = keys[i];
-                    CacheItem item;
-                    if (!_items.TryGetValue(key, out item))
+                    foreach (string key in _dirty) pending.Add(key, _items[key]);
+                }
+                List<string> errors = new List<string>();
+                foreach (KeyValuePair<string, CacheItem> entry in pending)
+                {
+                    Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
+                    payload["timestamp"] = entry.Value.Timestamp;
+                    payload["catalog"] = new List<object>(entry.Value.Catalog);
+                    try { FileSafety.AtomicWriteText(FilePathForKey(entry.Key), JsonUtil.Stringify(payload, false)); }
+                    catch (IOException error) { errors.Add(error.Message); continue; }
+                    catch (UnauthorizedAccessException error) { errors.Add(error.Message); continue; }
+                    lock (_lock)
                     {
-                        _dirty.Remove(key);
-                        continue;
-                    }
-                    string target = FilePathForKey(key);
-                    string temp = Path.ChangeExtension(target, "." + Guid.NewGuid().ToString("N") + ".tmp");
-                    try
-                    {
-                        Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.Ordinal);
-                        payload["timestamp"] = item.Timestamp;
-                        payload["catalog"] = ToObjList(item.Catalog);
-                        File.WriteAllText(temp, JsonUtil.Stringify(payload, false), new UTF8Encoding(false));
-                        FileSafety.AtomicReplace(temp, target, 4);
-                        _dirty.Remove(key);
-                    }
-                    finally
-                    {
-                        try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                        if (ReferenceEquals(_items[entry.Key], entry.Value)) _dirty.Remove(entry.Key);
                     }
                 }
+                if (errors.Count > 0) throw new IOException(string.Join("；", errors));
             }
         }
     }

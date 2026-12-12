@@ -81,7 +81,7 @@ namespace CpaManager
                 ManagerRelease = null;
                 Invalidate(projects, restore, "checks", "latest");
                 Invalidate(portable, restore, "latest_version", "selected_version", "selected_prerelease", "selected_asset", "release_catalog");
-                Invalidate(installers, restore, "release", "release_catalog", "selected_asset");
+                Invalidate(installers, restore, "release", "release_catalog", "selected_version", "selected_asset");
                 save();
             }
             catch

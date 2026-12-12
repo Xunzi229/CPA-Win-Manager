@@ -96,9 +96,11 @@ Windows 与 macOS 的设置均提供“GitHub 下载源”：默认使用 GitHub
 首次打开时，Windows 默认显示免安装软件和安装向导软件；macOS 默认只显示安装向导软件，不显示免安装软件。两端默认都显示 CLIProxyAPI 和 CPA-Manager-Plus，可在设置中调整。
 
 - `manager-settings.json`：软件设置，明文 JSON，重装系统或换机器后可直接沿用。旧版加密的 `manager-settings.dat` 会自动迁移；无法解密时备份为 `manager-settings.dat.bak-时间戳` 并使用默认配置启动。
-- `.release-cache/`：GitHub 版本和附件缓存。
+- `.release-cache/`：免安装软件的 GitHub 版本和附件缓存。安装向导软件使用其中的 `installers/` 子目录。
 - `.download-cache/`：未完成下载的断点数据。
 - `.install-backup-*`、`.update-backups/`：安装或更新备份，可在软件行中清理。
+
+Windows 版首次读取包含完整版本目录的旧配置时，会自动把目录迁移到缓存，写入成功后再精简配置。版本和附件选择、安装关联及下载历史仍保存在配置中。换机器时只复制配置即可保留这些信息；如需离线查看版本列表，请一并复制 `.release-cache/`。缓存缺失或损坏时，可重新检查版本来恢复列表。
 
 管理器会记住窗口位置、大小和最大化状态。如果显示器布局发生变化，窗口会自动调整到可见区域。
 

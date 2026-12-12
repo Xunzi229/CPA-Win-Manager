@@ -819,15 +819,16 @@ namespace CpaManager
 
                 object relObj;
                 source.TryGetValue("release", out relObj);
-                item["release"] = GitHubBackend.ValidRelease(relObj, repo) ? JsonUtil.DeepClone(relObj) : null;
+                item["release"] = GitHubBackend.ValidRelease(relObj, repo) ? relObj : null;
+                item["selected_version"] = JsonUtil.GetString(source, "selected_version", "");
 
                 item["preferred_asset"] = JsonUtil.GetString(source, "preferred_asset", JsonUtil.GetString(item, "selected_asset", ""));
                 item["preferred_asset_tag"] = JsonUtil.GetString(source, "preferred_asset_tag",
-                    JsonUtil.GetString(JsonUtil.GetDict(item, "release"), "tag", ""));
+                    JsonUtil.GetString(JsonUtil.GetDict(item, "release"), "tag", (string)item["selected_version"]));
 
                 object catObj;
                 source.TryGetValue("release_catalog", out catObj);
-                item["release_catalog"] = GitHubBackend.ValidCatalog(catObj, repo) ? JsonUtil.DeepClone(catObj) : new List<object>();
+                if (catObj is List<object>) item["release_catalog"] = catObj;
 
                 List<object> histRaw = JsonUtil.GetList(source, "history");
                 List<object> hist = new List<object>();
@@ -846,17 +847,24 @@ namespace CpaManager
             return result;
         }
 
-        internal static Dictionary<string, object> Refresh(Dictionary<string, object> profile, NetworkRoute route, ReleaseSession session, bool force)
+        internal static Dictionary<string, object> Refresh(Dictionary<string, object> profile, NetworkRoute route, ReleaseSession session, bool force, bool restoreSelection = false)
         {
             Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
             List<Dictionary<string, object>> catalog = session.Catalog(JsonUtil.GetString(copy, "repository", ""), route, force);
-            Dictionary<string, object> release = GitHubBackend.SelectPreferredRelease(catalog, "安装器", copy) ?? catalog[0];
+            string tag = restoreSelection ? JsonUtil.GetString(copy, "selected_version", "") : "";
+            Dictionary<string, object> release = tag.Length > 0
+                ? catalog.Find(item => JsonUtil.GetString(item, "tag", "") == tag)
+                : GitHubBackend.SelectPreferredRelease(catalog, "安装器", copy) ?? catalog[0];
+            if (release == null) throw new InvalidOperationException("原选择的版本已不可用，请检查版本并重新选择。");
             List<Dictionary<string, object>> assets = GitHubBackend.Candidates(release, "安装器");
-            Dictionary<string, object> selected = GitHubBackend.SelectAsset(copy, release, assets, "安装器");
-            copy["release"] = JsonUtil.DeepClone(release);
-            List<object> catList = new List<object>(catalog.Count);
-            for (int i = 0; i < catalog.Count; i++) catList.Add(JsonUtil.DeepClone(catalog[i]));
-            copy["release_catalog"] = catList;
+            string selectedName = tag.Length > 0 ? JsonUtil.GetString(copy, "selected_asset", "") : "";
+            Dictionary<string, object> selected = selectedName.Length > 0
+                ? assets.Find(item => JsonUtil.GetString(item, "name", "") == selectedName)
+                : GitHubBackend.SelectAsset(copy, release, assets, "安装器");
+            if (selectedName.Length > 0 && selected == null) throw new InvalidOperationException("原选择的附件已不可用，请检查版本并重新选择。");
+            copy["release"] = release;
+            copy["selected_version"] = JsonUtil.GetString(release, "tag", "");
+            copy["release_catalog"] = new List<object>(catalog);
             copy["selected_asset"] = selected != null ? JsonUtil.GetString(selected, "name", "") : "";
             return copy;
         }
@@ -1141,7 +1149,9 @@ namespace CpaManager
 
         public static Dictionary<string, object> Prepare(Dictionary<string, object> profile, string directory, NetworkRoute route, Action<double?, string> report, DownloadControl cancel, int workers, out string path)
         {
-            Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
+            Dictionary<string, object> copy = new Dictionary<string, object>(profile, StringComparer.Ordinal);
+            copy.Remove("release_catalog");
+            copy["history"] = JsonUtil.DeepClone(JsonUtil.GetList(profile, "history")) ?? new List<object>();
             if (cancel != null) cancel.CheckCancel();
             Dictionary<string, object> asset = SelectedAsset(copy);
             if (asset == null)
@@ -1177,7 +1187,8 @@ namespace CpaManager
             return copy;
         }
 
-        public static Dictionary<string, object> ClearHistory(Dictionary<string, object> profile, out List<string> errors)
+        public static Dictionary<string, object> ClearHistory(Dictionary<string, object> profile, out List<string> errors,
+            List<Dictionary<string, object>> catalog = null)
         {
             Dictionary<string, object> copy = (Dictionary<string, object>)JsonUtil.DeepClone(profile);
             errors = new List<string>();
@@ -1242,7 +1253,7 @@ namespace CpaManager
                     }
                 }
             }
-            List<Dictionary<string, object>> cat = Catalog(copy);
+            List<Dictionary<string, object>> cat = catalog ?? Catalog(copy);
             for (int c = 0; c < cat.Count; c++)
             {
                 List<object> ra = JsonUtil.GetList(cat[c], "assets");

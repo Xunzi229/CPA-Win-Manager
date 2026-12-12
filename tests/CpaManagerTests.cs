@@ -183,6 +183,8 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("LogPanelTaskControlsAndCancel", TestLogPanelTaskControlsAndCancel),
                 new KeyValuePair<string, Action>("PrereleaseSelectionAndComparison", TestPrereleaseSelectionAndComparison),
                 new KeyValuePair<string, Action>("ReleaseSessionIsolationAndRollback", TestReleaseSessionIsolationAndRollback),
+                new KeyValuePair<string, Action>("ProfileCatalogMigrationAndRestore", TestProfileCatalogMigrationAndRestore),
+                new KeyValuePair<string, Action>("ProfileCacheFailureAndRecovery", TestProfileCacheFailureAndRecovery),
                 new KeyValuePair<string, Action>("CoreAndBackendHardening", TestCoreAndBackendHardening)
             };
 
@@ -478,6 +480,13 @@ namespace CpaManager.Tests
                 reloaded.Flush();
                 Assert.Equal(1, reloaded.Get(repo, false, null).Count, "new catalog remains visible");
                 Assert.IsTrue(reloaded.Clear(), "clear after file is unlocked");
+                Assert.IsTrue(reloaded.Put(repo, got, true, null), "queue preview catalog");
+                Assert.IsTrue(reloaded.Put(repo, got, false, null), "queue stable catalog");
+                string blocked = reloaded.FilePathForKey(reloaded.Key(repo, true));
+                Directory.CreateDirectory(blocked);
+                Assert.Throws(typeof(IOException), delegate { reloaded.Flush(); }, "one blocked cache entry reports failure");
+                Assert.IsTrue(File.Exists(cacheFile) && reloaded.PendingCatalog(repo, false) == null, "other entries persist independently");
+                Assert.IsTrue(reloaded.PendingCatalog(repo, true) != null, "only failed entry needs retry");
             }
         }
 
@@ -1110,6 +1119,120 @@ namespace CpaManager.Tests
             Assert.IsFalse(initial == state.Current, "old result stays stale after switching back");
             state.Current.Catalog(repo, null, false);
             Assert.Equal(4, requests, "late old response cannot populate new session cache");
+        }
+
+        private static void TestProfileCatalogMigrationAndRestore()
+        {
+            using (TempDir temp = new TempDir())
+            {
+                const string repo = "https://github.com/owner/tool";
+                const string assetName = "tool-windows-amd64-setup.exe";
+                var selected = MakeDummyRelease("v1", false, assetName);
+                var newest = MakeDummyRelease("v2", false, assetName);
+                newest["notes"] = new string('x', 100000);
+                var portable = new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object>
+                    {
+                        { "repository", repo }, { "preserve", "data" }, { "selected_version", "v3" },
+                        { "release_catalog", new List<object> { MakeDummyRelease("v3", false, "portable.zip") } }
+                    }
+                };
+                var installers = InstallerBackend.LoadProfiles(new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        { "repository", repo }, { "installed_id", "installed" }, { "pinned", true },
+                        { "release", selected }, { "release_catalog", new List<object> { newest } },
+                        { "selected_asset", assetName }, { "preferred_asset", assetName },
+                        { "history", new List<object> { new Dictionary<string, object> { { "version", "v1" } } } }
+                    }
+                }, null);
+                var pending = new List<Dictionary<string, object>>();
+                var store = new SoftwareProfileStore(temp.Path);
+                store.Restore(portable, installers, false);
+                Assert.IsTrue(store.HasLegacy && store.IsDirty, "embedded catalogs staged for migration");
+                Assert.IsFalse(installers[0].ContainsKey("release_catalog"), "profile does not own catalog");
+                Assert.Equal("", store.Flush(), "flush both catalog types");
+                Assert.IsTrue(store.FinishMigration(), "migration ready for compact settings");
+                var settings = new Dictionary<string, object>();
+                store.WriteTo(settings, portable, pending, installers, false);
+                string json = JsonUtil.Stringify(settings, true);
+                Assert.IsTrue(json.Length < 2000 && !json.Contains("\"release_catalog\"") && !json.Contains("\"release\""), "settings exclude all release metadata");
+                Assert.IsTrue(InstallerBackend.SelectedAsset(installers[0]) != null, "snapshot preserves live selection");
+
+                var saved = JsonUtil.ParseDict(json);
+                var restored = InstallerBackend.LoadProfiles(JsonUtil.GetList(saved, "installer_software"), null);
+                var offline = new SoftwareProfileStore(temp.Path);
+                offline.Restore(pending, restored, false);
+                Assert.IsFalse(offline.HasLegacy || offline.IsDirty, "reload does not rewrite cached catalogs");
+                Assert.Equal("v3", (string)offline.Portable.Get(repo, false, null)[0]["tag"], "same repo portable is isolated");
+                Assert.Equal(0, offline.InstallerCatalog(restored[0], true).Count, "prerelease cache isolated");
+                Assert.Equal(2, offline.InstallerCatalog(restored[0], false).Count, "selection outside old catalog retained");
+                Assert.Equal("v1", JsonUtil.GetString(JsonUtil.GetDict(restored[0], "release"), "tag", ""), "older selection restored offline");
+                Assert.Equal(assetName, (string)InstallerBackend.SelectedAsset(restored[0])["name"], "installer asset restored offline");
+                Assert.Equal("installed", (string)restored[0]["installed_id"], "installed association retained");
+                Assert.IsTrue((bool)restored[0]["pinned"] && JsonUtil.GetList(restored[0], "history").Count == 1, "pin and history retained");
+
+                string cacheFile = offline.Installers.FilePathForKey(offline.Installers.Key(repo, false));
+                File.WriteAllText(cacheFile, "invalid JSON");
+                var missing = new SoftwareProfileStore(temp.Path);
+                var profiles = InstallerBackend.LoadProfiles(JsonUtil.GetList(saved, "installer_software"), null);
+                missing.Restore(pending, profiles, false);
+                Assert.IsTrue(InstallerBackend.SelectedAsset(profiles[0]) == null, "corrupt cache is not trusted");
+                Assert.Equal("v1", (string)profiles[0]["selected_version"], "retain tag on cache miss");
+                var session = new ReleaseSession(false, delegate { return new List<Dictionary<string, object>> { newest }; });
+                Assert.Throws(typeof(InvalidOperationException), delegate
+                {
+                    InstallerBackend.Refresh(profiles[0], null, session, false, true);
+                }, "missing selected version cannot silently install another");
+                var changed = new ReleaseSession(false, delegate
+                {
+                    return new List<Dictionary<string, object>> { MakeDummyRelease("v1", false, "other-setup.exe") };
+                });
+                Assert.Throws(typeof(InvalidOperationException), delegate
+                {
+                    InstallerBackend.Refresh(profiles[0], null, changed, false, true);
+                }, "missing asset cannot silently select another");
+                var updated = InstallerBackend.Refresh(profiles[0], null, session, false);
+                Assert.IsTrue(missing.ApplyInstaller(profiles[0], updated, false), "explicit refresh repairs catalog");
+                Assert.Equal("", missing.Flush(), "flush refreshed catalog");
+                Assert.Equal("v2", (string)profiles[0]["selected_version"], "new selection replaces old tag");
+            }
+        }
+
+        private static void TestProfileCacheFailureAndRecovery()
+        {
+            using (TempDir temp = new TempDir())
+            {
+                string blocked = Path.Combine(temp.Path, "installers");
+                File.WriteAllText(blocked, "not a directory");
+                var store = new SoftwareProfileStore(temp.Path);
+                var empty = new List<Dictionary<string, object>>();
+                var installers = InstallerBackend.LoadProfiles(null, new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object>
+                    {
+                        { "repository", "https://github.com/owner/tool" },
+                        { "release", MakeDummyRelease("v1", false, "tool.exe") }, { "selected_asset", "tool.exe" }
+                    }
+                });
+                store.Restore(empty, installers, false);
+                Assert.IsTrue(store.Flush().Length > 0 && !store.FinishMigration(), "failed migration can retry");
+                var settings = new Dictionary<string, object> { { "log_height", 10L } };
+                store.WriteTo(settings, empty, empty, installers, false);
+                string path = Path.Combine(temp.Path, SettingsStore.SettingsFilename);
+                SettingsStore.WriteSettings(path, JsonUtil.Stringify(settings, true));
+                var saved = SettingsStore.ReadSettings(path, false, null, null);
+                Assert.Equal(10L, (long)saved["log_height"], "settings can still be saved");
+                var old = (Dictionary<string, object>)JsonUtil.GetList(saved, "installer_software")[0];
+                Assert.IsTrue(old.ContainsKey("release") && old.ContainsKey("release_catalog"), "preserve embedded data until durable");
+                File.Delete(blocked);
+                Assert.Equal("", store.Flush(), "retry after restoring directory");
+                Assert.IsTrue(store.FinishMigration(), "migration can now finish");
+                store.WriteTo(settings, empty, empty, installers, false);
+                Assert.IsFalse(JsonUtil.Stringify(settings, false).Contains("release_catalog"), "successful retry removes embedded data");
+            }
         }
 
         private static void TestCoreAndBackendHardening()
