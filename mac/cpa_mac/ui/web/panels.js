@@ -561,7 +561,7 @@ function render() {
   if (mirrorBadge && mirrorBadge.classList) {
     mirrorBadge.classList.toggle("hidden", !state.github_mirror);
   }
-  document.getElementById("header-version-text").textContent = `管理器版本: v${state.version || '1.5.24'}`;
+  document.getElementById("header-version-text").textContent = `管理器版本: v${state.version || '1.5.25'}`;
 
   const cliHasUp = state.projects && state.projects.cli && state.projects.cli.update;
   const plusHasUp = state.projects && state.projects.plus && state.projects.plus.update;
@@ -635,7 +635,7 @@ function render() {
   }
   applyVisibleTabs();
   if (activeTab === "package") preloadPackageOptions();
-  document.getElementById("manager-current-ver").textContent = `管理器版本: v${state.version || '1.5.24'}`;
+  document.getElementById("manager-current-ver").textContent = `管理器版本: v${state.version || '1.5.25'}`;
 
   const curWorkers = state.download_workers || DEFAULT_WORKERS;
   document.querySelectorAll(".quick-pill").forEach(pill => {
