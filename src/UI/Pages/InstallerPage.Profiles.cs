@@ -10,7 +10,7 @@ namespace CpaManager
     {
         public void RefreshInstalled(bool silent)
         {
-            if (_localScanning || _app.IsClosing) return;
+            if (_localScanning || _runtime.IsClosing) return;
             _localScanning = true;
             bool isFirst = !_tasks.Scanned;
             if (!silent || isFirst)
@@ -27,7 +27,7 @@ namespace CpaManager
         private void AssociateInstalled()
         {
             Dictionary<string, object> prof = CurrentProfile();
-            if (prof == null || Busy || _app.ManagerBusy) return;
+            if (prof == null || Busy || _runtime.Blocked) return;
             if (!_tasks.Scanned)
             {
                 RefreshInstalled(false);
@@ -35,9 +35,8 @@ namespace CpaManager
                 return;
             }
             List<InstalledRecord> snapshot = _tasks.InstalledSnapshot();
-            AssociateInstalledWindow dlg = new AssociateInstalledWindow(_app, JsonUtil.GetString(prof, "name", ""), snapshot,
+            _windows.AssociateInstalled(JsonUtil.GetString(prof, "name", ""), snapshot,
                 delegate(InstalledRecord rec) { return BindInstalled(prof, rec); });
-            dlg.ShowDialog();
         }
 
         private bool BindInstalled(Dictionary<string, object> prof, InstalledRecord record)
@@ -64,7 +63,7 @@ namespace CpaManager
         private void UnbindInstalled()
         {
             Dictionary<string, object> prof = CurrentProfile();
-            if (prof == null || Busy || _app.ManagerBusy) return;
+            if (prof == null || Busy || _runtime.Blocked) return;
             Dictionary<string, object> previous = (Dictionary<string, object>)JsonUtil.DeepClone(prof);
             prof["installed_id"] = "";
             prof["installed_auto"] = false;
@@ -90,7 +89,7 @@ namespace CpaManager
                 _tasks.Status = "未找到安装目录，请刷新本地版本或手动关联已安装软件。";
                 return;
             }
-            DesktopActions.Open(_log, dir, "打开安装目录失败", text => _tasks.Status = text);
+            _windows.Open(_log, dir, "打开安装目录失败", text => _tasks.Status = text);
         }
 
         private void CopyInstalledFolder()
@@ -103,7 +102,7 @@ namespace CpaManager
                 _tasks.Status = "系统记录中未提供安装目录。";
                 return;
             }
-            if (!DesktopActions.Copy(_log, dir)) return;
+            if (!_windows.Copy(_log, dir)) return;
             _tasks.Status = "安装目录已复制：" + dir;
         }
 
@@ -117,7 +116,7 @@ namespace CpaManager
                 _tasks.Status = "请先关联已安装软件，再执行卸载。";
                 return;
             }
-            if (!PromptHelper.Confirm(_app, "卸载软件", "打开“" + installed.Name + "”的系统卸载程序？", false)) return;
+            if (!_windows.Confirm("卸载软件", "打开“" + installed.Name + "”的系统卸载程序？", false)) return;
             try
             {
                 InstalledSoftware.LaunchUninstaller(installed);
@@ -139,7 +138,7 @@ namespace CpaManager
 
         private string AddressValue(string rowId, string colKey)
         {
-            if (colKey != "repository" || Busy || RowPending(rowId) || _app.ManagerBusy) return null;
+            if (colKey != "repository" || Busy || RowPending(rowId) || _runtime.Blocked) return null;
             _grid.SelectRow(rowId);
             Dictionary<string, object> prof = CurrentProfile();
             return prof != null ? JsonUtil.GetString(prof, "repository", "") : null;
@@ -200,7 +199,7 @@ namespace CpaManager
             _autoSave.Stop();
             try
             {
-                _app.Save();
+                _settings.Save();
                 return true;
             }
             catch (Exception ex)
@@ -280,7 +279,7 @@ namespace CpaManager
 
         private void InlineCommit(string rowId, string colKey, string value)
         {
-            if (Busy || RowPending(rowId) || _app.ManagerBusy) return;
+            if (Busy || RowPending(rowId) || _runtime.Blocked) return;
             _grid.SelectRow(rowId);
             Dictionary<string, object> prof = CurrentProfile();
             if (prof == null) return;
@@ -315,26 +314,14 @@ namespace CpaManager
 
         private void OpenSoftwareLibrary()
         {
-            if (Busy || _app.ManagerBusy) return;
-            if (_libraryWindow != null && _libraryWindow.IsVisible)
-            {
-                _libraryWindow.Activate();
-                return;
-            }
-            _libraryWindow = new SoftwareLibraryWindow(
-                _app,
-                delegate(CatalogEntry entry, Window w) { return Add(entry.Repository, entry.Name, false); },
+            _windows.ShowLibrary(false, entry => Add(entry.Repository, entry.Name, false),
                 address => SoftwareProfiles.FindByRepository(_tasks.Profiles, address) != null,
-                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
-                delegate { return _app.BuildNetworkRoute(); },
-                false);
-            _libraryWindow.Closed += delegate { _libraryWindow = null; };
-            _libraryWindow.ShowDialog();
+                () => !Busy && !_runtime.Blocked);
         }
 
         private bool Add(string address, string name, bool check)
         {
-            if (Busy || _app.ManagerBusy) return false;
+            if (Busy || _runtime.Blocked) return false;
             string repo;
             try
             {
@@ -383,7 +370,7 @@ namespace CpaManager
             if (Busy) return;
             Dictionary<string, object> prof = CurrentProfile();
             if (prof == null || RowPending(JsonUtil.GetString(prof, "id", ""))) return;
-            string newName = PromptHelper.AskString(_app, "软件名称", "自定义软件名称：", JsonUtil.GetString(prof, "name", ""), false);
+            string newName = _windows.AskString("软件名称", "自定义软件名称：", JsonUtil.GetString(prof, "name", ""), false);
             if (!string.IsNullOrWhiteSpace(newName))
             {
                 prof["name"] = newName.Trim();

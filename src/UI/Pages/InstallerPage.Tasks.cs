@@ -9,7 +9,7 @@ namespace CpaManager
     {
         private void Run(InstallerAction action, bool allRows)
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing)
+            if (Busy || _runtime.Blocked)
             {
                 _tasks.Status = "请等待当前操作结束。";
                 return;
@@ -36,8 +36,8 @@ namespace CpaManager
 
         private void LaunchInstaller(string name, string path)
         {
-            if (_app.IsClosing) return;
-            if (DesktopActions.Open(_log, path, "打开安装器失败", text => _tasks.Status = text))
+            if (_runtime.IsClosing) return;
+            if (_windows.Open(_log, path, "打开安装器失败", text => _tasks.Status = text))
             {
                 _tasks.Status = name + "：已打开安装向导。";
                 _log.Info(_tasks.Status);
@@ -46,7 +46,7 @@ namespace CpaManager
 
         private void Clear(bool allRows)
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || _runtime.Blocked) return;
             List<Dictionary<string, object>> rows;
             if (allRows)
             {
@@ -72,7 +72,7 @@ namespace CpaManager
                 List<object> h = JsonUtil.GetList(rows[i], "history");
                 if (h != null) count += h.Count;
             }
-            if (!PromptHelper.Confirm(_app, "清空下载包",
+            if (!_windows.Confirm("清空下载包",
                 string.Format(CultureInfo.InvariantCulture, "删除所选范围内的 {0} 个已记录安装包及当前附件缓存？\n已安装的软件不会被删除。", count),
                 false))
             {
@@ -125,7 +125,7 @@ namespace CpaManager
             try
             {
                 Directory.CreateDirectory(dir);
-                DesktopActions.Open(_log, dir, "打开目录失败", text => _tasks.Status = text);
+                _windows.Open(_log, dir, "打开目录失败", text => _tasks.Status = text);
             }
             catch (Exception ex)
             {
@@ -168,6 +168,12 @@ namespace CpaManager
 
         public void DisposeResources()
         {
+            _settings.TableRowHeightChanged -= _grid.SetRowHeight;
+            _settings.PreferencesChanged -= OnPreferencesChanged;
+            _tasks.RowChanged -= _grid.RefreshRowActionsById;
+            _tasks.Refreshed -= ApplyRefresh;
+            _tasks.SaveHistory = null;
+            _tasks.LaunchRequested -= LaunchInstaller;
             _autoSave.Stop();
             _events.Dispose();
             try { _installedPollTimer.Stop(); } catch { }

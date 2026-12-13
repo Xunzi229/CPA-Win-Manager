@@ -21,7 +21,9 @@ namespace CpaManager
             public List<Dictionary<string, object>> Profiles;
         }
 
-        private readonly MainWindow _app;
+        private readonly IWindowInteractions _windows;
+        private readonly IPageRuntime _runtime;
+        private readonly ManagerSettings _settings;
         private readonly OperationLog _log;
         private readonly InstallerTasksViewModel _tasks;
         private readonly TaskEventQueue<PageEvent> _events;
@@ -36,7 +38,6 @@ namespace CpaManager
         private readonly TableResizerControl _resizer;
         private bool _localScanning;
         private bool _clearing;
-        private SoftwareLibraryWindow _libraryWindow;
 
         public string PageKey { get { return _tasks.PageKey; } }
         public bool Busy { get { return _clearing; } }
@@ -51,15 +52,17 @@ namespace CpaManager
 
         public string TargetDirectory()
         {
-            return Path.GetFullPath(_app.InstallerDownloadDirectory);
+            return Path.GetFullPath(_settings.InstallerDownloadDirectory);
         }
 
-        internal InstallerPage(MainWindow app, InstallerTasksViewModel tasks)
+        internal InstallerPage(IWindowInteractions windows, IPageRuntime runtime, ManagerSettings settings, InstallerTasksViewModel tasks)
         {
-            _app = app;
+            _windows = windows;
+            _runtime = runtime;
+            _settings = settings;
             _tasks = tasks;
             _log = tasks.Log;
-            _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
+            _events = new TaskEventQueue<PageEvent>(runtime.PostTaskEvents, HandlePageEvent);
 
             _rootPanel = new StackPanel { Margin = new Thickness(16, 12, 16, 6) };
 
@@ -132,9 +135,9 @@ namespace CpaManager
 
             _grid = new FrozenActionGrid(
                 cols, acts,
-                app.TableHeightInstaller, app.TableRowHeight,
+                settings.TableHeightInstaller, settings.TableRowHeight,
                 RunRowAction,
-                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
+                delegate { return !Busy && !_runtime.Blocked; },
                 RowActionVisible,
                 delegate(string row, string action) { return !RowPending(row); },
                 ActionMuted,
@@ -158,12 +161,14 @@ namespace CpaManager
 
             _resizer = new TableResizerControl(
                 _grid,
-                delegate(int h) { _app.SetTableHeight("installer", h); },
-                delegate(int rh, bool p) { _app.SetTableRowHeight(rh, p); },
-                delegate { return _app.TableRowHeight; },
+                rows => _settings.SetTableHeight(false, rows, _log),
+                (height, persist) => _settings.SetTableRowHeight(height, persist, _log),
+                delegate { return _settings.TableRowHeight; },
                 AppConfig.DefaultInstallerRows);
             _resizer.Margin = new Thickness(0, 2, 0, 6);
             _rootPanel.Children.Add(_resizer);
+            _settings.TableRowHeightChanged += _grid.SetRowHeight;
+            _settings.PreferencesChanged += OnPreferencesChanged;
 
             _rootPanel.Children.Add(new TextBlock
             {
@@ -172,7 +177,7 @@ namespace CpaManager
                 TextWrapping = TextWrapping.Wrap
             });
 
-            _rootPanel.Children.Add(new SoftwareTaskPanel(tasks, 6));
+            _rootPanel.Children.Add(new TaskProgressPanel(tasks, 6));
             tasks.RowChanged += _grid.RefreshRowActionsById;
             tasks.Refreshed += ApplyRefresh;
             tasks.SaveHistory = SaveDownloadHistory;
@@ -185,19 +190,32 @@ namespace CpaManager
             }
             _grid.ApplyOrder();
 
-            _autoSave = new ProfileAutoSave(() => Busy || _app.ManagerBusy, () => Persist(true));
+            _autoSave = new ProfileAutoSave(() => Busy || _runtime.Blocked, () => Persist(true));
 
             _initScanTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-            _initScanTimer.Tick += delegate { _initScanTimer.Stop(); RefreshInstalled(false); };
+            _initScanTimer.Tick += delegate { _initScanTimer.Stop(); RefreshInstalled(_tasks.Scanned); };
             _initScanTimer.Start();
-
             _installedPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-            _installedPollTimer.Tick += delegate
+            _installedPollTimer.Tick += delegate { RefreshInstalled(true); };
+        }
+
+        private void OnPreferencesChanged(bool prereleaseChanged)
+        {
+            if (prereleaseChanged) ResetRemoteVersions();
+        }
+
+        public void SetActive(bool active)
+        {
+            if (active)
             {
-                if (_app.IsClosing) { _installedPollTimer.Stop(); return; }
-                RefreshInstalled(true);
-            };
-            _installedPollTimer.Start();
+                _initScanTimer.Start();
+                _installedPollTimer.Start();
+            }
+            else
+            {
+                if (_tasks.Scanned) _initScanTimer.Stop();
+                _installedPollTimer.Stop();
+            }
         }
 
         private void AddToolbarButton(Panel parent, string text, bool primary, Action onClick)
@@ -217,9 +235,6 @@ namespace CpaManager
         {
             AppTheme.ApplyStyle(btn, key);
         }
-
-        public void SetTableHeight(int rows) { _grid.SetVisibleRows(rows); }
-        public void SetRowHeight(int height) { _grid.SetRowHeight(height); }
 
         private bool RowPending(string rowId) { return _tasks.RowPending(rowId); }
 
@@ -280,7 +295,7 @@ namespace CpaManager
 
         private void RunRowAction(string rowId, string action)
         {
-            if (Busy || RowPending(rowId) || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || RowPending(rowId) || _runtime.Blocked) return;
             if (FindProfileById(rowId) == null) return;
             _grid.SelectRow(rowId);
             if (action == "check") Run(InstallerAction.Check, false);
@@ -290,7 +305,7 @@ namespace CpaManager
 
         private void OnContextMenu(string rowId, MouseButtonEventArgs e)
         {
-            if (Busy || _app.ManagerBusy) return;
+            if (Busy || _runtime.Blocked) return;
             ContextMenu menu = new ContextMenu();
             if (!string.IsNullOrEmpty(rowId))
             {
@@ -350,7 +365,7 @@ namespace CpaManager
                     copyRepoItem.Click += delegate
                     {
                         Dictionary<string, object> p = CurrentProfile();
-                        if (p != null) DesktopActions.Copy(_log, JsonUtil.GetString(p, "repository", ""));
+                        if (p != null) _windows.Copy(_log, JsonUtil.GetString(p, "repository", ""));
                     };
                     menu.Items.Add(copyRepoItem);
 
@@ -360,7 +375,7 @@ namespace CpaManager
                         Dictionary<string, object> p = CurrentProfile();
                         if (p != null)
                         {
-                            DesktopActions.Open(_log, JsonUtil.GetString(p, "repository", "") + "/releases", "打开发布页失败");
+                            _windows.Open(_log, JsonUtil.GetString(p, "repository", "") + "/releases", "打开发布页失败");
                         }
                     };
                     menu.Items.Add(relPageItem);

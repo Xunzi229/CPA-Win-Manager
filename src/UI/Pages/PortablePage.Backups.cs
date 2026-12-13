@@ -11,7 +11,7 @@ namespace CpaManager
 
         private void RefreshBackupCacheAsync()
         {
-            if (_app.IsClosing) return;
+            if (_runtime.IsClosing) return;
             int gen = ++_backupScanGen;
             if (_backupScanRunning) return;
             _backupScanRunning = true;
@@ -86,7 +86,7 @@ namespace CpaManager
 
         private void ClearBackups(bool? legacyOnly)
         {
-            if (_profile == null || Busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (_profile == null || Busy || _runtime.Blocked) return;
             if (PendingDownloads)
             {
                 SetStatus("请等待下载队列完成或取消任务后，再清理安装备份。");
@@ -120,7 +120,7 @@ namespace CpaManager
                 ? "旧版备份无法可靠区分所属软件，本次将清理此目录中所有旧版共用备份。"
                 : string.Format(CultureInfo.InvariantCulture, "仅清理软件 {0} 的安装备份。", repo);
             string title = legacy ? "清理旧版共用备份" : "清空安装备份";
-            if (PromptHelper.Confirm(_app, title,
+            if (_windows.Confirm(title,
                 string.Format(CultureInfo.InvariantCulture, "删除以下安装目录中的 {0} 个安装备份？\n{1}\n\n{2}\n清空后无法使用它们恢复旧文件。", backups.Count, target, scope),
                 true))
             {
@@ -154,7 +154,7 @@ namespace CpaManager
 
         private void ClearAllBackups()
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || _runtime.Blocked) return;
             if (PendingDownloads)
             {
                 SetStatus("请等待下载队列完成或取消任务后，再清理安装备份。");
@@ -183,7 +183,7 @@ namespace CpaManager
             string preview = string.Join("\n", dirsText);
             if (planned.Count > 8) preview += string.Format(CultureInfo.InvariantCulture, "\n另有 {0} 个目录。", planned.Count - 8);
 
-            if (!PromptHelper.Confirm(_app, "清理所有备份",
+            if (!_windows.Confirm("清理所有备份",
                 string.Format(CultureInfo.InvariantCulture, "清理 {0} 个安装目录中的 {1} 个备份？\n\n{2}\n\n包含旧版共用备份。清理后无法使用这些备份恢复旧文件。", planned.Count, count, preview),
                 true))
             {

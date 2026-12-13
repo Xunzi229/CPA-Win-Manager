@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from cpa_mac.core.tasks import Cancelled, checkpoint
 from cpa_mac.core.network import network, read_text
 from cpa_mac.core.github_mirror import download_fallback
 
@@ -401,7 +402,7 @@ def _download_stream(opener, url, destination, report, cancel, on_transfer=None)
             on_transfer(0, total)
         while chunk := response.read(256 * 1024):
             if cancel is not None and cancel.is_set():
-                raise RuntimeError("任务已取消。")
+                raise Cancelled()
             output.write(chunk)
             digest.update(chunk)
             received += len(chunk)
@@ -447,7 +448,7 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
         for attempt in range(3):
             if cancel is not None and cancel.is_set():
                 abort.set()
-                raise RuntimeError("任务已取消。")
+                raise Cancelled()
             if abort.is_set():
                 raise RuntimeError("并发分块下载已中止。")
             written_in_attempt = 0
@@ -479,7 +480,7 @@ def _download_chunked(opener, url, destination, total_size, workers, report, can
                         while chunk := resp.read(128 * 1024):
                             if cancel is not None and cancel.is_set():
                                 abort.set()
-                                raise RuntimeError("任务已取消。")
+                                raise Cancelled()
                             if abort.is_set():
                                 raise RuntimeError("并发分块下载已中止。")
                             if written_in_attempt + len(chunk) > expected_len:
@@ -531,6 +532,7 @@ def download(url, destination, report, proxy="", cancel=None, workers=4, on_tran
     failure = None
     workers = max(1, min(16, int(workers) if workers else 4))
     for attempt in range(2):
+        checkpoint(cancel)
         destination.unlink(missing_ok=True)
         try:
             # 探测 Range 支持与文件大小
@@ -555,7 +557,8 @@ def download(url, destination, report, proxy="", cancel=None, workers=4, on_tran
                 except _RangeUnsupportedError:
                     destination.unlink(missing_ok=True)
                 except Exception:
-                    pass
+                    checkpoint(cancel)
+            checkpoint(cancel)
             return _download_stream(opener, url, destination, report, cancel, on_transfer)
         except urllib.error.HTTPError:
             destination.unlink(missing_ok=True)
@@ -583,25 +586,3 @@ def download_verified(release, asset, destination, proxy, report, cancel=None, w
         destination.unlink(missing_ok=True)
         raise RuntimeError("SHA256 校验失败，已删除下载文件。")
     return actual
-
-
-def check_manager_update(proxy=None):
-    from cpa_mac.config import SOURCE_VERSION, has_update
-    repo = "Xunzi229/CPA-Win-Manager"
-    try:
-        release = fetch_latest(repo, proxy=proxy, include_prerelease=False)
-        tag = release.get("tag", "").lstrip("v")
-        available = has_update(SOURCE_VERSION, tag)
-        return {
-            "current": SOURCE_VERSION,
-            "latest": tag,
-            "has_update": available,
-            "url": f"https://github.com/{repo}/releases/tag/v{tag}" if tag else f"https://github.com/{repo}/releases",
-        }
-    except Exception as error:
-        return {
-            "current": SOURCE_VERSION,
-            "latest": "",
-            "has_update": False,
-            "error": str(error),
-        }

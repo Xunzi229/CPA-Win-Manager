@@ -24,19 +24,7 @@ namespace CpaManager
             _saveNoticeText.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void RestartAsAdmin()
-        {
-            try
-            {
-                Elevation.LaunchElevatedManager();
-            }
-            catch (Exception ex)
-            {
-                _log.Report("管理员重启失败", ex, true);
-                return;
-            }
-            _app.Close();
-        }
+        private void RestartAsAdmin() { _windows.RestartAsAdmin(_log); }
 
         public void UpdateLabels(Dictionary<string, object> only)
         {
@@ -155,7 +143,7 @@ namespace CpaManager
 
         private string AddressValue(string rowId, string colKey)
         {
-            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _app.ManagerBusy) return null;
+            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _runtime.Blocked) return null;
             _grid.SelectRow(rowId);
             OnTableSelected(rowId);
             if (_profile == null || JsonUtil.GetString(_profile, "id", "") != rowId) return null;
@@ -164,7 +152,7 @@ namespace CpaManager
 
         private bool AddressCommit(string rowId, string colKey, string value)
         {
-            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _app.ManagerBusy ||
+            if ((colKey != "repository" && colKey != "directory") || Busy || RowPending(rowId) || _runtime.Blocked ||
                 _profile == null || JsonUtil.GetString(_profile, "id", "") != rowId)
             {
                 return false;
@@ -198,7 +186,7 @@ namespace CpaManager
 
         private void UpdateOneEntryState(TextBox tb, bool editing)
         {
-            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy)
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _runtime.Blocked)
             {
                 tb.IsEnabled = false;
                 return;
@@ -209,7 +197,7 @@ namespace CpaManager
 
         private void FocusEntry(string key)
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing || _profile == null) return;
+            if (Busy || _runtime.Blocked || _profile == null) return;
             TextBox tb = key == "repository" ? _repoEntry : _preserveEntry;
             if (string.IsNullOrWhiteSpace(tb.Text))
             {
@@ -221,7 +209,7 @@ namespace CpaManager
 
         private void EditEntry(string key)
         {
-            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy || _app.IsClosing) return;
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _runtime.Blocked) return;
             if (key == "repository") _repositoryEditing = true;
             else _preserveEditing = true;
             TextBox tb = key == "repository" ? _repoEntry : _preserveEntry;
@@ -258,7 +246,7 @@ namespace CpaManager
 
         private bool ChangeDirectory(string value)
         {
-            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _app.ManagerBusy) return false;
+            if (_profile == null || Busy || RowPending(JsonUtil.GetString(_profile, "id", "")) || _runtime.Blocked) return false;
             string resolved;
             try
             {
@@ -287,10 +275,10 @@ namespace CpaManager
 
         private void ChooseDirectory()
         {
-            if (_profile == null || Busy || _app.ManagerBusy) return;
+            if (_profile == null || Busy || _runtime.Blocked) return;
             string t = TargetDirectory();
             string initial = Directory.Exists(t) ? t : _root;
-            string picked = FolderPicker.PickFolder(_app, "更改软件安装目录", initial);
+            string picked = _windows.PickFolder("更改软件安装目录", initial);
             if (!string.IsNullOrEmpty(picked)) ChangeDirectory(picked);
         }
 
@@ -314,7 +302,7 @@ namespace CpaManager
 
         private void RunRowAction(string rowId, string action)
         {
-            if (Busy || (action != "open" && RowPending(rowId)) || _app.ManagerBusy || _app.IsClosing) return;
+            if (Busy || (action != "open" && RowPending(rowId)) || _runtime.Blocked) return;
             _grid.SelectRow(rowId);
             OnTableSelected(rowId);
             if (_profile == null || JsonUtil.GetString(_profile, "id", "") != rowId) return;
@@ -326,7 +314,7 @@ namespace CpaManager
 
         private void OnContextMenu(string rowId, MouseButtonEventArgs e)
         {
-            if (Busy || _app.ManagerBusy) return;
+            if (Busy || _runtime.Blocked) return;
             ContextMenu menu = new ContextMenu();
             if (!string.IsNullOrEmpty(rowId))
             {
@@ -378,11 +366,11 @@ namespace CpaManager
                 menu.Items.Add(clearLegItem);
 
                 MenuItem copyDirItem = new MenuItem { Header = "复制安装目录" };
-                copyDirItem.Click += delegate { DesktopActions.Copy(_log, TargetDirectory()); };
+                copyDirItem.Click += delegate { _windows.Copy(_log, TargetDirectory()); };
                 menu.Items.Add(copyDirItem);
 
                 MenuItem copyRepoItem = new MenuItem { Header = "复制 GitHub 地址" };
-                copyRepoItem.Click += delegate { DesktopActions.Copy(_log, _repoEntry.Text); };
+                copyRepoItem.Click += delegate { _windows.Copy(_log, _repoEntry.Text); };
                 menu.Items.Add(copyRepoItem);
 
                 MenuItem relPageItem = new MenuItem { Header = "查看发布页面", IsEnabled = !string.IsNullOrWhiteSpace(_repoEntry.Text) };
@@ -418,7 +406,7 @@ namespace CpaManager
             try
             {
                 string url = RepositoryUtil.Normalize(_repoEntry.Text) + "/releases";
-                DesktopActions.Open(_log, url, "打开发布页失败", SetStatus);
+                _windows.Open(_log, url, "打开发布页失败", SetStatus);
             }
             catch (Exception ex)
             {
@@ -531,28 +519,16 @@ namespace CpaManager
 
         private void OpenSoftwareLibrary()
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing) return;
-            if (_libraryWindow != null && _libraryWindow.IsVisible)
-            {
-                _libraryWindow.Activate();
-                return;
-            }
-            _libraryWindow = new SoftwareLibraryWindow(
-                _app,
-                AddLibraryEntry,
+            _windows.ShowLibrary(true, AddLibraryEntry,
                 ContainsRepository,
-                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
-                delegate { return _app.BuildNetworkRoute(); },
-                true);
-            _libraryWindow.Closed += delegate { _libraryWindow = null; };
-            _libraryWindow.ShowDialog();
+                () => !Busy && !_runtime.Blocked);
         }
 
-        private bool AddLibraryEntry(CatalogEntry entry, Window libWin)
+        private bool AddLibraryEntry(CatalogEntry entry)
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing) return false;
+            if (Busy || _runtime.Blocked) return false;
             if (ContainsRepository(entry.Repository) || !Persist(true)) return false;
-            string directory = FolderPicker.PickFolder(libWin, "选择该软件的安装目录", _root);
+            string directory = _windows.PickFolder("选择该软件的安装目录", _root);
             if (string.IsNullOrEmpty(directory)) return false;
 
             Dictionary<string, object> previous = _profile;
@@ -597,14 +573,14 @@ namespace CpaManager
         private void Add()
         {
             if (!Persist(false)) return;
-            string directory = FolderPicker.PickFolder(_app, "选择解压安装根目录", _root);
+            string directory = _windows.PickFolder("选择解压安装根目录", _root);
             if (!string.IsNullOrEmpty(directory)) ChoosePortable(directory);
         }
 
         private void Remove()
         {
             if (_profile == null || RowPending(JsonUtil.GetString(_profile, "id", ""))) return;
-            if (!PromptHelper.Confirm(_app, "移除记录", "仅移除软件配置，保留已安装文件。", false)) return;
+            if (!_windows.Confirm("移除记录", "仅移除软件配置，保留已安装文件。", false)) return;
             _tasks.Profiles.Remove(_profile);
             _profile = null;
             RefreshNames();
@@ -662,7 +638,7 @@ namespace CpaManager
             {
                 if (!ProfilesEqual(_tasks.Profiles, _savedProfilesSnapshot))
                 {
-                    _app.Save();
+                    _settings.Save();
                     _savedProfilesSnapshot = CloneProfiles(_tasks.Profiles);
                 }
                 UpdateLabels(_profile);
@@ -681,7 +657,7 @@ namespace CpaManager
             string t = TargetDirectory();
             if (Directory.Exists(t))
             {
-                DesktopActions.Open(_log, t, "打开目录失败", SetStatus);
+                _windows.Open(_log, t, "打开目录失败", SetStatus);
             }
             else
             {

@@ -10,10 +10,11 @@ import time
 
 import psutil
 
-from cpa_mac.backends import github, release_selection, service, software
+from cpa_mac.backends import github, manager_update, release_selection, service, software
 from cpa_mac.config import PROJECTS, SOURCE_VERSION, has_update, host_architecture
 from cpa_mac.core.github_mirror import NetworkRoute, logged_route
 from cpa_mac.core.macos import system_doctor
+from cpa_mac.core.tasks import TaskControl, checkpoint, begin_commit, failure_event
 
 OUTPUT_LOCK = threading.Lock()
 
@@ -186,16 +187,16 @@ def execute(request, output=emit, cancel=None):
         if action == "doctor":
             return system_doctor()
         if action == "manager_update":
-            release = github.fetch_latest("Xunzi229/CPA-Win-Manager", proxy, force=body.get("force", False))
-            tag = release.get("tag", "").lstrip("v")
-            url = f"https://github.com/Xunzi229/CPA-Win-Manager/releases/tag/{release['tag']}" if release.get("tag") else "https://github.com/Xunzi229/CPA-Win-Manager/releases"
-            return {"current": SOURCE_VERSION, "latest": tag,
-                    "has_update": has_update(SOURCE_VERSION, release["tag"]),
-                    "url": url}
+            return manager_update.check(proxy, prerelease, body.get("force", False))
+        if action == "install_manager":
+            return manager_update.install(request, proxy, cancel, output, report, transfer_reporter("manager", "manager"))
         raise ValueError("未知的系统操作。")
 
+    checkpoint(cancel)
     if scope == "project":
         key = request["key"]
+        if action in ("start", "stop", "restart"):
+            begin_commit(cancel)
         spec = PROJECTS[key]
         if key == "cli":
             cli_dir = config.get("cli_directory", "")
@@ -219,6 +220,7 @@ def execute(request, output=emit, cancel=None):
                     "port_info": port_info,
                     "last_check": time.time(),
                 }
+                checkpoint(cancel)
                 output({"type": "project", "key": key, "directory": cli_dir, "value": value})
             elif action == "update":
                 service.update_cliproxyapi_github(spec, proxy, host_architecture(), report, cancel,
@@ -276,6 +278,7 @@ def execute(request, output=emit, cancel=None):
             value = {"local": local or "", "latest": release["tag"], "asset": asset["name"],
                      "update": not local or has_update(local, release["tag"]),
                      "last_check": time.time()}
+            checkpoint(cancel)
             output({"type": "project", "key": key, "directory": str(root), "value": value})
         elif action in ("start", "stop", "restart"):
             service.control(action, root, spec, report)
@@ -378,6 +381,7 @@ def execute(request, output=emit, cancel=None):
                 release, asset = release_selection.resolve({**record, **selection}, mode, host_architecture(), proxy, prerelease,
                                                             force=body.get("force", False), latest=latest)
                 local = software.installed_tag(Path(record["directory"]).expanduser()) if mode == "portable" else record.get("local", "")
+                checkpoint(cancel)
                 latest_tag = latest["tag"] if latest else release["tag"]
                 target_tag = latest_tag if action == "check" else (record.get("selected_tag") or latest_tag)
                 value = {"latest": latest_tag, "asset": asset["name"], "local": local,
@@ -417,12 +421,14 @@ def execute(request, output=emit, cancel=None):
             else:
                 raise ValueError("不支持的软件操作：" + action)
         except Exception as error:
-            if len(chosen) == 1:
+            if len(chosen) == 1 or cancel.is_set():
                 raise
             detail = record["name"] + "：" + str(error)
             errors.append(detail)
             report(None, detail)
         finally:
+            if isinstance(cancel, TaskControl):
+                cancel.finish_item()
             if action == "check" and body.get("all"):
                 output({"type": "check_finished", "id": record["id"]})
     if errors:
@@ -448,26 +454,31 @@ def main():
                 result = execute(request, cancel=threading.Event())
                 emit({"type": "done", "result": result})
             except Exception as error:
-                emit({"type": "done", "error": str(error)})
+                emit(failure_event(error))
         return
 
-    cancelled = threading.Event()
+    cancelled = TaskControl(emit)
 
-    def read_cancel():
+    def read_control():
         for line in sys.stdin:
-            if line.strip() == "cancel":
-                cancelled.set()
+            cancelled.command(line.strip())
+        cancelled.command("resume")
 
     try:
         raw = sys.stdin.readline()
         if not raw.strip():
             raise ValueError("未收到有效的请求数据。")
         request = json.loads(raw)
-        threading.Thread(target=read_cancel, daemon=True).start()
+        reader = threading.Thread(target=read_control, daemon=True)
+        reader.start()
         result = execute(request, cancel=cancelled)
-        emit({"type": "done", "result": result})
+        if request["action"] != "install_manager":
+            emit({"type": "done", "result": result})
     except Exception as error:
-        emit({"type": "done", "error": str(error)})
+        emit(failure_event(error))
+    finally:
+        if "reader" in locals():
+            reader.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -192,6 +192,15 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("TypedReleaseCompatibility", TestTypedReleaseCompatibility),
                 new KeyValuePair<string, Action>("SoftwareProfileLookup", TestSoftwareProfileLookup),
                 new KeyValuePair<string, Action>("ThemeResourceDictionaryLoads", TestThemeLoading),
+                new KeyValuePair<string, Action>("ManagerSettingsTransactions", ViewModelTests.SettingsTransactions),
+                new KeyValuePair<string, Action>("ProjectStateAndVersions", ViewModelTests.ProjectStateAndVersions),
+                new KeyValuePair<string, Action>("ProjectProgressAndCancellation", ViewModelTests.ProjectProgressAndCancellation),
+                new KeyValuePair<string, Action>("ManagerCheckLifecycle", ViewModelTests.ManagerCheckLifecycle),
+                new KeyValuePair<string, Action>("ManagerRestartGuards", ViewModelTests.ManagerRestartGuards),
+                new KeyValuePair<string, Action>("ManagerUpdateBindings", ViewModelTests.ManagerUpdateBindings),
+                new KeyValuePair<string, Action>("PageNavigationAndTaskRouting", NavigationTests.PageNavigationAndTaskRouting),
+                new KeyValuePair<string, Action>("WindowInteractionOwnership", NavigationTests.WindowInteractionOwnership),
+                new KeyValuePair<string, Action>("CloseRetryAndCleanup", NavigationTests.CloseRetryAndCleanup),
                 new KeyValuePair<string, Action>("PortableTasksViewModel", TestPortableTasksViewModel),
                 new KeyValuePair<string, Action>("InstallerTasksViewModel", TestInstallerTasksViewModel),
                 new KeyValuePair<string, Action>("SoftwareTaskPanelBindings", TestSoftwareTaskPanelBindings),
@@ -1256,7 +1265,7 @@ namespace CpaManager.Tests
             var tasks = new PortableTasksViewModel(session, new List<Dictionary<string, object>> { profile.Data },
                 new OperationLog("test", entries.Add, null));
             var restart = new System.Windows.Controls.Button();
-            var panel = new SoftwareTaskPanel(tasks, 8, restart);
+            var panel = new TaskProgressPanel(tasks, 8, restart);
             var status = (System.Windows.Controls.TextBlock)panel.Children[0];
             var grid = (System.Windows.Controls.Grid)panel.Children[2];
             var bar = (System.Windows.Controls.ProgressBar)grid.Children[0];

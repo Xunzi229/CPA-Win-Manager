@@ -51,24 +51,12 @@ class NetworkRoute(str):
         return route
 
 
-def safe_url(value):
-    if "://" not in value:
-        value = "http://" + value
-    parsed = urllib.parse.urlsplit(value)
-    host = parsed.hostname or ""
-    if ":" in host:
-        host = "[" + host + "]"
-    if parsed.port:
-        host += f":{parsed.port}"
-    return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", "")) + ("?[已隐藏参数]" if parsed.query else "")
-
-
 def logged_route(proxy, report):
     report = getattr(proxy, "report", None) or report
     route = NetworkRoute(str(proxy), getattr(proxy, "github_mirror", ""),
                          getattr(proxy, "mirror_use_proxy", False), report)
-    official = safe_url(str(route)) if route else "直连"
-    mirror = safe_url(route.github_mirror) if route.github_mirror else "GitHub 官方源"
+    official = str(route) if route else "直连"
+    mirror = route.github_mirror if route.github_mirror else "GitHub 官方源"
     mirror_proxy = official if route.mirror_use_proxy else "直连"
     report(None, f"网络设置：官方源/版本查询 HTTP 代理={official}；下载源={mirror}；镜像 HTTP 代理={mirror_proxy}。")
     return route
@@ -187,10 +175,10 @@ class NetworkLogHandler(urllib.request.BaseHandler):
             mirrored = getattr(request, "github_mirror_download", False)
             configured = self.proxy if not mirrored or self.mirror_use_proxy else ""
             active = configured if configured and not urllib.request.proxy_bypass(request.host) else ""
-            proxy = safe_url(active) if active else "直连"
+            proxy = active if active else "直连"
             source = "GitHub 镜像" if mirrored else "GitHub 官方/原始地址"
             byte_range = request.get_header("Range") or "完整文件"
-            self.report(None, f"网络请求 #{request.network_log_id}：{request.get_method()} {safe_url(request.full_url)} | 来源={source} | HTTP 代理={proxy} | Range={byte_range}")
+            self.report(None, f"网络请求 #{request.network_log_id}：{request.get_method()} {request.full_url} | 来源={source} | HTTP 代理={proxy} | Range={byte_range}")
         return request
 
     http_request = https_request
@@ -221,5 +209,5 @@ class NetworkLogOpener:
             if isinstance(error, urllib.error.HTTPError):
                 url = error.geturl()
             detail = f"HTTP {error.code} {error.reason}" if isinstance(error, urllib.error.HTTPError) else type(getattr(error, "reason", error)).__name__
-            self.report(None, f"网络连接失败：{safe_url(url)} | 原因={detail}")
+            self.report(None, f"网络连接失败：{url} | 原因={detail}")
             raise

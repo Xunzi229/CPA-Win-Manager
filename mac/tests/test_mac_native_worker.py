@@ -59,7 +59,8 @@ class NativeWorkerTests(unittest.TestCase):
             result = worker.execute(request, events.append)
             self.assertEqual(result["admin_key"], "fixture-key")
             self.assertEqual(database.read_bytes(), b"fixture-credential-digest")
-            self.assertEqual((plus / "manager-admin-key.txt").stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual((plus / "manager-admin-key.txt").stat().st_mode & 0o777, 0o600)
             request["action"] = "read_key"
             self.assertEqual(worker.execute(request, events.append)["admin_key"], "fixture-key")
             self.assertNotIn("fixture-key", json.dumps(events))
@@ -161,11 +162,17 @@ class NativeWorkerTests(unittest.TestCase):
             other = root / "other.dmg"
             other.write_bytes(b"original")
             link = download / "link.dmg"
-            link.symlink_to(other)
-            entries.extend({"path": str(path), "sha256": github.file_sha256(path)} for path in [other, link])
+            protected_paths = [other]
+            try:
+                link.symlink_to(other)
+                protected_paths.append(link)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+            entries.extend({"path": str(path), "sha256": github.file_sha256(path)} for path in protected_paths)
             result = worker.clean_downloads(entries, download, lambda progress, line: None)
             self.assertEqual(result["deleted"], 1)
-            for path in [other, link, download / "changed.dmg", download / "personal.dmg"]:
+            for path in [*protected_paths, download / "changed.dmg", download / "personal.dmg"]:
                 self.assertTrue(path.exists())
 
     def test_backup_cleanup_only_recognizes_manager_backup_names(self):
@@ -339,6 +346,7 @@ class NativeWorkerTests(unittest.TestCase):
                 self.assertTrue(status["cli"]["brew_missing"])
                 self.assertEqual(status["cli"]["service"], "未安装")
 
+    @unittest.skipIf(sys.platform == "win32", "requires Unix shell, symlinks and flock")
     def test_cli_update_replaces_homebrew_binary_with_github_release(self):
         import tarfile
         with tempfile.TemporaryDirectory() as folder:
@@ -387,18 +395,16 @@ class NativeWorkerTests(unittest.TestCase):
 
     def test_persistent_worker_handles_multiple_requests_and_brew_conf(self):
         import io
-        req1 = json.dumps({"scope": "system", "action": "version", "source_root": "/tmp", "config": {}})
-        req2 = json.dumps({"scope": "system", "action": "version", "source_root": "/tmp", "config": {}})
-        fake_in = io.StringIO(req1 + "\n" + req2 + "\n")
+        request = {"scope": "system", "action": "version", "source_root": "/tmp",
+                   "config": {"proxy_enabled": False, "prerelease": False, "download_workers": 4}}
+        fake_in = io.StringIO((json.dumps(request) + "\n") * 2)
         fake_out = io.StringIO()
         with patch.object(sys, "argv", ["cpa-native-worker", "--persistent"]), \
              patch.object(sys, "stdin", fake_in), \
              patch.object(sys, "stdout", fake_out):
             worker.main()
         lines = [json.loads(line) for line in fake_out.getvalue().strip().splitlines()]
-        self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0]["type"], "done")
-        self.assertEqual(lines[1]["type"], "done")
+        self.assertEqual(lines, [{"type": "done", "result": {"version": worker.SOURCE_VERSION}}] * 2)
 
         with self.assertRaises(ValueError):
             software.install_dmg_to_applications("/tmp", "../evil.dmg")

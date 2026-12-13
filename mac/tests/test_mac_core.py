@@ -139,8 +139,8 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((target / "cli-proxy-api").read_text(encoding="utf-8"), "new")
             self.assertIn("127.0.0.1", (target / "config.yaml").read_text(encoding="utf-8"))
             self.assertEqual((target / "manager-admin-key.txt").read_text().strip(), "fixture-private-key")
-            self.assertEqual((target / "manager-admin-key.txt").stat().st_mode & 0o777, 0o600)
             if sys.platform != "win32":
+                self.assertEqual((target / "manager-admin-key.txt").stat().st_mode & 0o777, 0o600)
                 self.assertTrue(os.access(target / "cli-proxy-api", os.X_OK))
 
     def test_refuses_source_tree(self):
@@ -622,7 +622,9 @@ class StopBeforeInstallTests(unittest.TestCase):
             root = Path(folder) / "app"
             source = Path(folder) / "manager"
             source.mkdir()
-            with patch("cpa_mac.backends.software.stop_directory_processes", return_value=[7]) as stop, \
+            from contextlib import nullcontext
+            lock = patch.object(software, "file_lock", return_value=nullcontext()) if os.name == "nt" else nullcontext()
+            with lock, patch("cpa_mac.backends.software.stop_directory_processes", return_value=[7]) as stop, \
                  patch.object(github, "download_verified", side_effect=download):
                 software.install_portable(
                     {"repository": "a/b", "tag": "v1", "assets": []},
@@ -675,7 +677,8 @@ class StopBeforeInstallTests(unittest.TestCase):
             (content / "tool").chmod(0o755)
             software._copy_tree(content, root, ["config"])
             self.assertEqual(secret_cfg.read_text(encoding="utf-8"), "keep-me")
-            self.assertEqual(secret_cfg.stat().st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(secret_cfg.stat().st_mode & 0o777, 0o600)
             self.assertEqual((root / "tool").read_bytes(), b"#!/bin/sh\n")
 
     def test_archive_extract_rejects_forged_zip_bomb_actual_size(self):
@@ -692,7 +695,7 @@ class StopBeforeInstallTests(unittest.TestCase):
     def test_open_in_terminal_quotes_spaces_and_uses_argv(self):
         from cpa_mac.core import macos
         with tempfile.TemporaryDirectory() as folder:
-            spaced = Path(folder) / 'dir with "quotes" & space'
+            spaced = Path(folder) / ("dir with 'quotes' & space" if os.name == "nt" else 'dir with "quotes" & space')
             spaced.mkdir()
             with patch("cpa_mac.core.macos.subprocess.run", return_value=MagicMock(returncode=0)) as run:
                 self.assertTrue(macos.open_in_terminal(spaced, "echo hi"))

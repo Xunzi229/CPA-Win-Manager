@@ -47,7 +47,15 @@ foreach ($layer in @('Core', 'Infrastructure', 'Services', 'UI\ViewModels')) {
     Write-Host "[PASS] Layer boundary: $layer"
 }
 
+$mainWindow = Join-Path $srcDir 'UI\MainWindow.cs'
+$withoutShell = @($srcFiles | Where-Object { $_ -ne $mainWindow })
+& $csc @cscArgs /target:library "/out:$layerCheck" @withoutShell
+if ($LASTEXITCODE -ne 0) { throw 'UI must compile without MainWindow.' }
+Write-Host '[PASS] Layer boundary: UI without MainWindow'
+
 $srcFiles += (Join-Path $PSScriptRoot 'tests\CpaManagerTests.cs')
+$srcFiles += (Join-Path $PSScriptRoot 'tests\ViewModelTests.cs')
+$srcFiles += (Join-Path $PSScriptRoot 'tests\NavigationTests.cs')
 & $csc @cscArgs /target:exe "/out:$testExe" @srcFiles
 if ($LASTEXITCODE -ne 0) { throw 'Failed to compile C# test suite.' }
 

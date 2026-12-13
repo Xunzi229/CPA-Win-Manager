@@ -14,7 +14,7 @@ namespace CpaManager
     public sealed class SoftwareLibraryWindow : Window
     {
         private readonly OperationLog _log;
-        private readonly Func<CatalogEntry, Window, bool> _addFunc;
+        private readonly Func<CatalogEntry, bool> _addFunc;
         private readonly Func<string, bool> _containsFunc;
         private readonly Func<bool> _allowedFunc;
         private readonly Func<NetworkRoute> _routeProvider;
@@ -41,15 +41,15 @@ namespace CpaManager
         private readonly ObservableCollection<SoftwareTableRow> _rows = new ObservableCollection<SoftwareTableRow>();
         private readonly DataGrid _grid;
 
-        public SoftwareLibraryWindow(
-            MainWindow owner,
-            Func<CatalogEntry, Window, bool> addFunc,
+        internal SoftwareLibraryWindow(
+            Window owner, OperationLog log,
+            Func<CatalogEntry, bool> addFunc,
             Func<string, bool> containsFunc,
             Func<bool> allowedFunc,
             Func<NetworkRoute> routeProvider,
             bool portable)
         {
-            _log = owner.Log.ForSource("软件库");
+            _log = log.ForSource("软件库");
             _addFunc = addFunc;
             _containsFunc = containsFunc;
             _allowedFunc = allowedFunc;
@@ -472,7 +472,7 @@ namespace CpaManager
             CatalogEntry entry;
             if (!_byId.TryGetValue(id, out entry)) return;
             if (!Addable(entry) || _containsFunc(entry.Repository)) return;
-            if (_addFunc(entry, this))
+            if (_addFunc(entry))
             {
                 Populate();
                 _statusText.Text = entry.Name + "已添加到" + _targetName + "列表，点击检查获取附件。";

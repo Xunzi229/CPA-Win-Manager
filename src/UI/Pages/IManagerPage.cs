@@ -16,6 +16,7 @@ namespace CpaManager
         bool Persist(bool quiet);
         void TogglePause();
         void RequestStop();
+        void SetActive(bool active);
         void DisposeResources();
     }
 }

@@ -125,7 +125,7 @@ namespace CpaManager
 
         private void StartBackupCleanup(Action<Action<double?, string>, DownloadControl> task)
         {
-            if (Busy || PendingDownloads || _app.ManagerBusy || _app.IsClosing)
+            if (Busy || PendingDownloads || _runtime.Blocked)
             {
                 SetStatus("请等待当前操作完成。");
                 return;
@@ -153,7 +153,7 @@ namespace CpaManager
 
         private void Check(bool allRows)
         {
-            if (Busy || _app.ManagerBusy || _app.IsClosing)
+            if (Busy || _runtime.Blocked)
             {
                 SetStatus("请等待当前操作完成。");
                 return;
@@ -207,11 +207,11 @@ namespace CpaManager
                 "{0} · {1}\n附件：{2}\n大小：{3}\n目录：{4}\n\n仅覆盖安装包内同名文件，包外文件不删除。安装前会关闭本次更新文件对应的程序；额外保留路径不会覆盖。与同目录其他软件已登记的文件冲突时会停止安装。",
                 JsonUtil.GetString(_profile, "name", ""), JsonUtil.GetString(_release, "tag", ""),
                 JsonUtil.GetString(asset, "name", ""), DownloadEngine.SizeText(JsonUtil.GetLong(asset, "size")), target);
-            if (!PromptHelper.Confirm(_app, "确认安装", confirmMsg, false)) return;
+            if (!_windows.Confirm("确认安装", confirmMsg, false)) return;
             if (!Persist(false)) return;
 
             string id = JsonUtil.GetString(_profile, "id", "");
-            if (RowPending(id) || _app.ManagerBusy || _app.IsClosing)
+            if (RowPending(id) || _runtime.Blocked)
             {
                 SetStatus("该软件已有检查或下载任务。");
                 return;
@@ -269,6 +269,11 @@ namespace CpaManager
 
         public void DisposeResources()
         {
+            _settings.TableRowHeightChanged -= _grid.SetRowHeight;
+            _settings.PreferencesChanged -= OnPreferencesChanged;
+            _tasks.RowChanged -= OnRowChanged;
+            _tasks.CatalogReady -= ApplyCatalog;
+            _tasks.Installed -= OnInstalled;
             _autoSave.Stop();
             _events.Dispose();
             _tasks.EndCleanup();

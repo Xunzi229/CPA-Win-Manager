@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -10,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 
-use crate::state::{save_config, ActiveJob, AppState, JobQueue, SavedConfig};
+use crate::state::{commit_config, ActiveJob, AppState, JobQueue, SavedConfig};
 
 static NEXT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -21,23 +20,15 @@ pub struct PersistentWorker {
     diagnostics: tokio::task::JoinHandle<String>,
 }
 
-impl Drop for PersistentWorker {
-    fn drop(&mut self) {
-        self.diagnostics.abort();
-        let _ = self.child.start_kill();
+pub async fn shutdown_persistent_worker(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let worker = state.persistent_worker.lock().await.take();
+    if let Some(PersistentWorker { mut child, stdin, stdout, diagnostics }) = worker {
+        drop(stdin);
+        drop(stdout);
+        if let Err(error) = child.wait().await { eprintln!("[退出] {error}"); }
+        let _ = diagnostics.await;
     }
-}
-
-pub fn shutdown_persistent_worker(app: &AppHandle) {
-    let worker = {
-        let state = app.state::<AppState>();
-        let mut guard = match state.persistent_worker.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
-        };
-        guard.take()
-    };
-    drop(worker);
 }
 
 fn worker_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -68,7 +59,7 @@ pub fn request(app: &AppHandle, cfg: &SavedConfig, scope: &str, action: &str, bo
             .unwrap_or_else(|| PathBuf::from("."))
     };
     let _ = app;
-    json!({"config": cfg, "scope": scope, "action": action, "body": body, "source_root": source})
+    json!({"config": cfg, "generation":cfg.generation, "scope": scope, "action": action, "body": body, "source_root": source})
 }
 
 fn normalize_cmp_path(raw: &str) -> String {
@@ -129,17 +120,30 @@ fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
     Ok(())
 }
 
-async fn handle_worker_event(app: &AppHandle, event: &Value, job_id: Option<&str>) -> Result<(), String> {
+async fn handle_worker_event(app: &AppHandle, request: &Value, event: &Value, job_id: Option<&str>) -> Result<(), String> {
     let state = app.state::<AppState>();
     if matches!(event["type"].as_str(), Some("record" | "project" | "download" | "done")) {
         let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
-        apply_event(&mut cfg, event)?;
-        save_config(&cfg);
+        let mut draft = cfg.clone();
+        if request["generation"] != cfg.generation && matches!(event["type"].as_str(), Some("record" | "project")) {
+            let mut local_event = event.clone();
+            if let Some(fields) = local_event["value"].as_object_mut() {
+                fields.retain(|key, _| matches!(key.as_str(), "local" | "installed" | "service" | "is_running" | "installed_version"));
+            }
+            apply_event(&mut draft, &local_event)?;
+        } else {
+            apply_event(&mut draft, event)?;
+        }
+        commit_config(&mut cfg, draft)?;
     }
-    if matches!(event["type"].as_str(), Some("progress" | "check_finished" | "transfer")) {
+    if matches!(event["type"].as_str(), Some("progress" | "check_finished" | "transfer" | "commit")) {
         if let Some(id) = job_id {
             let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
             if let Some(job) = jobs.get_mut(id).filter(|job| !job.done) {
+                if event["type"] == "commit" {
+                    job.committing = event["active"].as_bool().unwrap_or(false);
+                    job.paused = false;
+                }
                 if event["type"] == "transfer" {
                     job.transfer = serde_json::from_value(event["transfer"].clone()).map_err(|e| e.to_string())?;
                 }
@@ -152,9 +156,26 @@ async fn handle_worker_event(app: &AppHandle, event: &Value, job_id: Option<&str
     Ok(())
 }
 
+fn worker_result(event: &Value) -> Result<Value, String> {
+    if let Some(message) = event["error"].as_str() {
+        let category = event["category"].as_str().unwrap_or("操作");
+        return Err(format!("[{category}] {message}"));
+    }
+    Ok(event["result"].clone())
+}
+
 async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Value, String> {
+    let id = job_id.ok_or("缺少任务标识。")?;
+    let state = app.state::<AppState>();
+    let notify = {
+        let jobs = state.job.lock().map_err(|error| error.to_string())?;
+        let job = jobs.get(id).ok_or("任务不存在。")?;
+        if job.cancelled.load(Ordering::SeqCst) { return Err("任务已取消。".into()); }
+        job.control_changed.clone()
+    };
+    let updating = request["action"] == "install_manager";
     let mut child = tokio::process::Command::new(worker_path(app)?)
-        .kill_on_drop(true)
+        .kill_on_drop(!updating)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|error| format!("启动原生业务组件失败：{error}"))?;
     let mut input = child.stdin.take().ok_or("无法连接业务组件。")?;
@@ -186,89 +207,54 @@ async fn run(app: &AppHandle, request: Value, job_id: Option<&str>) -> Result<Va
         }
     };
     let mut lines = BufReader::new(stdout).lines();
-    let (cancel_flag, cancel_notify) = if let Some(id) = job_id {
-        let state = app.state::<AppState>();
-        let jobs = state.job.lock().map_err(|error| error.to_string())?;
-        jobs.get(id)
-            .map(|job| (Some(job.cancelled.clone()), Some(job.cancel_notify.clone())))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
     let mut result = None;
-    let mut cancel_sent = false;
-    let mut cancel_deadline: Option<tokio::time::Instant> = None;
-
-    if cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        let _ = input.write_all(b"cancel\n").await;
-        cancel_sent = true;
-        cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
-    }
-
+    let mut failure = None;
     loop {
-        let notify = cancel_notify.as_ref();
         tokio::select! {
             line = lines.next_line() => {
                 let line = match line {
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(error) => {
-                        diagnostics.abort();
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        return Err(error.to_string());
+                        failure.get_or_insert(error.to_string());
+                        break;
                     }
                 };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Err(error) = handle_worker_event(app, &event, job_id).await {
-                    diagnostics.abort();
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(error);
+                let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+                if let Err(error) = handle_worker_event(app, &request, &event, job_id).await {
+                    if failure.is_none() {
+                        failure = Some(error);
+                        let _ = input.write_all(b"cancel\n").await;
+                    }
                 }
                 if event["type"] == "done" {
-                    result = Some(if let Some(error) = event["error"].as_str() { Err(error.into()) } else { Ok(event["result"].clone()) });
+                    result = Some(worker_result(&event));
                     break;
                 }
             }
-            _ = async {
-                if let Some(n) = notify {
-                    n.notified().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if !cancel_sent && notify.is_some() => {
-                if cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                    let _ = input.write_all(b"cancel\n").await;
-                    let _ = input.flush().await;
-                    cancel_sent = true;
-                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
-                }
-            }
-            _ = async {
-                if let Some(deadline) = cancel_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if cancel_sent && cancel_deadline.is_some() => {
-                let _ = child.kill().await;
-                if result.is_none() {
-                    result = Some(Err("任务已取消。".into()));
-                }
-                break;
+            _ = notify.notified() => {
+                let command = {
+                    let jobs = state.job.lock().map_err(|error| error.to_string())?;
+                    let job = jobs.get(id).ok_or("任务不存在。")?;
+                    if job.cancelled.load(Ordering::SeqCst) || failure.is_some() {
+                        "cancel\n"
+                    } else if job.paused { "pause\n" } else { "resume\n" }
+                };
+                let _ = input.write_all(command.as_bytes()).await;
+                let _ = input.flush().await;
             }
         }
     }
+    drop(lines);
     drop(input);
+    if updating && result.as_ref().is_some_and(|value| matches!(value, Ok(data) if data["restart"] == true)) {
+        return Ok(json!({"restart": true}));
+    }
     let status = child.wait().await.map_err(|error| error.to_string())?;
     let diagnostic = diagnostics.await.unwrap_or_default();
+    if let Some(error) = failure { return Err(error); }
     if let Some(outcome) = result {
+        if updating && outcome.is_ok() { return Err("管理器更新未完成重启交接。".into()); }
         return outcome;
     }
     if !status.success() { return Err(format!("业务组件异常退出：{status} {diagnostic}")); }
@@ -301,6 +287,7 @@ async fn spawn_persistent_worker(app: &AppHandle) -> Result<PersistentWorker, St
 }
 
 async fn call_persistent_once(app: &AppHandle, worker: &mut PersistentWorker, request: &Value) -> Result<Value, String> {
+    let mut failure = None;
     let payload = format!("{request}\n");
     worker.stdin.write_all(payload.as_bytes()).await.map_err(|e| e.to_string())?;
     worker.stdin.flush().await.map_err(|e| e.to_string())?;
@@ -314,19 +301,24 @@ async fn call_persistent_once(app: &AppHandle, worker: &mut PersistentWorker, re
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        handle_worker_event(app, &event, None).await?;
+        if let Err(error) = handle_worker_event(app, request, &event, None).await {
+            failure.get_or_insert(error);
+        }
         if event["type"] == "done" {
-            return if let Some(error) = event["error"].as_str() {
-                Err(error.into())
-            } else {
-                Ok(event["result"].clone())
-            };
+            if let Some(error) = failure { return Err(error); }
+            return worker_result(&event);
         }
     }
 }
 
 pub async fn call(app: &AppHandle, request: Value) -> Result<Value, String> {
     let state = app.state::<AppState>();
+    let _activity = state.lifecycle.enter()?;
+    let mutating = matches!(request["action"].as_str(), Some("select_release" | "clean_downloads"
+        | "clear_backups" | "uninstall" | "save_key" | "reset_key" | "open_config"));
+    let _file_operation = if mutating {
+        Some(state.file_operation.try_lock().map_err(|_| "请等待文件操作完成。")?)
+    } else { None };
     let mut guard = state.persistent_worker.lock().await;
     for attempt in 0..2 {
         if guard.is_none() {
@@ -339,7 +331,7 @@ pub async fn call(app: &AppHandle, request: Value) -> Result<Value, String> {
                 let worker_dead = guard.as_mut().and_then(|w| w.child.try_wait().ok().flatten()).is_some()
                     || err.contains("连接已关闭")
                     || err.contains("Broken pipe");
-                if worker_dead && attempt == 0 {
+                if worker_dead && attempt == 0 && !mutating {
                     *guard = None;
                     continue;
                 }
@@ -354,45 +346,39 @@ pub async fn call(app: &AppHandle, request: Value) -> Result<Value, String> {
 }
 
 pub(crate) fn enqueue_job(jobs: &mut JobQueue, identity: String, request: Value) -> Result<Option<Value>, String> {
-    let is_check = request["action"].as_str() == Some("check");
-    if jobs.has_unfinished() {
-        if !is_check {
-            return Err("已有任务正在执行，请等待完成或取消。".into());
-        }
-        jobs.items.push_back(ActiveJob {
-            id: identity,
-            done: false,
-            queued: true,
-            error: String::new(),
-            progress: 0,
-            transfer: None,
-            lines: vec!["已加入检查队列，等待当前任务完成…".into()],
-            checked_ids: Vec::new(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-            request: Some(request),
-        });
-        return Ok(None);
+    if jobs.stopping { return Err("管理器正在退出。".into()); }
+    let queued = jobs.has_unfinished();
+    if queued && request["action"] != "check" {
+        return Err("已有任务正在执行，请等待完成或取消。".into());
     }
+    let page = request["mode"].as_str().or_else(|| request["key"].as_str()).unwrap_or("manager").to_owned();
+    let mut payload = Some(request);
     jobs.items.push_back(ActiveJob {
         id: identity,
+        page,
+        paused: false,
+        committing: false,
         done: false,
-        queued: false,
+        queued,
         error: String::new(),
         progress: 0,
         transfer: None,
-        lines: vec!["任务已开始。".into()],
+        lines: vec![if queued { "已加入检查队列，等待当前任务完成…" } else { "任务已开始。" }.into()],
         checked_ids: Vec::new(),
+        line_offset: 0,
         cancelled: Arc::new(AtomicBool::new(false)),
-        cancel_notify: Arc::new(Notify::new()),
-        request: None,
+        control_changed: Arc::new(Notify::new()),
+        request: if queued { payload.take() } else { None },
     });
-    Ok(Some(request))
+    Ok(payload)
 }
 
 pub(crate) fn finish_and_take_next(jobs: &mut JobQueue, identity: &str, result: Result<(), String>) -> Option<(String, Value)> {
     if let Some(job) = jobs.get_mut(identity) {
         job.done = true;
+        job.paused = false;
+        job.committing = false;
+        job.transfer = None;
         job.queued = false;
         job.request = None;
         if let Err(error) = result {
@@ -426,26 +412,42 @@ pub(crate) fn finish_and_take_next(jobs: &mut JobQueue, identity: &str, result: 
 }
 
 pub fn start(app: AppHandle, request: Value) -> Result<Value, String> {
+    let manager_update = request["action"] == "install_manager";
+    let state = app.state::<AppState>();
+    let activity = if manager_update {
+        (None, Some(state.lifecycle.exclusive()?))
+    } else {
+        (Some(state.lifecycle.enter()?), None)
+    };
     worker_path(&app)?;
     let seq = NEXT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
     let identity = format!("{}-{seq}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
-    let immediate = {
-        let state = app.state::<AppState>();
+    let (immediate, file_operation) = {
         let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
-        enqueue_job(&mut jobs, identity.clone(), request)?
+        let file_operation = if jobs.has_unfinished() {
+            None
+        } else {
+            Some(state.file_operation.clone().try_lock_owned().map_err(|_| "请等待文件操作完成。")?)
+        };
+        (enqueue_job(&mut jobs, identity.clone(), request)?, file_operation)
     };
     let queued = immediate.is_none();
     let response = json!({"job_id": identity, "queued": queued});
     let Some(mut current_request) = immediate else { return Ok(response); };
     let mut current_id = identity;
     tauri::async_runtime::spawn(async move {
+        let _activity = activity;
+        let _file_operation = file_operation;
         loop {
             let outcome = run(&app, current_request, Some(&current_id)).await.map(|_| ());
+            let restart = manager_update && outcome.is_ok();
             let state = app.state::<AppState>();
             let next = state.job.lock().ok().and_then(|mut jobs| finish_and_take_next(&mut jobs, &current_id, outcome));
+            if restart { crate::lifecycle::restart_ready(&app).await; break; }
             let Some((next_id, mut next_request)) = next else { break };
             if let Ok(cfg) = state.config.lock() {
                 if let Ok(cfg_value) = serde_json::to_value(&*cfg) {
+                    next_request["generation"] = json!(cfg.generation);
                     next_request["config"] = cfg_value;
                 }
             }
@@ -547,6 +549,34 @@ mod tests {
     }
 
     #[test]
+    fn controls_target_only_one_job_and_respect_commit() {
+        let mut jobs = JobQueue::default();
+        enqueue_job(&mut jobs, "a".into(), json!({"action":"install","mode":"portable"})).unwrap();
+        enqueue_job(&mut jobs, "b".into(), json!({"action":"check","key":"plus"})).unwrap();
+        assert!(jobs.set_paused("a", true).is_err());
+        jobs.get_mut("a").unwrap().transfer = Some(crate::state::RowTransfer {
+            id: "row".into(), mode: "portable".into(), received: 100, total: 200
+        });
+        jobs.set_paused("a", true).unwrap();
+        assert!(jobs.get("a").unwrap().snapshot().paused);
+        jobs.cancel(Some("b"));
+        assert!(jobs.get("b").unwrap().done);
+        assert!(!jobs.get("a").unwrap().snapshot().cancelling);
+        jobs.set_paused("a", false).unwrap();
+        jobs.get_mut("a").unwrap().committing = true;
+        assert!(jobs.set_paused("a", true).is_err());
+        jobs.stopping = true;
+        jobs.cancel_all();
+        let count = jobs.get("a").unwrap().lines.len();
+        jobs.cancel_all();
+        assert_eq!(jobs.get("a").unwrap().lines.len(), count);
+        assert!(jobs.has_unfinished());
+        assert!(enqueue_job(&mut jobs, "c".into(), json!({"action":"check"})).is_err());
+        finish_and_take_next(&mut jobs, "a", Ok(()));
+        assert!(!jobs.has_unfinished());
+    }
+
+    #[test]
     fn project_events_match_trailing_slash_and_tilde() {
         let mut cfg = SavedConfig::default();
         let dir = format!("{}/", crate::state::expand_tilde(&cfg.cli_directory).to_string_lossy());
@@ -560,7 +590,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let cfg_file = dir.join("tauri_state.json");
         std::fs::write(&cfg_file, "{broken json").unwrap();
-        let loaded = crate::state::load_config_from(&cfg_file);
+        let loaded = crate::state::load_config_from(&cfg_file).unwrap();
         assert!(loaded.portable.is_empty());
         let has_backup = std::fs::read_dir(&dir)
             .unwrap()

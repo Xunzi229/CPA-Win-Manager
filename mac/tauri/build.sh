@@ -39,7 +39,9 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 echo "==> 检测到 Cargo: $(cargo --version)"
 
-node --check "$SCRIPT_DIR/../cpa_mac/ui/web/app.js"
+for script in "$SCRIPT_DIR"/../cpa_mac/ui/web/*.js; do
+    node --check "$script"
+done
 node --test "$SCRIPT_DIR/../tests/test_mac_frontend.cjs"
 PYTHON="$SCRIPT_DIR/../.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then

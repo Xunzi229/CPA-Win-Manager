@@ -28,7 +28,9 @@ namespace CpaManager
             public bool AnyBackup;
         }
 
-        private readonly MainWindow _app;
+        private readonly IWindowInteractions _windows;
+        private readonly IPageRuntime _runtime;
+        private readonly ManagerSettings _settings;
         private readonly OperationLog _log;
         private readonly string _root;
         private readonly PortableTasksViewModel _tasks;
@@ -66,7 +68,6 @@ namespace CpaManager
         private bool _preserveEditing;
         private bool _suppressAssetChanged;
         private int _generation;
-        private SoftwareLibraryWindow _libraryWindow;
 
         public string PageKey { get { return _tasks.PageKey; } }
         public bool Busy { get { return _tasks.Cleaning; } }
@@ -95,13 +96,15 @@ namespace CpaManager
             SetWidgetStates();
         }
 
-        internal PortablePage(MainWindow app, string root, PortableTasksViewModel tasks)
+        internal PortablePage(IWindowInteractions windows, IPageRuntime runtime, ManagerSettings settings, PortableTasksViewModel tasks)
         {
-            _app = app;
+            _windows = windows;
+            _runtime = runtime;
+            _settings = settings;
             _tasks = tasks;
             _log = tasks.Log;
-            _events = new TaskEventQueue<PageEvent>(app.PostTaskEvents, HandlePageEvent);
-            _root = root;
+            _events = new TaskEventQueue<PageEvent>(runtime.PostTaskEvents, HandlePageEvent);
+            _root = settings.Root;
 
             AppConfig.EnsureIds(_tasks.Profiles);
             for (int i = 0; i < _tasks.Profiles.Count; i++)
@@ -122,13 +125,9 @@ namespace CpaManager
             }
             _savedProfilesSnapshot = CloneProfiles(_tasks.Profiles);
 
-            _autoSave = new ProfileAutoSave(() => Busy || _app.ManagerBusy, () => Persist(true));
+            _autoSave = new ProfileAutoSave(() => Busy || _runtime.Blocked, () => Persist(true));
 
             _rootPanel = new StackPanel { Margin = new Thickness(16, 12, 16, 6) };
-            _rootPanel.IsVisibleChanged += delegate(object s, DependencyPropertyChangedEventArgs e)
-            {
-                if (e.NewValue is bool && (bool)e.NewValue) RefreshClearAllButton();
-            };
 
             // Toolbar
             Grid toolbar = new Grid { Margin = new Thickness(0, 0, 0, 10) };
@@ -200,9 +199,9 @@ namespace CpaManager
 
             _grid = new FrozenActionGrid(
                 cols, acts,
-                app.TableHeightPortable, app.TableRowHeight,
+                settings.TableHeightPortable, settings.TableRowHeight,
                 RunRowAction,
-                delegate { return !Busy && !_app.ManagerBusy && !_app.IsClosing; },
+                delegate { return !Busy && !_runtime.Blocked; },
                 delegate { return true; },
                 delegate(string row, string action) { return action == "open" || !RowPending(row); },
                 ActionMuted,
@@ -223,12 +222,14 @@ namespace CpaManager
 
             _resizer = new TableResizerControl(
                 _grid,
-                delegate(int h) { _app.SetTableHeight("portable", h); },
-                delegate(int rh, bool p) { _app.SetTableRowHeight(rh, p); },
-                delegate { return _app.TableRowHeight; },
+                rows => _settings.SetTableHeight(true, rows, _log),
+                (height, persist) => _settings.SetTableRowHeight(height, persist, _log),
+                delegate { return _settings.TableRowHeight; },
                 AppConfig.DefaultPortableRows);
             _resizer.Margin = new Thickness(0, 2, 0, 6);
             _rootPanel.Children.Add(_resizer);
+            _settings.TableRowHeightChanged += _grid.SetRowHeight;
+            _settings.PreferencesChanged += OnPreferencesChanged;
 
             // Editor fields
             _repoEntry = AddLabeledEntry("GitHub 地址：",
@@ -282,12 +283,8 @@ namespace CpaManager
                 Margin = new Thickness(0, 0, 0, 8)
             };
             restartAdmin.Click += delegate { RestartAsAdmin(); };
-            _rootPanel.Children.Add(new SoftwareTaskPanel(tasks, 8, restartAdmin));
-            tasks.RowChanged += delegate(string rowId)
-            {
-                _grid.RefreshRowActionsById(rowId);
-                SetWidgetStates();
-            };
+            _rootPanel.Children.Add(new TaskProgressPanel(tasks, 8, restartAdmin));
+            tasks.RowChanged += OnRowChanged;
             tasks.CatalogReady += ApplyCatalog;
             tasks.Installed += OnInstalled;
 
@@ -295,6 +292,22 @@ namespace CpaManager
             RefreshBackupCacheAsync();
             _log.Info("管理页面已就绪。");
             _loadingProfile = false;
+        }
+
+        private void OnPreferencesChanged(bool prereleaseChanged)
+        {
+            if (prereleaseChanged) ResetRemoteVersions();
+        }
+
+        public void SetActive(bool active)
+        {
+            if (active) RefreshClearAllButton();
+        }
+
+        private void OnRowChanged(string rowId)
+        {
+            _grid.RefreshRowActionsById(rowId);
+            SetWidgetStates();
         }
 
         private TextBox AddLabeledEntry(string label, string hint, string key)

@@ -64,6 +64,7 @@
     <div class="log-header">
       <span class="log-title">运行日志</span>
       <span id="status-text" class="status-tip"></span>
+      <button id="pause" type="button" class="btn-default btn-xs hidden">暂停</button>
       <button id="cancel" type="button" class="btn-danger btn-xs hidden">取消</button>
       <button id="clear-log-btn" type="button" class="btn-default btn-xs">清空日志</button>
     </div>
@@ -171,6 +172,7 @@
       </div>
       <div class="modal-footer">
         <span class="auto-saved-text" id="auto-save-indicator">已自动保存</span>
+        <button type="button" id="settings-revert" class="btn-default hidden">撤销未保存的修改</button>
         <button type="button" id="settings-done-btn" class="btn-primary">完成</button>
       </div>
     </div>
@@ -308,6 +310,17 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </main>
 
+<script src="/state.js"></script>
+<script src="/bridge.js"></script>
+<script src="/interactions.js"></script>
+<script src="/diagnostics.js"></script>
+<script src="/panels.js"></script>
+<script src="/releases.js"></script>
+<script src="/tasks.js"></script>
+<script src="/navigation.js"></script>
+<script src="/projects.js"></script>
+<script src="/settings.js"></script>
+<script src="/lifecycle.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

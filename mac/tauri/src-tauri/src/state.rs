@@ -88,9 +88,14 @@ pub struct JobSnapshot {
     pub progress: u32,
     pub transfer: Option<RowTransfer>,
     pub lines: Vec<String>,
+    pub line_offset: usize,
     pub checked_ids: Vec<String>,
     #[serde(default)]
     pub queued: bool,
+    pub page: String,
+    pub paused: bool,
+    pub committing: bool,
+    pub cancelling: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,8 +120,10 @@ pub struct FullState {
     pub job: Option<JobSnapshot>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedConfig {
+    #[serde(skip)]
+    pub generation: u64,
     pub proxy_enabled: bool,
     pub proxy: String,
     #[serde(default)]
@@ -158,6 +165,7 @@ impl Default for SavedConfig {
         let apps = home.join("Applications");
         let downloads = home.join("Downloads");
         Self {
+            generation: 0,
             proxy_enabled: false,
             proxy: "http://127.0.0.1:7890".to_string(),
             github_mirror: String::new(),
@@ -188,9 +196,13 @@ pub struct ActiveJob {
     pub progress: u32,
     pub transfer: Option<RowTransfer>,
     pub lines: Vec<String>,
+    pub line_offset: usize,
     pub checked_ids: Vec<String>,
     pub cancelled: Arc<AtomicBool>,
-    pub cancel_notify: Arc<Notify>,
+    pub control_changed: Arc<Notify>,
+    pub page: String,
+    pub paused: bool,
+    pub committing: bool,
     pub request: Option<serde_json::Value>,
 }
 
@@ -200,6 +212,7 @@ impl ActiveJob {
         if self.lines.len() > MAX_JOB_LINES {
             let excess = self.lines.len() - MAX_JOB_LINES;
             self.lines.drain(..excess);
+            self.line_offset += excess;
         }
     }
 
@@ -211,14 +224,20 @@ impl ActiveJob {
             progress: self.progress,
             transfer: self.transfer.clone(),
             lines: self.lines.clone(),
+            line_offset: self.line_offset,
             checked_ids: self.checked_ids.clone(),
             queued: self.queued,
+            page: self.page.clone(),
+            paused: self.paused,
+            committing: self.committing,
+            cancelling: self.cancelled.load(Ordering::SeqCst),
         }
     }
 }
 
 #[derive(Default)]
 pub struct JobQueue {
+    pub stopping: bool,
     pub items: VecDeque<ActiveJob>,
 }
 
@@ -242,10 +261,24 @@ impl JobQueue {
         self.items.iter_mut().find(|job| job.id == id)
     }
 
-    pub fn cancel_all(&mut self) {
-        for job in self.items.iter_mut().filter(|job| !job.done) {
-            job.cancelled.store(true, Ordering::SeqCst);
-            job.cancel_notify.notify_waiters();
+    pub fn set_paused(&mut self, id: &str, paused: bool) -> Result<(), String> {
+        let job = self.get_mut(id).ok_or("任务不存在。")?;
+        if job.done || job.queued || job.committing || job.cancelled.load(Ordering::SeqCst)
+            || (paused && job.transfer.is_none()) {
+            return Err("当前任务不支持暂停。".into());
+        }
+        job.paused = paused;
+        job.control_changed.notify_one();
+        Ok(())
+    }
+
+    pub fn cancel_all(&mut self) { self.cancel(None); }
+
+    pub fn cancel(&mut self, id: Option<&str>) {
+        for job in self.items.iter_mut().filter(|job| !job.done && id.is_none_or(|id| id == job.id)) {
+            if job.cancelled.swap(true, Ordering::SeqCst) { continue; }
+            job.paused = false;
+            job.control_changed.notify_one();
             if job.queued {
                 job.done = true;
                 job.queued = false;
@@ -267,21 +300,25 @@ impl JobQueue {
 }
 
 pub struct AppState {
+    pub lifecycle: crate::lifecycle::Lifecycle,
     pub config: Mutex<SavedConfig>,
     pub job: Mutex<JobQueue>,
+    pub file_operation: Arc<tokio::sync::Mutex<()>>,
     pub installed_apps_cache: Mutex<Option<(Instant, Vec<crate::installed_apps::InstalledApp>)>>,
     pub persistent_worker: tokio::sync::Mutex<Option<crate::native_tasks::PersistentWorker>>,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        let config = load_config();
-        Self {
+impl AppState {
+    pub fn load() -> Result<Self, String> {
+        let config = load_config_from(&config_path())?;
+        Ok(Self {
+            lifecycle: Default::default(),
             config: Mutex::new(config),
             job: Mutex::new(JobQueue::default()),
+            file_operation: Default::default(),
             installed_apps_cache: Mutex::new(None),
             persistent_worker: tokio::sync::Mutex::new(None),
-        }
+        })
     }
 }
 
@@ -294,8 +331,13 @@ pub fn config_path() -> PathBuf {
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn load_config_from(path: &std::path::Path) -> SavedConfig {
-    if let Ok(content) = std::fs::read_to_string(path) {
+pub fn load_config_from(path: &std::path::Path) -> Result<SavedConfig, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("读取配置失败：{error}")),
+    };
+    if let Some(content) = content {
         if let Ok(mut cfg) = serde_json::from_str::<SavedConfig>(&content) {
             let mut changed = false;
             for record in &mut cfg.packages {
@@ -310,64 +352,108 @@ pub fn load_config_from(path: &std::path::Path) -> SavedConfig {
                 }
             }
             if changed {
-                save_config_to(path, &cfg);
+                save_config_to(path, &cfg)?;
             }
-            return cfg;
+            return Ok(cfg);
         }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let backup = path.with_file_name(format!("tauri_state.json.corrupt.{ts}"));
-        if let Err(err) = std::fs::rename(path, &backup) {
-            eprintln!("备份损坏配置文件失败: {err}");
-        }
+        std::fs::rename(path, &backup).map_err(|error| format!("备份损坏配置失败：{error}"))?;
+        eprintln!("损坏配置已备份到 {}", backup.display());
     }
-    let default_cfg = SavedConfig::default();
-    save_config_to(path, &default_cfg);
-    default_cfg
+    let cfg = SavedConfig::default();
+    save_config_to(path, &cfg)?;
+    Ok(cfg)
 }
 
-pub fn load_config() -> SavedConfig {
-    load_config_from(&config_path())
+pub fn commit_config(current: &mut SavedConfig, draft: SavedConfig) -> Result<(), String> {
+    commit_to(&config_path(), current, draft)
 }
 
-pub fn save_config_to(path: &std::path::Path, cfg: &SavedConfig) {
+fn commit_to(path: &std::path::Path, current: &mut SavedConfig, draft: SavedConfig) -> Result<(), String> {
+    if *current != draft {
+        save_config_to(path, &draft)?;
+        *current = draft;
+    }
+    Ok(())
+}
+
+fn save_config_to(path: &std::path::Path, cfg: &SavedConfig) -> Result<(), String> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            eprintln!("创建配置目录失败: {err}");
-            return;
-        }
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败：{err}"))?;
     }
-    let json = match serde_json::to_string_pretty(cfg) {
-        Ok(value) => value,
-        Err(err) => {
-            eprintln!("序列化配置失败: {err}");
-            return;
+    let json = serde_json::to_vec_pretty(cfg).map_err(|err| format!("序列化配置失败：{err}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, mut file) = loop {
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".tauri_state.{}.{seq}.tmp", std::process::id()));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("写入配置失败：{error}")),
         }
     };
-    let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".tauri_state.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(&json)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
     if let Err(err) = write_res {
-        eprintln!("写入配置失败: {err}");
         let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入配置失败：{err}"));
     }
+    Ok(())
 }
 
-pub fn save_config(cfg: &SavedConfig) {
-    save_config_to(&config_path(), cfg);
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn config_save_preserves_existing_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("cpa-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seq = CONFIG_TMP_SEQ.load(Ordering::Relaxed);
+        let existing = dir.join(format!(".tauri_state.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&existing, "preserve").unwrap();
+        let path = dir.join("settings.json");
+        save_config_to(&path, &SavedConfig::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "preserve");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_commit_preserves_memory_and_disk() {
+        let dir = std::env::temp_dir().join(format!("cpa-txn-{}", std::process::id()));
+        let file = dir.join("settings.json");
+        let mut current = load_config_from(&file).unwrap();
+        let mut draft = current.clone();
+        draft.download_workers = 12;
+        assert!(commit_to(&file.join("invalid"), &mut current, draft.clone()).is_err());
+        assert_eq!(current, load_config_from(&file).unwrap());
+        assert_ne!(current, draft);
+        commit_to(&file, &mut current, draft.clone()).unwrap();
+        assert_eq!(load_config_from(&file).unwrap(), draft);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

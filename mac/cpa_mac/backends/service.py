@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import secrets
@@ -18,9 +19,11 @@ import psutil
 import yaml
 
 from cpa_mac.backends import github
-from cpa_mac.config import already_current
+from cpa_mac.config import already_current, version_key
 from cpa_mac.core.archive import extract_archive
+from cpa_mac.core.file_transaction import FileTransaction
 from cpa_mac.core.lock import file_lock
+from cpa_mac.core.tasks import begin_commit
 from cpa_mac.core.macos import (
     check_port_listener,
     kill_port_listener,
@@ -36,7 +39,7 @@ from cpa_mac.core.macos import (
 )
 
 
-PROTECTED = {"config.yaml", "config.json", "manager-service.log", "manager-admin-key.txt", "update.lock"}
+PROTECTED = {"config.yaml", "config.json", "manager-service.log", "manager-admin-key.txt", "update.lock", ".update-backups"}
 
 
 # ==============================================================================
@@ -111,7 +114,7 @@ def get_brew_prefix() -> str:
                 return prefix
         except Exception:
             pass
-    return "/opt/homebrew" if os.uname().machine == "arm64" else "/usr/local"
+    return "/opt/homebrew" if platform.machine() == "arm64" else "/usr/local"
 
 
 def cliproxyapi_paths() -> tuple[Path, Path]:
@@ -400,18 +403,11 @@ def install_cliproxyapi_brew(report, cancel=None) -> None:
         raise ValueError("未检测到 Homebrew (brew)。macOS 下 CLIProxyAPI 依赖 Homebrew 安装与管理，请先安装 Homebrew：https://brew.sh")
     env = get_brew_env()
     report(5, "正在通过 Homebrew 安装 cliproxyapi ...")
+    begin_commit(cancel)
     cmd = [brew, "install", "cliproxyapi"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     try:
         for line in iter(proc.stdout.readline, ""):
-            if cancel and cancel.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                raise RuntimeError("任务已取消。")
             text = line.strip()
             if text:
                 report(None, text)
@@ -524,16 +520,6 @@ def control_cliproxyapi_brew(action: str, report) -> None:
     report(100, f"CLIProxyAPI 服务已{action_cn}。")
 
 
-def _write_executable(path: Path, write) -> None:
-    temporary = path.with_name("." + path.name + "-" + uuid.uuid4().hex + ".tmp")
-    try:
-        write(temporary)
-        os.chmod(temporary, 0o755)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_prerelease=False, workers=4, on_transfer=None) -> str:
     """Download the latest GitHub release and replace the Homebrew-managed cliproxyapi binary."""
     if not find_brew_executable():
@@ -552,6 +538,8 @@ def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_pr
         return release["tag"]
     asset = github.choose_project_asset(release["assets"], spec, arch)
     version = release["tag"].removeprefix("v")
+    if version_key(version) is None:
+        raise ValueError("CLIProxyAPI 发布版本无效。")
     with file_lock(bin_dir / "update.lock"):
         with tempfile.TemporaryDirectory(prefix="cpa-mac-") as temporary:
             work = Path(temporary)
@@ -562,30 +550,37 @@ def update_cliproxyapi_github(spec, proxy, arch, report, cancel=None, include_pr
             source = _payload_root(stage, spec["binary"]) / spec["binary"]
             target = bin_dir / f"cliproxyapi-{version}"
             report(85, "正在替换 Homebrew 中的 cliproxyapi：" + str(target))
-            _write_executable(target, lambda path: shutil.copy2(source, path))
-            remove_quarantine(target)
-        result = subprocess.run([str(target), *spec["version_args"]], capture_output=True, text=True, timeout=15)
-        match = re.search(spec["version_pattern"], (result.stdout or "") + "\n" + (result.stderr or ""))
-        if not match or match.group(1).removeprefix("v") != version:
-            target.unlink(missing_ok=True)
-            raise RuntimeError("新版本程序校验失败，已保留原版本。")
-        wrapper = bin_dir / "cliproxyapi"
-        if wrapper.is_file():
-            with wrapper.open("rb") as handle:
-                is_script = handle.read(2) == b"#!"
-            if not is_script:
-                os.replace(wrapper, bin_dir / "cliproxyapi-brew")
-        config = prefix / "etc" / "cliproxyapi.conf"
-        def _sh_dq(val: Path) -> str:
-            return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-        script = f'#!/bin/sh\nexec "{_sh_dq(target)}" -config "{_sh_dq(config)}" "$@"\n'
-        _write_executable(wrapper, lambda path: path.write_text(script, encoding="utf-8"))
-        _, running = cliproxyapi_service_status()
-        if running:
-            report(92, "正在重启 CLIProxyAPI 服务…")
-            control_cliproxyapi_brew("restart", report)
+            wrapper = bin_dir / "cliproxyapi"
+            config = prefix / "etc" / "cliproxyapi.conf"
+            def _sh_dq(val: Path) -> str:
+                return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+            script = f'#!/bin/sh\nexec "{_sh_dq(target)}" -config "{_sh_dq(config)}" "$@"\n'
+            launcher = work / "launcher"
+            launcher.write_text(script, encoding="utf-8")
+            launcher.chmod(0o755)
+            source.chmod(0o755)
+            with FileTransaction(bin_dir) as transaction:
+                begin_commit(cancel)
+                transaction.replace(source, target)
+                remove_quarantine(target)
+                result = subprocess.run([str(target), *spec["version_args"]], capture_output=True, text=True, timeout=15)
+                match = re.search(spec["version_pattern"], (result.stdout or "") + "\n" + (result.stderr or ""))
+                if not match or match.group(1).removeprefix("v") != version:
+                    raise RuntimeError("新版本程序校验失败，已保留原版本。")
+                if wrapper.is_symlink():
+                    raise ValueError("Homebrew 启动文件不能是符号链接。")
+                if wrapper.is_file():
+                    with wrapper.open("rb") as handle:
+                        is_script = handle.read(2) == b"#!"
+                    if not is_script:
+                        transaction.replace(wrapper, bin_dir / "cliproxyapi-brew")
+                transaction.replace(launcher, wrapper)
+                _, running = cliproxyapi_service_status()
+                if running:
+                    report(92, "正在重启 CLIProxyAPI 服务…")
+                    control_cliproxyapi_brew("restart", report)
         for old in bin_dir.glob("cliproxyapi-*"):
-            if old != target and old.name != "cliproxyapi-brew":
+            if old != target and old.is_file() and not old.is_symlink() and version_key(old.name.removeprefix("cliproxyapi-")):
                 old.unlink(missing_ok=True)
         report(100, f"CLIProxyAPI 已更新到 {release['tag']}（GitHub 发布版）。")
         return release["tag"]
@@ -663,7 +658,6 @@ def local_version(root, spec):
     match = re.search(spec["version_pattern"], (result.stdout or "") + "\n" + (result.stderr or ""))
     if not match:
         return None
-    from cpa_mac.config import version_key
     value = match.group(1 if match.lastindex else 0).strip()
     return value if version_key(value) else None
 
@@ -758,7 +752,7 @@ def _files(stage):
         if not path.is_file() or path.is_symlink() or path.name == ".DS_Store" or "__MACOSX" in path.parts:
             continue
         relative = path.relative_to(stage)
-        if relative.parts[0] in PROTECTED or relative.as_posix() in PROTECTED:
+        if relative.parts[0].casefold() in PROTECTED:
             continue
         files.append(relative)
     if not files:
@@ -772,22 +766,9 @@ def apply_payload(stage, root, spec, report):
     files = _files(content)
     root.mkdir(parents=True, exist_ok=True)
     backup = root / ".update-backups" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
-    backup.mkdir(parents=True)
-    for relative in files:
-        source = root / relative
-        if source.is_symlink() or (source.exists() and not source.resolve().is_relative_to(root.resolve())):
-            raise RuntimeError("目标文件指向安装目录之外：" + relative.as_posix())
-        if source.is_file():
-            target = backup / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-    changed = []
-    try:
+    with FileTransaction(root, backup) as transaction:
         for index, relative in enumerate(files):
-            target = root / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(content / relative, target)
-            changed.append(relative)
+            transaction.replace(content / relative, root / relative)
             report(86 + 10 * (index + 1) / len(files), "正在安装：" + relative.as_posix())
         binary = root / spec["binary"]
         if not binary.is_file():
@@ -797,15 +778,6 @@ def apply_payload(stage, root, spec, report):
         if not (root / spec["config"]).exists():
             write_default_config(root, spec)
             report(97, "首次安装配置已创建，仅监听本机。")
-    except Exception as failure:
-        for relative in reversed(changed):
-            backed = backup / relative
-            target = root / relative
-            if backed.is_file():
-                shutil.copy2(backed, target)
-            else:
-                target.unlink(missing_ok=True)
-        raise RuntimeError(f"{failure}；已尝试恢复旧文件。备份：{backup}") from failure
     return backup
 
 
@@ -900,6 +872,7 @@ def install(spec, root, proxy, arch, report, source_root, cancel=None, include_p
         github.download_verified(release, asset, archive, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
         report(75, "正在解压安装包…")
         stage = extract_archive(archive, work / "stage", asset["name"])
+        begin_commit(cancel)
         processes = running_processes(root, spec["binary"])
         stopped = stop_directory_processes(root)
         if stopped:

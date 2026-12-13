@@ -1,3 +1,5 @@
+use tauri::Manager;
+mod lifecycle;
 mod commands;
 mod github_search;
 mod installed_apps;
@@ -7,7 +9,19 @@ mod state;
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(state::AppState::default())
+        .setup(|app| {
+            use tauri_plugin_dialog::DialogExt;
+            match state::AppState::load() {
+                Ok(state) => { app.manage(state); }
+                Err(error) => {
+                    eprintln!("[配置] {error}");
+                    if let Some(window) = app.get_webview_window("main") { let _ = window.hide(); }
+                    let handle = app.handle().clone();
+                    app.dialog().message(error).title("无法加载配置").show(move |_| handle.exit(1));
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::save_settings,
@@ -19,6 +33,9 @@ pub fn run() {
             commands::software_action,
             commands::get_job,
             commands::cancel_job,
+            commands::pause_job,
+            commands::install_manager_update,
+            lifecycle::finish_close,
             commands::macos_doctor,
             commands::scan_installed_apps,
             commands::get_catalog,
@@ -28,8 +45,19 @@ pub fn run() {
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            native_tasks::shutdown_persistent_worker(app_handle);
+        let Some(state) = app_handle.try_state::<state::AppState>() else { return };
+        match event {
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. }
+                if label == "main" && !state.lifecycle.approved() => {
+                    api.prevent_close();
+                    lifecycle::request_close(app_handle);
+                }
+            tauri::RunEvent::ExitRequested { api, .. }
+                if !state.lifecycle.approved() => {
+                    api.prevent_exit();
+                    lifecycle::request_close(app_handle);
+                }
+            _ => {}
         }
     });
 }

@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.Windows.Data;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -12,7 +12,7 @@ namespace CpaManager
 {
     public sealed class SettingsWindow : Window
     {
-        private readonly MainWindow _app;
+        private readonly ManagerSettings _settings;
         private readonly OperationLog _log;
         private readonly DispatcherTimer _saveTimer;
         private readonly CheckBox _proxyEnabledCheck;
@@ -25,27 +25,23 @@ namespace CpaManager
         private readonly CheckBox _prereleaseCheck;
         private readonly Dictionary<string, CheckBox> _tabChecks = new Dictionary<string, CheckBox>(StringComparer.Ordinal);
         private readonly Dictionary<string, Border> _tabCards = new Dictionary<string, Border>(StringComparer.Ordinal);
-        private readonly TextBlock _managerStatusText;
-        private readonly ProgressBar _managerProgress;
-        private readonly Button _managerCheckBtn;
-        private readonly Button _managerInstallBtn;
         private readonly TextBlock _noticeText;
 
         private bool _initializing = true;
         private bool _closedProperly = false;
 
-        public SettingsWindow(MainWindow app)
+        internal SettingsWindow(Window owner, ManagerSettings settings, ManagerUpdateViewModel update, OperationLog log)
         {
-            _app = app;
-            _log = app.Log.ForSource("设置");
+            _settings = settings;
+            _log = log.ForSource("设置");
             Title = "设置";
-            Owner = app;
+            Owner = owner;
             ResizeMode = ResizeMode.NoResize;
             SizeToContent = SizeToContent.WidthAndHeight;
             Background = AppTheme.Brush(AppTheme.WindowBgColor);
             AppTheme.ApplyWindowRendering(this);
-            if (app.Icon != null) Icon = app.Icon;
-            DialogPositioner.CenterToOwner(this, app);
+            if (owner.Icon != null) Icon = owner.Icon;
+            DialogPositioner.CenterToOwner(this, owner);
 
             _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _saveTimer.Tick += delegate { _saveTimer.Stop(); Persist(true); };
@@ -53,10 +49,10 @@ namespace CpaManager
             StackPanel body = new StackPanel { Margin = new Thickness(20), Width = 540 };
 
             // Proxy
-            _proxyEnabledCheck = new CheckBox { Content = "启用代理", IsChecked = app.ProxyEnabled, Margin = new Thickness(0, 0, 0, 6) };
+            _proxyEnabledCheck = new CheckBox { Content = "启用代理", IsChecked = settings.ProxyEnabled, Margin = new Thickness(0, 0, 0, 6) };
             body.Children.Add(_proxyEnabledCheck);
 
-            _proxyEntry = new TextBox { Text = app.ProxyUrl };
+            _proxyEntry = new TextBox { Text = settings.ProxyUrl };
             body.Children.Add(_proxyEntry);
 
             body.Children.Add(new TextBlock
@@ -72,7 +68,7 @@ namespace CpaManager
             dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            _downloadDirEntry = new TextBox { Text = app.InstallerDownloadDirectory };
+            _downloadDirEntry = new TextBox { Text = settings.InstallerDownloadDirectory };
             Grid.SetColumn(_downloadDirEntry, 0);
             dlRow.Children.Add(_downloadDirEntry);
 
@@ -101,7 +97,7 @@ namespace CpaManager
             srcRow.Children.Add(new TextBlock { Text = "GitHub 下载源", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
 
             _sourceCombo = new ComboBox();
-            string currentMirror = app.GitHubMirror ?? "";
+            string currentMirror = settings.GitHubMirror ?? "";
             string matchedSource = "自定义反代";
             for (int i = 0; i < GitHubMirrorUtil.MirrorSources.Length; i++)
             {
@@ -120,7 +116,7 @@ namespace CpaManager
             _mirrorUseProxyCheck = new CheckBox
             {
                 Content = "镜像下载使用上方 HTTP/HTTPS 代理（默认直连）",
-                IsChecked = app.MirrorUseProxy,
+                IsChecked = settings.MirrorUseProxy,
                 Margin = new Thickness(0, 6, 0, 0)
             };
             body.Children.Add(_mirrorUseProxyCheck);
@@ -166,7 +162,7 @@ namespace CpaManager
             Button minusBtn = new Button { Content = "−", Width = 32, Padding = new Thickness(2), FontWeight = FontWeights.Bold };
             _workersEntry = new TextBox
             {
-                Text = app.DownloadWorkers.ToString(CultureInfo.InvariantCulture),
+                Text = settings.DownloadWorkers.ToString(CultureInfo.InvariantCulture),
                 Width = 48,
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 FontWeight = FontWeights.Bold,
@@ -177,7 +173,7 @@ namespace CpaManager
             Action<int> adjustWorkers = delegate(int delta)
             {
                 int val;
-                if (!int.TryParse(_workersEntry.Text, out val)) val = app.DownloadWorkers;
+                if (!int.TryParse(_workersEntry.Text, out val)) val = settings.DownloadWorkers;
                 val = Math.Max(DownloadEngine.MinWorkers, Math.Min(DownloadEngine.MaxWorkers, val + delta));
                 _workersEntry.Text = val.ToString(CultureInfo.InvariantCulture);
             };
@@ -229,7 +225,7 @@ namespace CpaManager
             for (int i = 0; i < AppConfig.TabKeys.Length; i++)
             {
                 string key = AppConfig.TabKeys[i];
-                bool isSel = app.VisibleTabs.Contains(key);
+                bool isSel = settings.VisibleTabs.Contains(key);
                 Border card = new Border
                 {
                     CornerRadius = new CornerRadius(6),
@@ -271,7 +267,7 @@ namespace CpaManager
             _prereleaseCheck = new CheckBox
             {
                 Content = "包含预发布版本 (Pre-release)",
-                IsChecked = app.IncludePrerelease,
+                IsChecked = settings.IncludePrerelease,
                 Margin = new Thickness(0, 0, 0, 4)
             };
             preContent.Children.Add(_prereleaseCheck);
@@ -286,28 +282,30 @@ namespace CpaManager
 
             // Manager update
             GroupBox updateArea = new GroupBox { Header = "管理器更新", Margin = new Thickness(0, 0, 0, 14) };
-            StackPanel updContent = new StackPanel();
-            _managerStatusText = new TextBlock { Text = app.ManagerStatusText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
-            updContent.Children.Add(_managerStatusText);
+            var updContent = new StackPanel { DataContext = update };
+            var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+            status.SetBinding(TextBlock.TextProperty, new Binding("Status"));
+            updContent.Children.Add(status);
 
-            _managerProgress = new ProgressBar { Maximum = 100, Minimum = 0, Margin = new Thickness(0, 0, 0, 8), Visibility = Visibility.Collapsed };
-            updContent.Children.Add(_managerProgress);
+            var progress = new ProgressBar { Maximum = 100, Minimum = 0, Margin = new Thickness(0, 0, 0, 8) };
+            progress.SetBinding(VisibilityProperty, new Binding("Busy") { Converter = new BooleanToVisibilityConverter() });
+            progress.SetBinding(ProgressBar.IsIndeterminateProperty, new Binding("IsIndeterminate"));
+            progress.SetBinding(ProgressBar.ValueProperty, new Binding("Percent") { Mode = BindingMode.OneWay });
+            updContent.Children.Add(progress);
 
             StackPanel updBtns = new StackPanel { Orientation = Orientation.Horizontal };
-            _managerCheckBtn = new Button { Content = "检查更新" };
-            _managerCheckBtn.Click += delegate { if (Persist(false)) app.CheckManagerUpdate(); };
-            updBtns.Children.Add(_managerCheckBtn);
+            var check = new Button { Content = "检查更新", Command = update.CheckCommand };
+            updBtns.Children.Add(check);
 
-            _managerInstallBtn = new Button { Content = "更新管理器", Margin = new Thickness(8, 0, 8, 0) };
-            AppTheme.ApplyStyle(_managerInstallBtn, "PrimaryButton");
-            _managerInstallBtn.Click += delegate { if (Persist(false)) app.InstallManagerUpdate(this); };
-            updBtns.Children.Add(_managerInstallBtn);
+            var install = new Button { Command = update.InstallCommand, Margin = new Thickness(8, 0, 8, 0) };
+            install.SetBinding(Button.ContentProperty, new Binding("InstallLabel"));
+            AppTheme.ApplyStyle(install, "PrimaryButton");
+            updBtns.Children.Add(install);
 
             Button relPageBtn = new Button { Content = "发布页面" };
             relPageBtn.Click += delegate
             {
-                string url = ManagerUpdateBackend.Repository + (app.IncludePrerelease ? "/releases" : "/releases/latest");
-                DesktopActions.Open(_log, url, "打开发布页失败");
+                DesktopActions.Open(_log, update.ReleaseUrl, "打开发布页失败");
             };
             updBtns.Children.Add(relPageBtn);
             updContent.Children.Add(updBtns);
@@ -350,7 +348,6 @@ namespace CpaManager
             _prereleaseCheck.Unchecked += delegate { OnChanged(); };
 
             _proxyEntry.IsEnabled = _proxyEnabledCheck.IsChecked == true;
-            RefreshManagerControls();
             _initializing = false;
 
             PreviewKeyDown += delegate(object s, KeyEventArgs e)
@@ -391,13 +388,13 @@ namespace CpaManager
             }
             try
             {
-                _app.SetVisibleTabs(selected);
+                _settings.SetVisibleTabs(selected);
                 _noticeText.Text = "已保存";
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.SuccessColor);
             }
             catch (Exception ex)
             {
-                _tabChecks[key].IsChecked = _app.VisibleTabs.Contains(key);
+                _tabChecks[key].IsChecked = _settings.VisibleTabs.Contains(key);
                 _noticeText.Text = _log.Report("页面设置保存失败", ex);
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.DangerColor);
             }
@@ -419,7 +416,7 @@ namespace CpaManager
             _saveTimer.Stop();
             try
             {
-                _app.SetSettings(
+                _settings.SetSettings(
                     _proxyEnabledCheck.IsChecked == true,
                     _proxyEntry.Text ?? "",
                     _downloadDirEntry.Text ?? "",
@@ -427,7 +424,7 @@ namespace CpaManager
                     _prereleaseCheck.IsChecked == true,
                     _mirrorEntry.Text ?? "",
                     _mirrorUseProxyCheck.IsChecked == true);
-                string workersText = _app.DownloadWorkers.ToString(CultureInfo.InvariantCulture);
+                string workersText = _settings.DownloadWorkers.ToString(CultureInfo.InvariantCulture);
                 if (_workersEntry.Text != workersText)
                 {
                     _initializing = true;
@@ -457,32 +454,6 @@ namespace CpaManager
             _closedProperly = true;
             Close();
             return true;
-        }
-
-        public void RefreshManagerControls()
-        {
-            _managerStatusText.Text = _app.ManagerStatusText;
-            _managerCheckBtn.IsEnabled = !_app.ManagerBusy;
-            bool available = _app.ManagerRelease != null && VersionUtil.HasUpdate(_app.ManagerVersion, _app.ManagerRelease.Tag);
-            _managerInstallBtn.IsEnabled = available && !_app.ManagerBusy;
-            _managerInstallBtn.Content = _app.ManagerBusy ? "正在更新…" : "更新管理器";
-            _managerProgress.Visibility = _app.ManagerBusy ? Visibility.Visible : Visibility.Collapsed;
-            if (_app.ManagerBusy)
-            {
-                if (!_app.ManagerProgressValue.HasValue)
-                {
-                    _managerProgress.IsIndeterminate = true;
-                }
-                else
-                {
-                    _managerProgress.IsIndeterminate = false;
-                    _managerProgress.Value = _app.ManagerProgressValue.Value;
-                }
-            }
-            else
-            {
-                _managerProgress.IsIndeterminate = false;
-            }
         }
     }
 }

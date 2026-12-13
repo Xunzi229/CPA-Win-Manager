@@ -9,7 +9,7 @@ use crate::installed_apps;
 use crate::github_search;
 use crate::native_tasks;
 use crate::state::{
-    default_visible_tabs, expand_tilde, normalize_visible_tabs, save_config, AppState, FullState, JobSnapshot,
+    default_visible_tabs, expand_tilde, normalize_visible_tabs, commit_config, AppState, FullState, JobSnapshot,
     ProjectInfo, SoftwareRecord,
 };
 
@@ -49,11 +49,13 @@ fn normalize_github_mirror(value: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<FullState, String> {
+    let _activity = state.lifecycle.enter()?;
     let apps = get_cached_installed_apps(&state, false).await?;
     let mut cfg = {
         let mut lock = state.config.lock().map_err(|e| e.to_string())?;
-        if installed_apps::refresh_records(&mut lock.packages, &apps) {
-            save_config(&lock);
+        let mut draft = lock.clone();
+        if installed_apps::refresh_records(&mut draft.packages, &apps) {
+            commit_config(&mut lock, draft)?;
         }
         lock.clone()
     };
@@ -175,7 +177,6 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
 #[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::too_many_arguments)]
 pub async fn save_settings(
-    app: tauri::AppHandle,
     state: State<'_, AppState>,
     proxy_enabled: Option<bool>,
     proxy: Option<String>,
@@ -185,10 +186,12 @@ pub async fn save_settings(
     prerelease: Option<bool>,
     download_directory: Option<String>,
     visible_tabs: Option<Vec<String>>,
-) -> Result<FullState, String> {
+) -> Result<serde_json::Value, String> {
+    let _activity = state.lifecycle.enter()?;
     let github_mirror = github_mirror.map(|value| normalize_github_mirror(&value)).transpose()?;
     {
-        let mut cfg = state.config.lock().map_err(|e| e.to_string())?;
+        let mut current = state.config.lock().map_err(|e| e.to_string())?;
+        let mut cfg = current.clone();
         if let Some(tabs) = visible_tabs {
             let tabs = normalize_visible_tabs(&tabs);
             if tabs.is_empty() { return Err("至少保留一个功能页面。".to_string()); }
@@ -199,15 +202,26 @@ pub async fn save_settings(
         if let Some(mirror) = github_mirror { cfg.github_mirror = mirror; }
         if let Some(enabled) = mirror_use_proxy { cfg.mirror_use_proxy = enabled; }
         if let Some(dw) = download_workers { cfg.download_workers = dw.clamp(1, 16); }
-        if let Some(pr) = prerelease { cfg.prerelease = pr; }
+        if let Some(pr) = prerelease.filter(|value| *value != cfg.prerelease) {
+            cfg.prerelease = pr;
+            cfg.generation += 1;
+            cfg.manager_release = None;
+            cfg.manager_last_check = 0.0;
+            for record in cfg.portable.iter_mut().chain(cfg.packages.iter_mut()) {
+                record.latest.clear();
+                record.asset.clear();
+                record.update = false;
+            }
+            cfg.project_status.clear();
+        }
         if let Some(dd) = download_directory {
             if !dd.trim().is_empty() {
                 cfg.download_directory = dd.trim().to_string();
             }
         }
-        save_config(&cfg);
+        commit_config(&mut current, cfg)?;
     }
-    get_state(app, state).await
+    Ok(json!({"ok": true}))
 }
 #[tauri::command]
 pub async fn choose_directory(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
@@ -284,14 +298,17 @@ pub async fn project_action(
     action: String,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let _activity = state.lifecycle.enter()?;
     if !matches!(key.as_str(), "cli" | "plus") { return Err("项目不存在。".into()); }
     if action == "directory" {
         if key == "cli" { return Ok(json!({"ok": true})); }
+        let _file_operation = state.file_operation.try_lock().map_err(|_| "请等待操作结束后再修改目录。")?;
         let directory = body["directory"].as_str().filter(|value| !value.trim().is_empty()).ok_or("请选择目录。")?;
-        let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
+        let mut current = state.config.lock().map_err(|error| error.to_string())?;
+        let mut cfg = current.clone();
         cfg.plus_directory = directory.trim().into();
         cfg.project_status.remove(&key);
-        save_config(&cfg);
+        commit_config(&mut current, cfg)?;
         return Ok(json!({"ok": true}));
     }
     let cfg = state.config.lock().map_err(|error| error.to_string())?.clone();
@@ -390,6 +407,7 @@ pub async fn software_action(
     action: String,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let _activity = state.lifecycle.enter()?;
     if !matches!(mode.as_str(), "portable" | "package") { return Err("软件类型无效。".into()); }
     let is_portable = mode == "portable";
     if matches!(action.as_str(), "release_options" | "release_assets" | "select_release") {
@@ -430,7 +448,8 @@ pub async fn software_action(
     } else {
         None
     };
-    let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
+    let mut current = state.config.lock().map_err(|error| error.to_string())?;
+    let mut cfg = current.clone();
     match action.as_str() {
         "add" => {
             let mut name = body["name"].as_str().unwrap_or("").trim().to_string();
@@ -523,7 +542,7 @@ pub async fn software_action(
             let record = records.iter_mut().find(|record| record.id == id).ok_or("软件记录不存在。")?;
             record.pinned = !record.pinned;
             let pinned = record.pinned;
-            save_config(&cfg);
+            commit_config(&mut current, cfg)?;
             return Ok(json!({"ok": true, "pinned": pinned}));
         }
         "unbind_installed" => {
@@ -533,7 +552,7 @@ pub async fn software_action(
         }
         _ => return Err(format!("不支持的软件操作：{action}")),
     }
-    save_config(&cfg);
+    commit_config(&mut current, cfg)?;
     Ok(json!({"ok": true}))
 }
 
@@ -547,10 +566,27 @@ pub async fn get_job(state: State<'_, AppState>, job_id: String) -> Result<JobSn
 }
 
 #[tauri::command]
-pub async fn cancel_job(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let mut job_lock = state.job.lock().map_err(|e| e.to_string())?;
-    job_lock.cancel_all();
-    Ok(json!({ "ok": true }))
+pub async fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    let mut jobs = state.job.lock().map_err(|error| error.to_string())?;
+    jobs.cancel(Some(&job_id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pause_job(state: State<'_, AppState>, job_id: String, paused: bool) -> Result<(), String> {
+    state.job.lock().map_err(|error| error.to_string())?.set_paused(&job_id, paused)
+}
+
+#[tauri::command]
+pub async fn install_manager_update(app: tauri::AppHandle, state: State<'_, AppState>, version: String) -> Result<serde_json::Value, String> {
+    let cfg = state.config.lock().map_err(|error| error.to_string())?.clone();
+    let release = cfg.manager_release.as_ref().ok_or("请先检查管理器更新。")?;
+    if release["latest"] != version || !has_update(&app.package_info().version.to_string(), &version) {
+        return Err("管理器版本已变化，请重新检查。".into());
+    }
+    let request = native_tasks::request(&app, &cfg, "system", "install_manager",
+        json!({"version": version, "pid": std::process::id()}));
+    native_tasks::start(app, request)
 }
 
 #[tauri::command]
@@ -672,6 +708,7 @@ pub async fn check_manager_update(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<serde_json::Value, String> {
+    let _activity = state.lifecycle.enter()?;
     let now = chrono::Utc::now().timestamp() as f64;
     let cfg = state.config.lock().map_err(|error| error.to_string())?.clone();
     if !force.unwrap_or(false) && now - cfg.manager_last_check < 18000.0 {
@@ -684,12 +721,15 @@ pub async fn check_manager_update(
             return Ok(release);
         }
     }
+    let generation = cfg.generation;
     let release = native_tasks::call(&app, native_tasks::request(&app, &cfg, "system", "manager_update", json!({"force": force.unwrap_or(false)}))).await?;
     {
-        let mut cfg = state.config.lock().map_err(|error| error.to_string())?;
+        let mut current = state.config.lock().map_err(|error| error.to_string())?;
+        let mut cfg = current.clone();
+        if cfg.generation != generation { return Err("版本偏好已切换，请重新检查。".into()); }
         cfg.manager_last_check = now;
         cfg.manager_release = Some(release.clone());
-        save_config(&cfg);
+        commit_config(&mut current, cfg)?;
     }
     Ok(release)
 }
@@ -712,10 +752,12 @@ mod tests {
 
     #[tokio::test]
     async fn clipboard_writer_reports_invalid_input_and_process_failure() {
-        assert!(write_clipboard("/bin/cat", "").await.is_err());
-        assert!(write_clipboard("/bin/cat", &"a".repeat(4097)).await.is_err());
-        assert!(write_clipboard("/bin/cat", "fixture-key").await.is_ok());
-        assert!(write_clipboard("/bin/false", "fixture-key").await.is_err());
+        let reader = if cfg!(windows) { "more.com" } else { "/bin/cat" };
+        assert!(write_clipboard(reader, "").await.is_err());
+        assert!(write_clipboard(reader, &"a".repeat(4097)).await.is_err());
+        assert!(write_clipboard(reader, "fixture-key").await.is_ok());
+        let failure = if cfg!(windows) { "invalid-clipboard-program.exe" } else { "/bin/false" };
+        assert!(write_clipboard(failure, "fixture-key").await.is_err());
     }
 
     #[test]

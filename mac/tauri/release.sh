@@ -39,7 +39,7 @@ ARCHIVE="$DIST/CPA-Mac-Manager-${RELEASE_TAG}-darwin-${PACKAGE_ARCH}"
 cp "${DMGS[0]}" "$ARCHIVE.dmg"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE.zip"
 
-"$SCRIPT_DIR/../.venv/bin/python" - "$APP" "$ARCHIVE.zip" <<'PY'
+"$SCRIPT_DIR/../.venv/bin/python" - "$APP" "$ARCHIVE.zip" "$SCRIPT_DIR/.." <<'PY'
 import json
 import os
 from pathlib import Path
@@ -47,6 +47,10 @@ import plistlib
 import subprocess
 import sys
 import zipfile
+import tempfile
+
+sys.path.insert(0, sys.argv[3])
+from cpa_mac.backends import manager_update
 
 app = Path(sys.argv[1])
 version = os.environ["RELEASE_TAG"].removeprefix("v")
@@ -67,5 +71,12 @@ with zipfile.ZipFile(sys.argv[2]) as archive:
     assert archive.testzip() is None
     for name in ("Contents/Info.plist", "Contents/MacOS/cpa-mac-manager", "Contents/Resources/cpa-native-worker"):
         assert f"{app.name}/{name}" in archive.namelist(), name
+asset = {"name": Path(sys.argv[2]).name}
+release = {"tag": os.environ["RELEASE_TAG"], "assets": [asset]}
+manager_update.select_package(release, os.environ["PACKAGE_ARCH"])
+manager_update.validate_archive(sys.argv[2])
+with tempfile.TemporaryDirectory() as work:
+    subprocess.run(["/usr/bin/ditto", "-x", "-k", sys.argv[2], work], check=True)
+    manager_update.verify_bundle(Path(work) / manager_update.BUNDLE, version, os.environ["PACKAGE_ARCH"])
 print(f"发布包校验通过：{version} / {os.environ['PACKAGE_ARCH']}")
 PY

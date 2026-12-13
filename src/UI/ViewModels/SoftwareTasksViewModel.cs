@@ -4,59 +4,27 @@ using System.Diagnostics;
 
 namespace CpaManager
 {
-    internal abstract class SoftwareTasksViewModel : ViewModelBase
+    internal abstract class SoftwareTasksViewModel : TaskProgressViewModel
     {
         protected readonly SoftwareTaskSession Session;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private double _lastDownloadLog = -1.5;
-        private DownloadControl _download;
-        private bool _pauseAllowed;
-        private string _status;
 
-        public readonly string PageKey;
         public readonly List<Dictionary<string, object>> Profiles;
-        public readonly OperationLog Log;
-        public RelayCommand PauseCommand { get; private set; }
-        public RelayCommand CancelCommand { get; private set; }
-        public event Action ControlsChanged;
         public event Action<string> RowChanged;
         public event Action<SoftwareJob, SoftwareTaskEvent, string> DownloadChanged;
 
         protected SoftwareTasksViewModel(string pageKey, SoftwareTaskSession session, List<Dictionary<string, object>> profiles,
             OperationLog log, string initialStatus)
+            : base(pageKey, log, initialStatus)
         {
-            PageKey = pageKey;
             Session = session;
             Profiles = profiles;
-            Log = log;
-            _status = initialStatus;
-            PauseCommand = new RelayCommand(TogglePause, () => CanPause);
-            CancelCommand = new RelayCommand(RequestStop, () => CanCancel);
         }
 
-        public string Status
-        {
-            get { return _status; }
-            set
-            {
-                string text = value ?? "";
-                if (_status == text) return;
-                _status = text;
-                Notify("Status");
-                OnStatusChanged();
-            }
-        }
-
-        protected virtual void OnStatusChanged() { }
-
-        public double Percent { get; private set; }
-        public bool IsIndeterminate { get; private set; }
         public bool Checking { get { return Session.Queue.HasPage(PageKey, SoftwareJobKind.Check); } }
         public bool PendingDownloads { get { return Session.Queue.HasPage(PageKey, SoftwareJobKind.Download); } }
-        public bool CanPause { get { return _pauseAllowed && _download != null && _download.CanPause; } }
-        public bool IsPaused { get { return _download != null && _download.IsPaused; } }
-        public string PauseLabel { get { return IsPaused ? "▶" : "⏸"; } }
-        public virtual bool CanCancel { get { return Session.Queue.HasPage(PageKey); } }
+        public override bool CanCancel { get { return Session.Queue.HasPage(PageKey); } }
 
         public bool RowPending(string rowId) { return Session.Queue.Contains(PageKey, rowId); }
 
@@ -74,55 +42,10 @@ namespace CpaManager
 
         protected SoftwareTaskBatch CreateBatch(bool allRows) { return Session.CreateBatch(PageKey, Profiles, allRows); }
 
-        protected void RefreshControls()
-        {
-            Notify("CanPause");
-            Notify("IsPaused");
-            Notify("PauseLabel");
-            Notify("CanCancel");
-            PauseCommand.Refresh();
-            CancelCommand.Refresh();
-            if (ControlsChanged != null) ControlsChanged();
-        }
-
-        private void TogglePause()
-        {
-            if (IsPaused)
-            {
-                _download.Resume();
-                Status = "正在继续下载…";
-            }
-            else
-            {
-                _download.Pause();
-                if (IsPaused)
-                {
-                    SetProgress(Percent);
-                    Status = "已暂停下载，点击 ▶ 继续。";
-                }
-            }
-            RefreshControls();
-        }
-
-        public virtual void RequestStop()
+        public override void RequestStop()
         {
             Session.Queue.CancelPage(PageKey);
             RefreshControls();
-        }
-
-        protected void SetProgress(double? percent)
-        {
-            bool indeterminate = !percent.HasValue;
-            if (IsIndeterminate != indeterminate)
-            {
-                IsIndeterminate = indeterminate;
-                Notify("IsIndeterminate");
-            }
-            if (percent.HasValue && Percent != percent.Value)
-            {
-                Percent = percent.Value;
-                Notify("Percent");
-            }
         }
 
         public void ResetProgress()
@@ -137,9 +60,9 @@ namespace CpaManager
             SetProgress(percent);
             if (control.Phase == "committing" || percent >= 75.0)
             {
-                if (control == _download && _pauseAllowed)
+                if (control == ActiveControl && PauseAllowed)
                 {
-                    _pauseAllowed = false;
+                    PauseAllowed = false;
                     RefreshControls();
                 }
             }
@@ -167,10 +90,10 @@ namespace CpaManager
             }
             if (message.Kind == SoftwareEventKind.Done)
             {
-                if (job.Control == _download)
+                if (job.Control == ActiveControl)
                 {
-                    _download = null;
-                    _pauseAllowed = false;
+                    ActiveControl = null;
+                    PauseAllowed = false;
                     SetProgress(Percent);
                 }
                 RefreshControls();
@@ -182,17 +105,17 @@ namespace CpaManager
             {
                 if (message.Kind == SoftwareEventKind.Started && job.Kind == SoftwareJobKind.Download)
                 {
-                    _download = job.Control;
-                    _pauseAllowed = PauseOnStart;
+                    ActiveControl = job.Control;
+                    PauseAllowed = PauseOnStart;
                     SetProgress(0);
                 }
                 Status = label + "：" + JobLabel(job);
                 RefreshControls();
                 if (RowChanged != null) RowChanged(job.RowId);
             }
-            else if (message.Kind == SoftwareEventKind.Transfer && job.Control == _download)
+            else if (message.Kind == SoftwareEventKind.Transfer && job.Control == ActiveControl)
             {
-                _pauseAllowed = true;
+                PauseAllowed = true;
                 RefreshControls();
             }
             else if (message.Failure != null)

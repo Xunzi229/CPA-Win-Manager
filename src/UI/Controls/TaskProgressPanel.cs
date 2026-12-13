@@ -4,13 +4,13 @@ using System.Windows.Data;
 
 namespace CpaManager
 {
-    internal sealed class SoftwareTaskPanel : StackPanel
+    internal sealed class TaskProgressPanel : StackPanel
     {
-        public SoftwareTaskPanel(SoftwareTasksViewModel tasks, int spacing, Button restartAdmin = null)
+        public TaskProgressPanel(TaskProgressViewModel tasks, int spacing, Button restartAdmin = null, int statusBottom = 8)
         {
             DataContext = tasks;
             var visibility = new BooleanToVisibilityConverter();
-            var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, spacing, 0, 8) };
+            var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, spacing, 0, statusBottom) };
             status.SetBinding(TextBlock.TextProperty, new Binding("Status") { Mode = BindingMode.OneWay });
             Children.Add(status);
             if (restartAdmin != null)
@@ -27,6 +27,7 @@ namespace CpaManager
             var bar = new ProgressBar { Maximum = 100, Minimum = 0, VerticalAlignment = VerticalAlignment.Center };
             bar.SetBinding(ProgressBar.ValueProperty, new Binding("Percent") { Mode = BindingMode.OneWay });
             bar.SetBinding(ProgressBar.IsIndeterminateProperty, new Binding("IsIndeterminate"));
+            bar.SetBinding(VisibilityProperty, new Binding("ShowProgress") { Converter = visibility });
             row.Children.Add(bar);
 
             var pause = new Button { Width = 34, Padding = new Thickness(4, 2, 4, 2), Margin = new Thickness(8, 0, 0, 0) };

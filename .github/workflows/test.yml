@@ -38,3 +38,32 @@ jobs:
         run: |
           $env:CPA_TEST_FROZEN_EXE = (Resolve-Path .build\ci\CPA-Unified-Manager.exe).Path
           .\test.ps1
+
+  mac:
+    name: Test macOS ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mac/tauri/src-tauri -> target
+      - name: Frontend and worker regression tests
+        run: |
+          python -m pip install -r mac/requirements.txt
+          python -m unittest discover -s mac/tests -p 'test_mac_*.py'
+          node --test mac/tests/test_mac_frontend.cjs
+      - name: Native command and lifecycle tests
+        env:
+          TAURI_CONFIG: '{"bundle":{"resources":[]}}'
+        run: cargo test --locked --manifest-path mac/tauri/src-tauri/Cargo.toml --lib

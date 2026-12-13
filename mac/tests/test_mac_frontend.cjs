@@ -1,3 +1,9 @@
+function frontendScripts(directory) {
+  const html = fs.readFileSync(path.join(directory, "index.html"), "utf8");
+  return [...html.matchAll(/<script src="\/([\w-]+\.js)"><\/script>/g)]
+    .map(match => fs.readFileSync(path.join(directory, match[1]), "utf8"));
+}
+
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -103,7 +109,7 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
     context.__TAURI__ = {core: {invoke}};
     vm.runInContext("Object.defineProperty(window, 'isTauri', {value: true})", context);
   }
-  vm.runInContext(fs.readFileSync(path.join(directory, "app.js"), "utf8"), context);
+  for (const script of frontendScripts(directory)) vm.runInContext(script, context);
   documentListeners.DOMContentLoaded();
   await new Promise(resolve => setImmediate(resolve));
   return {context, calls, requests, nodes, tabs, pills, intervals, body: context.document.body, documentListeners, windowListeners};
@@ -206,7 +212,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
     const app = await loadFrontend(directory, true);
     const container = app.nodes["toast-container"];
     assert.ok(container, "应存在 toast-container");
-    const script = fs.readFileSync(path.join(directory, "app.js"), "utf8");
+    const script = frontendScripts(directory).join("\n");
     const css = fs.readFileSync(path.join(directory, "style.css"), "utf8");
     assert.match(script, /function showToast\(/);
     assert.match(css, /\.toast-container\s*\{[^}]*position:\s*fixed;/);
@@ -747,7 +753,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
 
   test(`${relative}: 表格操作按钮保持单行且窄窗口可横向滚动`, () => {
     const css = fs.readFileSync(path.join(directory, "style.css"), "utf8");
-    const script = fs.readFileSync(path.join(directory, "app.js"), "utf8");
+    const script = frontendScripts(directory).join("\n");
     assert.match(css, /\.data-table button\s*\{\s*white-space: nowrap;\s*\}/);
     assert.match(css, /\.table-container\s*\{[^}]*overflow-x: auto;/);
     assert.match(script, /data-row-uninstall="package"[^>]*>移至废纸篓<\/button>/);
@@ -954,6 +960,128 @@ for (const relative of ["cpa_mac/ui/web"]) {
       assert.match(app.nodes.log.textContent, new RegExp(failure));
     });
   }
+
+  test(`${relative}: 保存失败保留输入并阻止退出，重试成功后退出`, async () => {
+    let fail = true;
+    const app = await loadFrontend(directory, true, {invoke: command => {
+      if (command === "save_settings" && fail) throw new Error("写入配置失败：磁盘已满");
+    }});
+    const input = app.nodes["proxy-url"];
+    input.value = "http://example.test:8888";
+    input.listeners.input();
+    await app.context.prepareManagerClose();
+    assert.equal(app.calls.find(call => call.command === "finish_close").args.saved, false);
+    assert.match(app.nodes.log.textContent, /文件.*磁盘已满/);
+    await app.context.refresh();
+    assert.equal(input.value, "http://example.test:8888");
+    fail = false;
+    await app.context.prepareManagerClose();
+    assert.deepEqual(app.calls.filter(call => call.command === "finish_close").map(call => call.args.saved), [false, true]);
+  });
+
+  test(`${relative}: 撤销失败的编辑恢复已保存的配置和页签`, async () => {
+    const app = await loadFrontend(directory, true, {invoke: command => {
+      if (command === "save_settings") throw new Error("写入配置失败");
+    }});
+    const input = app.nodes["download-workers"];
+    input.value = "11";
+    await input.listeners.change();
+    assert.equal(app.nodes["settings-revert"].classList.contains("hidden"), false);
+    app.nodes["settings-revert"].listeners.click();
+    assert.equal(input.value, 4);
+    assert.equal(app.nodes["settings-revert"].classList.contains("hidden"), true);
+    await app.context.prepareManagerClose();
+    assert.equal(app.calls.find(call => call.command === "finish_close").args.saved, true);
+  });
+
+  test(`${relative}: 退出等待页面编辑写入并在失败时恢复交互`, async () => {
+    let reject;
+    const pending = new Promise((_, fail) => { reject = fail; });
+    const app = await loadFrontend(directory, true, {invoke: command => {
+      if (command === "project_action") return pending;
+    }});
+    const edit = app.context.invokeNative("project_action", {action: "directory"}).catch(() => {});
+    const close = app.context.prepareManagerClose();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.calls.some(call => call.command === "finish_close"), false);
+    reject(new Error("写入目录失败"));
+    await Promise.all([edit, close]);
+    assert.equal(app.calls.find(call => call.command === "finish_close").args.saved, false);
+    assert.equal(app.body.inert, false);
+  });
+
+  test(`${relative}: 快速修改设置时串行保存并合并中间值`, async () => {
+    let complete;
+    const delayed = new Promise(resolve => { complete = resolve; });
+    const app = await loadFrontend(directory, true, {invoke: (command, args) => {
+      if (command === "save_settings" && args.download_workers === 5) return delayed;
+    }});
+    const input = app.nodes["download-workers"];
+    const edits = [5, 7, 9].map(value => {
+      input.value = value;
+      return input.listeners.change();
+    });
+    assert.equal(app.calls.filter(call => call.command === "save_settings").length, 1);
+    complete({ok: true});
+    await Promise.all(edits);
+    assert.deepEqual(app.calls.filter(call => call.command === "save_settings").map(call => call.args.download_workers), [5, 9]);
+  });
+
+  test(`${relative}: 工作页优先取消，隐藏页面下载可暂停且提交阶段隐藏控制`, async () => {
+    const app = await loadFrontend(directory);
+    vm.runInContext(`jobSnapshots.set("download", {id:"download", page:"package", transfer:{}});
+      jobSnapshots.set("check", {id:"check", page:"cli", queued:true});
+      syncTaskControls();`, app.context);
+    await app.nodes.pause.listeners.click({target: app.nodes.pause});
+    const paused = app.calls.find(call => call.command === "pause_job");
+    assert.equal(paused.args.jobId, "download");
+    assert.equal(paused.args.paused, true);
+    assert.equal(app.nodes.pause.textContent, "继续");
+    await app.nodes.cancel.listeners.click({target: app.nodes.cancel});
+    assert.equal(app.calls.find(call => call.command === "cancel_job").args.jobId, "check");
+    vm.runInContext('jobSnapshots.get("download").committing = true; syncTaskControls()', app.context);
+    assert.equal(app.nodes.pause.classList.contains("hidden"), true);
+    assert.equal(app.nodes.cancel.classList.contains("hidden"), true);
+  });
+
+  test(`${relative}: 自更新需确认且只向后端提交已检查的版本`, async () => {
+    for (const confirm of [false, true]) {
+      const app = await loadFrontend(directory, true, {confirm, invoke: command => {
+        if (command === "check_manager_update") return {has_update: true, latest: "2.1.0", can_install: true};
+        if (command === "install_manager_update") return {job_id: "update"};
+      }});
+      await app.nodes["upgrade-manager-btn"].onclick();
+      const updates = app.calls.filter(call => call.command === "install_manager_update");
+      assert.equal(updates.length, confirm ? 1 : 0);
+      if (confirm) assert.equal(JSON.stringify(updates[0].args), '{"version":"2.1.0"}');
+    }
+  });
+
+  test(`${relative}: 自更新等待页面写入，失败时保留设置窗口并中止替换`, async () => {
+    for (const fail of [false, true]) {
+      let finish;
+      const pending = new Promise((resolve, reject) => {
+        finish = () => fail ? reject(new Error("保存目录失败")) : resolve({ok: true});
+      });
+      const app = await loadFrontend(directory, true, {confirm: true, invoke: command => {
+        if (command === "project_action") return pending;
+        if (command === "install_manager_update") return {job_id: "update"};
+      }});
+      const modal = app.nodes["settings-modal"];
+      modal.classList.remove("hidden");
+      const edit = app.context.invokeNative("project_action", {action: "directory"}).catch(() => {});
+      const update = app.context.installManager({latest: "2.1.0", can_install: true});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(modal.inert, true);
+      assert.equal(app.calls.some(call => call.command === "install_manager_update"), false);
+      finish();
+      await Promise.all([edit, update]);
+      assert.equal(app.calls.some(call => call.command === "install_manager_update"), !fail);
+      assert.equal(modal.classList.contains("hidden"), !fail);
+      assert.equal(modal.inert, false);
+      if (fail) assert.match(app.nodes.log.textContent, /更新管理器失败.*保存目录失败/);
+    }
+  });
 
   test(`${relative}: 独立检查更新按钮等待完成且不重复请求`, async () => {
     let complete;

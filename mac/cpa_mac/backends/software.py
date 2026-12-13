@@ -12,7 +12,9 @@ import time
 from cpa_mac.backends import github
 from cpa_mac.backends.service import assert_install_directory
 from cpa_mac.core.archive import archive_kind, extract_archive, mark_executables
+from cpa_mac.core.file_transaction import FileTransaction
 from cpa_mac.core.lock import file_lock
+from cpa_mac.core.tasks import begin_commit
 from cpa_mac.core.macos import (
     install_dmg_app,
     link_to_user_bin,
@@ -52,7 +54,10 @@ def installed_tag(directory):
     return tag if isinstance(tag, str) else ""
 
 
-def _copy_tree(content, root, preserve):
+def _copy_tree(content, root, preserve, transaction=None):
+    if transaction is None:
+        with FileTransaction(root) as transaction:
+            return _copy_tree(content, root, preserve, transaction)
     files = [path for path in content.rglob("*") if path.is_file() and not path.is_symlink()]
     if not files:
         raise RuntimeError("安装包为空。")
@@ -65,10 +70,9 @@ def _copy_tree(content, root, preserve):
         if any(part == "__MACOSX" or part == ".DS_Store" for part in relative.parts):
             continue
         target = root / relative
-        if target.is_symlink() or (target.exists() and not target.resolve().is_relative_to(root.resolve())):
-            raise RuntimeError("目标文件指向安装目录之外：" + relative.as_posix())
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, target)
+        if relative.parts[0].lower() == "update.lock":
+            raise ValueError("归档包含管理器锁文件。")
+        transaction.replace(path, target)
         remove_quarantine(target)
         copied.append(target)
     if not copied:
@@ -85,29 +89,27 @@ def install_portable(release, asset, directory, proxy, report, source_root, pres
         blob = work / "download"
         github.download_verified(release, asset, blob, proxy, report, cancel, workers=workers, on_transfer=on_transfer)
         report(80, "下载完成，正在准备安装。")
-        stopped = stop_directory_processes(root)
-        if stopped:
-            report(82, "已结束安装目录中的进程：" + ", ".join(map(str, stopped)))
-        if archive_kind(asset["name"]):
-            content = extract_archive(blob, work / "stage", asset["name"])
-            _copy_tree(content, root, protected)
-        else:
-            filename = Path(asset["name"]).name
-            if filename != asset["name"] or filename in ("", ".", ".."):
-                raise ValueError("单文件附件名称不能包含目录。")
-            target = root / filename
-            shutil.copyfile(blob, target)
-            os.chmod(target, 0o755)
-            remove_quarantine(target)
+        content = extract_archive(blob, work / "stage", asset["name"]) if archive_kind(asset["name"]) else None
+        filename = Path(asset["name"]).name
+        if filename != asset["name"] or filename.lower() in ("", ".", "..", METADATA, "update.lock"):
+            raise ValueError("附件名称无效。")
         record = {"repository": release["repository"], "tag": release["tag"], "asset": asset["name"],
                   "installed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-        path = root / METADATA
-        temporary_record = root / (".install-" + os.urandom(4).hex() + ".tmp")
-        try:
-            temporary_record.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(temporary_record, path)
-        finally:
-            temporary_record.unlink(missing_ok=True)
+        metadata = work / METADATA
+        metadata.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with FileTransaction(root) as transaction:
+            begin_commit(cancel)
+            stopped = stop_directory_processes(root)
+            if stopped:
+                report(82, "已结束安装目录中的进程：" + ", ".join(map(str, stopped)))
+            if content is not None:
+                _copy_tree(content, root, protected, transaction)
+            else:
+                target = root / filename
+                transaction.replace(blob, target)
+                os.chmod(target, 0o755)
+                remove_quarantine(target)
+            transaction.replace(metadata, root / METADATA)
     report(100, f"安装完成：{release['tag']}。")
     return release["tag"]
 
@@ -130,7 +132,10 @@ def install_package(release, asset, download_dir, proxy, report, cancel=None, wo
     destination = folder / filename
     opener = github.network(proxy, accept="*/*")
     expected = github.expected_sha256(release, asset, opener)
+    if destination.is_symlink():
+        raise ValueError("安装包目标不能是符号链接。")
     if _reusable(destination, expected):
+        begin_commit(cancel)
         report(90, "已复用下载目录中的安装包。")
     else:
         handle = tempfile.NamedTemporaryFile(prefix=".partial-", dir=folder, delete=False)
@@ -141,6 +146,7 @@ def install_package(release, asset, download_dir, proxy, report, cancel=None, wo
                 release, asset, temporary, proxy, report, cancel,
                 workers=workers, on_transfer=on_transfer, expected_digest=expected,
             )
+            begin_commit(cancel)
             os.replace(temporary, destination)
             if downloaded:
                 if getattr(downloaded, "_accepts_sha256", False):
