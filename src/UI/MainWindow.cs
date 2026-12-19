@@ -155,7 +155,26 @@ namespace CpaManager
             Grid.SetRow(_pages.Tabs, 1);
             mainGrid.Children.Add(_pages.Tabs);
             _softwareTasks = new SoftwareTasks(4, _lifecycle.PostTaskEvents);
-            RegisterPages();
+            var center = new TaskCenterViewModel(() => _lifecycle.Blocked);
+            RegisterPages(center);
+            TaskCenterPanel taskPanel = null;
+            Action toggleCenter = delegate
+            {
+                bool open = taskPanel.Visibility != Visibility.Visible;
+                _pages.Tabs.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
+                taskPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+                _logPanel.ShowCenter(open);
+            };
+            taskPanel = new TaskCenterPanel(center, toggleCenter) { Visibility = Visibility.Collapsed };
+            Grid.SetRow(taskPanel, 1);
+            mainGrid.Children.Add(taskPanel);
+            _logPanel.AttachCenter(center, toggleCenter);
+            PreviewKeyDown += delegate(object sender, System.Windows.Input.KeyEventArgs e)
+            {
+                if (e.Key != System.Windows.Input.Key.Escape || !taskPanel.IsVisible) return;
+                toggleCenter();
+                e.Handled = true;
+            };
 
             Grid rootLayer = new Grid();
             rootLayer.Children.Add(mainGrid);
@@ -204,17 +223,18 @@ namespace CpaManager
             };
         }
 
-        private void RegisterPages()
+        private void RegisterPages(TaskCenterViewModel center)
         {
             foreach (string key in new[] { "cli", "plus" })
             {
                 var model = new ProjectViewModel(key, _settings, Log, _lifecycle.PostTaskEvents, () => IsClosing, !string.IsNullOrEmpty(_smokeReport));
+                model.Center = center;
                 _pages.Register(key, new ProjectPage(_windows, model), model);
             }
             var session = new SoftwareTaskSession(_softwareTasks, _settings.ProfileStore, _settings.Releases, _settings.BuildNetworkRoute, () => _settings.DownloadWorkers);
             session.CatalogChanged += _lifecycle.SaveCatalogs;
-            var portableTasks = new PortableTasksViewModel(session, _settings.CustomProfiles, Log);
-            var installerTasks = new InstallerTasksViewModel(session, _settings.InstallerProfiles, Log);
+            var portableTasks = new PortableTasksViewModel(session, _settings.CustomProfiles, Log) { Center = center };
+            var installerTasks = new InstallerTasksViewModel(session, _settings.InstallerProfiles, Log) { Center = center };
             _pages.Register("portable", new PortablePage(_windows, _lifecycle, _settings, portableTasks), portableTasks);
             _pages.Register("package", new InstallerPage(_windows, _lifecycle, _settings, installerTasks), installerTasks);
             _pages.Start();

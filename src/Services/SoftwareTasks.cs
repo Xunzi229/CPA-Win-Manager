@@ -13,6 +13,8 @@ namespace CpaManager
         public DownloadControl Control = new DownloadControl();
         public bool Started;
         public bool CancelRequested;
+        internal bool DownloadOnly;
+        internal string DownloadDirectory;
 
         public string Key
         {
@@ -97,7 +99,10 @@ namespace CpaManager
                 {
                     job.Control.CheckCancel();
                     if (job.Kind == SoftwareJobKind.Download)
+                    {
                         job.Control.TransferProgress = progress => emit(SoftwareTaskEvent.TransferProgress(progress));
+                        job.Control.CommitStarted = () => emit(SoftwareTaskEvent.Committing);
+                    }
                     job.Task(emit, job.Control);
                 }, failure => emit(SoftwareTaskEvent.Failed(failure)), delegate
                 {
@@ -134,15 +139,26 @@ namespace CpaManager
             }
         }
 
+        internal bool Cancel(SoftwareJob job)
+        {
+            if (!ReferenceEquals(GetJob(job.Page, job.RowId), job) || !job.Control.CanCancel) return false;
+            return CancelMatching(item => item == job);
+        }
+
         public bool CancelPage(string page)
+        {
+            return CancelMatching(item => item.Page == page);
+        }
+
+        private bool CancelMatching(Predicate<SoftwareJob> match)
         {
             bool accepted = true;
             var waiting = new List<SoftwareJob>();
-            ExtractPage(_waitingCheck, page, waiting);
-            ExtractPage(_waitingDownload, page, waiting);
+            Extract(_waitingCheck, match, waiting);
+            Extract(_waitingDownload, match, waiting);
             foreach (SoftwareJob job in _jobs.Values)
             {
-                if (job.Page != page) continue;
+                if (!match(job)) continue;
                 job.CancelRequested = true;
                 if (!job.Control.RequestCancel()) accepted = false;
             }
@@ -162,13 +178,13 @@ namespace CpaManager
             }
         }
 
-        private static void ExtractPage(Queue<SoftwareJob> queue, string page, List<SoftwareJob> waiting)
+        private static void Extract(Queue<SoftwareJob> queue, Predicate<SoftwareJob> match, List<SoftwareJob> waiting)
         {
             int count = queue.Count;
             for (int i = 0; i < count; i++)
             {
                 SoftwareJob item = queue.Dequeue();
-                if (item.Page == page) waiting.Add(item);
+                if (match(item)) waiting.Add(item);
                 else queue.Enqueue(item);
             }
         }

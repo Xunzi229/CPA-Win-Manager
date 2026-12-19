@@ -5,6 +5,7 @@ import urllib.error
 import functools
 import inspect
 import itertools
+import re
 import time
 import http.client
 
@@ -14,6 +15,40 @@ MIRROR_SOURCES = {
     "GitHub 镜像 · gh-proxy.com": "https://gh-proxy.com/",
     "GitHub 镜像 · ghfast.top": "https://ghfast.top/",
 }
+
+
+def safe_url(value, *, proxy=False):
+    """Format a diagnostic copy only; signed URLs and proxy settings stay intact."""
+    if not isinstance(value, str):
+        return "[已隐藏地址]"
+    value = value.strip()
+    if proxy and "://" not in value:
+        value = "http://" + value
+    try:
+        parts = urllib.parse.urlsplit(value)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return "[已隐藏地址]"
+        host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parts.port is not None:
+            host += f":{parts.port}"
+    except ValueError:
+        return "[已隐藏地址]"
+    origin = f"{parts.scheme}://{host}"
+    if proxy:
+        return origin
+    # A mirror path may itself contain the original download URL.
+    path = re.sub(r"(?i)(https?://)[^/\s]*@", r"\1", parts.path)
+    return origin + path + ("?[已隐藏参数]" if parts.query else "")
+
+
+def safe_log_text(message):
+    message = re.sub(r'(?i)https?://[^\s<>"，。；（）]+', lambda m: safe_url(m.group()), message)
+    # Proxy configuration also accepts user:password@host:port without a scheme.
+    if "@" in message:
+        message = re.sub(r'(?<![\w%.-])[\w%.-]+:[^/\s@]*@', "", message)
+    return message
 
 
 def normalize_mirror(value):
@@ -55,7 +90,7 @@ def logged_route(proxy, report):
     report = getattr(proxy, "report", None) or report
     route = NetworkRoute(str(proxy), getattr(proxy, "github_mirror", ""),
                          getattr(proxy, "mirror_use_proxy", False), report)
-    official = str(route) if route else "直连"
+    official = safe_url(route, proxy=True) if route else "直连"
     mirror = route.github_mirror if route.github_mirror else "GitHub 官方源"
     mirror_proxy = official if route.mirror_use_proxy else "直连"
     report(None, f"网络设置：官方源/版本查询 HTTP 代理={official}；下载源={mirror}；镜像 HTTP 代理={mirror_proxy}。")
@@ -91,7 +126,7 @@ def download_fallback(operation):
             msg = str(error)
             if not mirror or "任务已取消" in msg or "SHA256 校验失败" in msg or "校验文件" in msg:
                 raise
-            reason = msg or type(error).__name__
+            reason = safe_log_text(msg) or type(error).__name__
         report(None, f"GitHub 镜像 {urllib.parse.urlsplit(mirror).hostname} 下载异常（{reason}），正在回退 GitHub 官方源（保留当前 HTTP/HTTPS 代理）…")
         bound.arguments["proxy"] = logged_route(NetworkRoute(str(proxy), report=proxy.report), report)
         try:
@@ -175,10 +210,10 @@ class NetworkLogHandler(urllib.request.BaseHandler):
             mirrored = getattr(request, "github_mirror_download", False)
             configured = self.proxy if not mirrored or self.mirror_use_proxy else ""
             active = configured if configured and not urllib.request.proxy_bypass(request.host) else ""
-            proxy = active if active else "直连"
+            proxy = safe_url(active, proxy=True) if active else "直连"
             source = "GitHub 镜像" if mirrored else "GitHub 官方/原始地址"
             byte_range = request.get_header("Range") or "完整文件"
-            self.report(None, f"网络请求 #{request.network_log_id}：{request.get_method()} {request.full_url} | 来源={source} | HTTP 代理={proxy} | Range={byte_range}")
+            self.report(None, f"网络请求 #{request.network_log_id}：{request.get_method()} {safe_url(request.full_url)} | 来源={source} | HTTP 代理={proxy} | Range={byte_range}")
         return request
 
     http_request = https_request
@@ -208,6 +243,6 @@ class NetworkLogOpener:
             url = request.full_url if isinstance(request, urllib.request.Request) else request
             if isinstance(error, urllib.error.HTTPError):
                 url = error.geturl()
-            detail = f"HTTP {error.code} {error.reason}" if isinstance(error, urllib.error.HTTPError) else type(getattr(error, "reason", error)).__name__
-            self.report(None, f"网络连接失败：{url} | 原因={detail}")
+            detail = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(getattr(error, "reason", error)).__name__
+            self.report(None, f"网络连接失败：{safe_url(url)} | 原因={detail}")
             raise

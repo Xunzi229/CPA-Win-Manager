@@ -144,7 +144,9 @@ namespace CpaManager
         {
             if (_disposed) return;
             var page = TaskPage;
-            _panel.UpdateTaskControls(page != null && page.CanPause, page != null && page.IsPaused, page != null && page.CanCancel);
+            string stopLabel = page != null && page.PageKey == "custom" ? "取消免安装页全部" :
+                page != null && page.PageKey == "installers" ? "取消安装向导页全部" : "停止任务";
+            _panel.UpdateTaskControls(page != null && page.CanPause, page != null && page.IsPaused, page != null && page.CanCancel, stopLabel);
         }
 
         private void TogglePause()

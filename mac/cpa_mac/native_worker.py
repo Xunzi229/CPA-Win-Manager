@@ -12,7 +12,7 @@ import psutil
 
 from cpa_mac.backends import github, manager_update, release_selection, service, software
 from cpa_mac.config import PROJECTS, SOURCE_VERSION, has_update, host_architecture
-from cpa_mac.core.github_mirror import NetworkRoute, logged_route
+from cpa_mac.core.github_mirror import NetworkRoute, logged_route, safe_log_text
 from cpa_mac.core.macos import system_doctor
 from cpa_mac.core.tasks import TaskControl, checkpoint, begin_commit, failure_event
 
@@ -148,7 +148,7 @@ def execute(request, output=emit, cancel=None):
     cancel = cancel or threading.Event()
 
     def report(progress, line):
-        output({"type": "progress", "progress": progress, "line": line})
+        output({"type": "progress", "progress": progress, "line": safe_log_text(line) if line else line})
 
     if action in ("check", "install", "update", "upgrade_all", "manager_update"):
         proxy = logged_route(proxy, report)

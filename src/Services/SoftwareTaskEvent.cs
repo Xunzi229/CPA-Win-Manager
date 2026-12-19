@@ -6,8 +6,8 @@ namespace CpaManager
 
     internal enum SoftwareEventKind
     {
-        Queued, Started, Log, Progress, Transfer, TransferProgress,
-        Catalog, InstallerRefresh, SkipInstalled, Downloaded, Installed,
+        Queued, Started, Log, Progress, Transfer, TransferProgress, Committing,
+        Catalog, InstallerRefresh, SkipInstalled, Skipped, Downloaded, Installed,
         StaleRelease, Error, Cancelled, Done
     }
 
@@ -32,6 +32,7 @@ namespace CpaManager
         public static readonly SoftwareTaskEvent Queued = new SoftwareTaskEvent(SoftwareEventKind.Queued);
         public static readonly SoftwareTaskEvent Started = new SoftwareTaskEvent(SoftwareEventKind.Started);
         public static readonly SoftwareTaskEvent Transfer = new SoftwareTaskEvent(SoftwareEventKind.Transfer);
+        public static readonly SoftwareTaskEvent Committing = new SoftwareTaskEvent(SoftwareEventKind.Committing);
         public static readonly SoftwareTaskEvent Installed = new SoftwareTaskEvent(SoftwareEventKind.Installed);
         public static readonly SoftwareTaskEvent Done = new SoftwareTaskEvent(SoftwareEventKind.Done);
 
@@ -47,6 +48,7 @@ namespace CpaManager
             return Failed(new OperationFailure(FailureKind.Cancelled, text));
         }
         public static SoftwareTaskEvent StaleRelease(string text) { return new SoftwareTaskEvent(SoftwareEventKind.StaleRelease, text); }
+        public static SoftwareTaskEvent Skipped(string text) { return new SoftwareTaskEvent(SoftwareEventKind.Skipped, text); }
 
         public static SoftwareTaskEvent Progress(double? percent, string text)
         {

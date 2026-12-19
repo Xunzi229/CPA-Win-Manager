@@ -64,6 +64,11 @@ namespace CpaManager
             if (Cleaning) Status = CancelCleanup() ? "正在取消任务，保留下载缓存…" : "正在写入安装文件，完成后即可退出。";
         }
 
+        protected override bool Retry(SoftwareProfile profile, bool downloadOnly, string directory)
+        {
+            return !Cleaning && !downloadOnly && CreateBatch(false).CheckPortable(profile, Handle);
+        }
+
         public void Check(bool allRows, Dictionary<string, object> selected)
         {
             if (Profiles.Count == 0 || (!allRows && selected == null))
@@ -103,6 +108,7 @@ namespace CpaManager
                 {
                     skipped++;
                     Status = "请先填写有效的 GitHub 地址。";
+                    if (Center != null) Center.Skip(this, profile, "检查更新", Status);
                     continue;
                 }
                 if (batch.CheckPortable(profile, handle)) pending++;

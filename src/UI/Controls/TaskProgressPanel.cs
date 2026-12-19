@@ -37,7 +37,7 @@ namespace CpaManager
             Grid.SetColumn(pause, 1);
             row.Children.Add(pause);
 
-            var cancel = new Button { Content = "取消任务", Margin = new Thickness(8, 0, 0, 0) };
+            var cancel = new Button { Content = tasks is SoftwareTasksViewModel ? "取消本页全部" : "取消任务", Margin = new Thickness(8, 0, 0, 0) };
             cancel.SetBinding(Button.CommandProperty, new Binding("CancelCommand"));
             cancel.SetBinding(VisibilityProperty, new Binding("CanCancel") { Converter = visibility });
             Grid.SetColumn(cancel, 2);

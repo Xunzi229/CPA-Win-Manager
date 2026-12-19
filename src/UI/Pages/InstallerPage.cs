@@ -61,6 +61,8 @@ namespace CpaManager
             _runtime = runtime;
             _settings = settings;
             _tasks = tasks;
+            _tasks.CurrentDirectory = TargetDirectory;
+            _tasks.RetryReady = () => !Busy && !_runtime.Blocked;
             _log = tasks.Log;
             _events = new TaskEventQueue<PageEvent>(runtime.PostTaskEvents, HandlePageEvent);
 

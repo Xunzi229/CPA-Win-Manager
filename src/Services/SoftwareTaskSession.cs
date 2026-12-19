@@ -10,6 +10,7 @@ namespace CpaManager
         private readonly ReleaseState _releases;
         private readonly Func<NetworkRoute> _route;
         private readonly Func<int> _workers;
+        public Guid ReleaseSessionId { get { return _releases.Current.Id; } }
         public event Action CatalogChanged;
 
         public SoftwareTaskSession(SoftwareTasks queue, SoftwareProfileStore store, ReleaseState releases,

@@ -7,6 +7,7 @@ namespace CpaManager
 
     internal sealed class ReleaseSession
     {
+        public readonly Guid Id = Guid.NewGuid();
         private readonly ReleaseCache _catalogs = new ReleaseCache(null);
         private readonly CatalogFetcher _fetch;
         public bool IncludePrerelease { get; private set; }

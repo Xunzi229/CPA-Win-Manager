@@ -3,6 +3,8 @@ import subprocess
 import threading
 import urllib.error
 
+from cpa_mac.core.github_mirror import safe_log_text
+
 
 class Cancelled(RuntimeError):
     def __init__(self):
@@ -82,4 +84,4 @@ def failure_event(error):
     message = str(error) or type(error).__name__
     if error.__cause__ and str(error.__cause__) not in message:
         message += " · " + str(error.__cause__)
-    return {"type": "done", "error": message, "category": kind}
+    return {"type": "done", "error": safe_log_text(message), "category": kind}

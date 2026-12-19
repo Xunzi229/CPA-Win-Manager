@@ -11,6 +11,7 @@ namespace CpaManager
         private double _lastDownloadLog = -1.5;
 
         public readonly List<Dictionary<string, object>> Profiles;
+        public Func<bool> RetryReady { get; set; }
         public event Action<string> RowChanged;
         public event Action<SoftwareJob, SoftwareTaskEvent, string> DownloadChanged;
 
@@ -79,7 +80,93 @@ namespace CpaManager
         protected virtual string Label(SoftwareProfile profile) { return profile.Name; }
         protected abstract void ApplyResult(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile profile, string label);
 
+        protected abstract bool Retry(SoftwareProfile profile, bool downloadOnly, string directory);
+
+        // Retain identifiers, not the job, network route, release catalogue or callback.
+        private Func<bool> CreateRetry(SoftwareProfile profile, bool downloadOnly, string directory)
+        {
+            string id = profile.Id, repository = profile.Repository;
+            string version = profile.SelectedVersion, asset = profile.SelectedAsset;
+            Guid session = Session.ReleaseSessionId;
+            return delegate
+            {
+                if (RowPending(id) || (RetryReady != null && !RetryReady())) return false;
+                var row = SoftwareProfiles.FindById(Profiles, id, repository);
+                if (row == null || session != Session.ReleaseSessionId) return false;
+                var current = new SoftwareProfile(row);
+                if (version != current.SelectedVersion || asset != current.SelectedAsset) return false;
+                return Retry(current, downloadOnly, directory);
+            };
+        }
+
+        private void Track(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile profile)
+        {
+            if (message.Kind == SoftwareEventKind.Queued && profile != null)
+            {
+                bool check = job.Kind == SoftwareJobKind.Check;
+                string action = check ? "检查更新" : job.DownloadOnly ? "下载" : PageKey == "custom" ? "安装 / 更新" : "准备安装包";
+                Center.Begin(this, job.Control, job.RowId, string.IsNullOrEmpty(profile.Name) ? profile.Repository : profile.Name,
+                    action, delegate { Session.Queue.Cancel(job); RefreshControls(); },
+                    check || job.DownloadOnly ? CreateRetry(profile, job.DownloadOnly, job.DownloadDirectory) : null);
+                return;
+            }
+            var item = Center.Find(job.Control);
+            if (item == null) return;
+            switch (message.Kind)
+            {
+                case SoftwareEventKind.Started:
+                    item.Update(job.Kind == SoftwareJobKind.Check ? "检查中" : "准备中", "");
+                    break;
+                case SoftwareEventKind.Transfer:
+                    item.Update("下载中", "");
+                    break;
+                case SoftwareEventKind.TransferProgress:
+                    item.Transferring = message.Bytes != null;
+                    if (message.Bytes != null && !job.Control.IsPaused)
+                        item.Update("下载中", DownloadEngine.SizeText(message.Bytes.Received) +
+                            (message.Bytes.Indeterminate ? "" : " / " + DownloadEngine.SizeText(message.Bytes.Total) + "  " + message.Bytes.Label));
+                    break;
+                case SoftwareEventKind.Progress:
+                    if (!item.Transferring && !job.Control.IsPaused) item.Update("进行中", message.Text);
+                    break;
+                case SoftwareEventKind.Committing:
+                    item.Update("写入中", "正在写入文件，请等待完成。");
+                    item.Refresh();
+                    break;
+                case SoftwareEventKind.Catalog:
+                    item.Completion = "检查完成：" + JsonUtil.GetString(message.Catalog.Latest, "tag", "");
+                    break;
+                case SoftwareEventKind.InstallerRefresh:
+                    if (job.Kind == SoftwareJobKind.Check)
+                        item.Completion = "检查完成：" + message.Refresh.Selection.Tag;
+                    else if (job.DownloadOnly && profile != null)
+                        item.Retry = CreateRetry(profile, true, job.DownloadDirectory);
+                    break;
+                case SoftwareEventKind.SkipInstalled:
+                    item.SkipReason = "本地版本已是最新。";
+                    break;
+                case SoftwareEventKind.StaleRelease:
+                case SoftwareEventKind.Skipped:
+                    item.SkipReason = message.Text;
+                    item.Retry = null;
+                    break;
+                case SoftwareEventKind.Downloaded: item.Completion = "安装包已就绪。"; break;
+                case SoftwareEventKind.Installed: item.Completion = "安装完成。"; break;
+                case SoftwareEventKind.Cancelled:
+                case SoftwareEventKind.Error: item.Failure = message.Failure; break;
+                case SoftwareEventKind.Done:
+                    Center.Finish(job.Control);
+                    break;
+            }
+        }
+
         internal void Handle(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile profile)
+        {
+            ApplyEvent(job, message, profile);
+            if (Center != null) Track(job, message, profile);
+        }
+
+        private void ApplyEvent(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile profile)
         {
             string label = profile == null ? job.RowId : Label(profile);
             if (job.Kind == SoftwareJobKind.Download && DownloadChanged != null) DownloadChanged(job, message, label);
@@ -116,6 +203,11 @@ namespace CpaManager
             else if (message.Kind == SoftwareEventKind.Transfer && job.Control == ActiveControl)
             {
                 PauseAllowed = true;
+                RefreshControls();
+            }
+            else if (message.Kind == SoftwareEventKind.Committing && job.Control == ActiveControl)
+            {
+                PauseAllowed = false;
                 RefreshControls();
             }
             else if (message.Failure != null)

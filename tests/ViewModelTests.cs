@@ -115,23 +115,33 @@ namespace CpaManager.Tests
                 };
                 using (var model = new ProjectViewModel("plus", settings, log, events.Add, () => false, true, operations))
                 {
+                    var center = new TaskCenterViewModel(() => false);
+                    model.Center = center;
                     model.InstallCommand.Execute(null);
                     Drain(events, () => model.Percent == 30);
                     Assert.IsTrue(model.CanPause && model.CanCancel && model.ShowProgress, "transfer commands enabled");
-                    model.PauseCommand.Execute(null);
+                    var active = center.Items[0];
+                    Assert.IsTrue(active.CanPause && active.CanCancel && active.Name == "CPA-Manager-Plus", "project download shown in task center");
+                    active.PauseCommand.Execute(null);
                     Assert.IsTrue(model.IsPaused && model.PauseLabel == "▶", "shared pause command");
                     model.PauseCommand.Execute(null);
                     next.Set();
                     Drain(events, () => model.Percent == 72);
-                    Assert.IsFalse(model.CanPause, "project threshold is distinct from software pages");
-                    model.CancelCommand.Execute(null);
+                    Assert.IsFalse(model.CanPause || active.CanPause, "project threshold is distinct from software pages");
+                    active.CancelCommand.Execute(null);
                     finish.Set();
                     Drain(events, () => !model.Busy);
+                    Assert.IsTrue(active.Outcome == TaskOutcome.Cancelled && !active.CanRetry, "project cancellation recorded");
                     Assert.IsTrue(!model.ShowProgress && !model.CanCancel && errors == 0, "cancellation releases controls without error dialog");
                     operations.Run = delegate { throw new IOException("failure"); };
                     model.CheckCommand.Execute(null);
                     Drain(events, () => !model.Busy);
                     Assert.IsTrue(errors == 1 && model.Status.Contains("failure"), "failure reported once");
+                    Assert.IsTrue(center.Items[0].CanRetry, "failed project checks can retry");
+                    operations.Run = delegate { };
+                    center.RetryFailedCommand.Execute(null);
+                    Drain(events, () => !model.Busy);
+                    Assert.IsTrue(center.Items[0].Outcome == TaskOutcome.Success && !center.RetryFailedCommand.CanExecute(null), "project retry completes once");
                 }
             }
         }

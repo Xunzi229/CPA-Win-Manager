@@ -12,6 +12,7 @@ namespace CpaManager
         private string _signature;
         public event Action<SoftwareProfile> Refreshed;
         public Func<SoftwareProfile, bool> SaveHistory { get; set; }
+        public Func<string> CurrentDirectory { get; set; }
         public event Action<string, string> LaunchRequested;
 
         public InstallerTasksViewModel(SoftwareTaskSession session, List<Dictionary<string, object>> profiles, OperationLog log)
@@ -60,6 +61,14 @@ namespace CpaManager
                 profile.Name, installed == null ? "" : installed.Version, latest);
         }
 
+        protected override bool Retry(SoftwareProfile profile, bool downloadOnly, string directory)
+        {
+            if (downloadOnly && CurrentDirectory != null &&
+                !string.Equals(directory, CurrentDirectory(), StringComparison.OrdinalIgnoreCase)) return false;
+            return CreateBatch(false).RunInstaller(profile, downloadOnly ? InstallerAction.Download : InstallerAction.Check,
+                directory, InstalledSnapshot(), Handle, downloadOnly);
+        }
+
         public void Run(InstallerAction action, bool allRows, Dictionary<string, object> selected, string directory)
         {
             if (Profiles.Count == 0 || (!allRows && selected == null))
@@ -74,6 +83,7 @@ namespace CpaManager
                 {
                     if (!InstalledSoftware.IsProfileUpToDate(row, _records)) return false;
                     var profile = new SoftwareProfile(row);
+                    if (Center != null && !RowPending(profile.Id)) Center.Skip(this, profile, "下载", "本地版本已是最新。");
                     Log.Info(SkipMessage(profile, JsonUtil.GetString(profile.Release, "tag", "")));
                     return true;
                 });
@@ -105,10 +115,17 @@ namespace CpaManager
                     Status = SkipMessage(message.SkippedProfile, message.SkippedProfile.SelectedVersion);
                     Log.Info(Status);
                     break;
+                case SoftwareEventKind.Skipped:
+                    Status = label + "：" + message.Text;
+                    Log.Info(Status);
+                    break;
                 case SoftwareEventKind.InstallerRefresh:
                     if (!Session.ApplyInstaller(profile, message.Refresh))
                     {
-                        Status = Log.Report(label, new OperationFailure(FailureKind.Validation, "版本目录无效，请重新检查。"));
+                        var failure = new OperationFailure(FailureKind.Validation, "版本目录无效，请重新检查。");
+                        var item = Center == null ? null : Center.Find(job.Control);
+                        if (item != null) item.Failure = failure;
+                        Status = Log.Report(label, failure);
                         break;
                     }
                     if (Refreshed != null) Refreshed(profile);
@@ -122,7 +139,14 @@ namespace CpaManager
                     InstallerDownloadResult result = message.Download;
                     profile.History = result.History;
                     Log.Info(label + "：安装包已就绪。");
-                    if (SaveHistory != null && SaveHistory(profile) && result.Launch && !job.Control.IsCancelled &&
+                    bool saved = SaveHistory != null && SaveHistory(profile);
+                    var download = Center == null ? null : Center.Find(job.Control);
+                    if (SaveHistory != null && !saved && download != null)
+                    {
+                        download.Failure = new OperationFailure(FailureKind.Storage, "安装包已就绪，但下载记录保存失败。");
+                        download.Retry = null;
+                    }
+                    if (saved && result.Launch && !job.Control.IsCancelled &&
                         !job.CancelRequested && !string.IsNullOrEmpty(result.Path) && LaunchRequested != null)
                         LaunchRequested(label, result.Path);
                     break;

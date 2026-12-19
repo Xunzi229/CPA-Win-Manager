@@ -32,6 +32,7 @@ namespace CpaManager
     public sealed class DownloadControl : IDisposable
     {
         public Action<DownloadProgress> TransferProgress;
+        internal Action CommitStarted { get; set; }
         private readonly object _phaseLock = new object();
         private readonly object _reqLock = new object();
         private readonly List<HttpWebRequest> _activeRequests = new List<HttpWebRequest>();
@@ -92,7 +93,9 @@ namespace CpaManager
             get { return _isPaused; }
         }
 
-        public bool CanPause
+        public bool CanPause { get { return CanCancel; } }
+
+        public bool CanCancel
         {
             get { lock (_phaseLock) { return _phase == "running" && !_isCancelled && !_disposed; } }
         }
@@ -123,6 +126,7 @@ namespace CpaManager
                 CheckCancel();
                 _phase = "committing";
             }
+            if (CommitStarted != null) CommitStarted();
         }
 
         public void NextStage()

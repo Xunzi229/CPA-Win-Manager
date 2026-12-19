@@ -163,6 +163,11 @@ namespace CpaManager.Tests
         [STAThread]
         public static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--portable-test-process")
+            {
+                Console.ReadLine();
+                return 0;
+            }
             HttpEngine.InitializeSecurity();
             List<KeyValuePair<string, Action>> tests = new List<KeyValuePair<string, Action>>
             {
@@ -187,6 +192,9 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("TaskFailureDelivery", TestTaskFailureDelivery),
                 new KeyValuePair<string, Action>("DispatcherEventBatches", TestDispatcherEventBatches),
                 new KeyValuePair<string, Action>("CrossPageCancellation", TestCrossPageCancellation),
+                new KeyValuePair<string, Action>("TaskCenterQueueAndControls", TestTaskCenterQueue),
+                new KeyValuePair<string, Action>("TaskCenterRetryAndHistory", TestTaskCenterRetry),
+                new KeyValuePair<string, Action>("TaskCenterDownloadSelection", TestTaskCenterDownload),
                 new KeyValuePair<string, Action>("NetworkCancellation", TestNetworkCancellation),
                 new KeyValuePair<string, Action>("TypedProfileRoundTrip", TestTypedProfileRoundTrip),
                 new KeyValuePair<string, Action>("TypedReleaseCompatibility", TestTypedReleaseCompatibility),
@@ -518,6 +526,17 @@ namespace CpaManager.Tests
             }
         }
 
+        private static Process StartPortableTestProcess(string path)
+        {
+            File.Copy(typeof(TestRunner).Assembly.Location, path, true);
+            return Process.Start(new ProcessStartInfo(path, "--portable-test-process")
+            {
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                CreateNoWindow = true
+            });
+        }
+
         private static void TestPortableInstallAndBackup()
         {
             using (TempDir td = new TempDir())
@@ -553,6 +572,7 @@ namespace CpaManager.Tests
                     using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/app.exe").Open())) sw.Write("BIN_V2");
                     using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/config.txt").Open())) sw.Write("OVERWRITE_CFG");
                     using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/data/keep.txt").Open())) sw.Write("OVERWRITE_DATA");
+                    using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/data/keep.exe").Open())) sw.Write("OVERWRITE_PROTECTED_EXE");
                     using (StreamWriter sw = new StreamWriter(z.CreateEntry("AppRoot/extra.txt").Open())) sw.Write("EXTRA");
                 }
                 byte[] zip1Bytes = File.ReadAllBytes(zipPath);
@@ -609,7 +629,26 @@ namespace CpaManager.Tests
                             { "tag", "v2.0.0" },
                             { "assets", new List<object> { asset2 } }
                         };
-                        PortableBackend.Install(rel2, asset2, sharedTarget, "config.txt;data", new NetworkRoute("", "", false, null), null, null, 1);
+                        using (Process sibling = StartPortableTestProcess(Path.Combine(sharedTarget, "other.exe")))
+                        using (Process preserved = StartPortableTestProcess(Path.Combine(sharedTarget, "data", "keep.exe")))
+                        using (Process target = StartPortableTestProcess(Path.Combine(sharedTarget, "app.exe")))
+                        {
+                            try
+                            {
+                                PortableBackend.Install(rel2, asset2, sharedTarget, "config.txt;data", new NetworkRoute("", "", false, null), null, null, 1);
+                                Assert.IsTrue(target.HasExited, "ZIP update stops the replaced executable");
+                                Assert.IsFalse(sibling.HasExited, "ZIP update leaves other software running");
+                                Assert.IsFalse(preserved.HasExited, "ZIP update leaves protected executables running");
+                            }
+                            finally
+                            {
+                                foreach (Process process in new[] { target, preserved, sibling })
+                                {
+                                    process.StandardInput.Close();
+                                    process.WaitForExit(5000);
+                                }
+                            }
+                        }
                         Assert.Equal("BIN_V2", File.ReadAllText(Path.Combine(sharedTarget, "app.exe"), Encoding.UTF8), "portable upgrade updated exe");
                         Assert.Equal("EXTRA", File.ReadAllText(Path.Combine(sharedTarget, "extra.txt"), Encoding.UTF8), "portable upgrade added extra");
                         Assert.Equal("NEW_CFG", File.ReadAllText(Path.Combine(sharedTarget, "config.txt"), Encoding.UTF8), "portable upgrade preserved config");
@@ -752,8 +791,13 @@ namespace CpaManager.Tests
 
         private static void DrainSoftwareTasks(SoftwareTasks tasks)
         {
+            DrainUntil(tasks, () => !tasks.HasPage("custom") && !tasks.HasPage("installers"));
+        }
+
+        private static void DrainUntil(SoftwareTasks tasks, Func<bool> complete)
+        {
             Stopwatch wait = Stopwatch.StartNew();
-            while (tasks.HasPage("custom", null) || tasks.HasPage("installers", null))
+            while (!complete())
             {
                 Assert.IsTrue(wait.ElapsedMilliseconds < 5000, "software tasks finish within timeout");
                 Thread.Sleep(5);
@@ -1003,6 +1047,180 @@ namespace CpaManager.Tests
                 DrainSoftwareTasks(tasks);
                 Assert.Equal("first:Queued,first:Started,waiting:Queued,other:Queued,waiting:Cancelled,waiting:Done,first:Cancelled,first:Done,other:Started,other:Done",
                     string.Join(",", events), "cancelled jobs finish exactly once and other page continues");
+            }
+        }
+
+        private static void TestTaskCenterQueue()
+        {
+            var queue = new SoftwareTasks(1);
+            var session = TestSession(queue, new ReleaseState(new Dictionary<string, object>(), null));
+            var center = new TaskCenterViewModel(() => false);
+            var log = new OperationLog("test", delegate { }, null);
+            var portable = new PortableTasksViewModel(session, new List<Dictionary<string, object>>(), log) { Center = center };
+            var installers = new InstallerTasksViewModel(session, new List<Dictionary<string, object>>(), log) { Center = center };
+            var profile = new SoftwareProfile(new Dictionary<string, object> { { "name", "Test" }, { "id", "one" } });
+            var panel = new TaskCenterPanel(center, delegate { });
+            var started = new List<string>();
+            Action<SoftwareJob, SoftwareTaskEvent> receive = delegate(SoftwareJob job, SoftwareTaskEvent message)
+            {
+                if (message.Kind == SoftwareEventKind.Started) started.Add(job.Key);
+                SoftwareTasksViewModel model = job.Page == "custom" ? (SoftwareTasksViewModel)portable : installers;
+                model.Handle(job, message, profile);
+            };
+            using (var release = new ManualResetEventSlim())
+            using (var committing = new ManualResetEventSlim())
+            using (var finish = new ManualResetEventSlim())
+            {
+                queue.Submit("custom", "one", SoftwareJobKind.Download, delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
+                {
+                    release.Wait(5000);
+                    control.CheckCancel();
+                }, receive);
+                queue.Submit("custom", "middle", SoftwareJobKind.Download, delegate { throw new Exception("cancelled job started"); }, receive);
+                queue.Submit("installers", "one", SoftwareJobKind.Download, delegate(Action<SoftwareTaskEvent> emit, DownloadControl control)
+                {
+                    control.BeginCommit();
+                    committing.Set();
+                    finish.Wait(5000);
+                    emit(SoftwareTaskEvent.Downloaded(new InstallerDownloadResult(profile.Data, "tool.exe", false)));
+                }, receive);
+                try
+                {
+                    var active = center.Items[0];
+                    var waiting = center.Items[1];
+                    var other = center.Items[2];
+                    Assert.IsTrue(center.ButtonLabel.Contains("3") && waiting.State == "排队中" && !waiting.CanPause, "shared queue with running and waiting states");
+                    panel.Measure(new Size(758, 400));
+                    panel.Arrange(new Rect(0, 0, 758, 400));
+                    panel.UpdateLayout();
+                    var layout = (System.Windows.Controls.DockPanel)panel.Child;
+                    var body = (System.Windows.Controls.Grid)layout.Children[2];
+                    var table = (System.Windows.Controls.DataGrid)body.Children[0];
+                    var presenter = (System.Windows.Controls.ContentPresenter)table.Columns[5].GetCellContent(active);
+                    var buttons = (System.Windows.Controls.StackPanel)System.Windows.Media.VisualTreeHelper.GetChild(presenter, 0);
+                    var pause = (System.Windows.Controls.Button)buttons.Children[0];
+                    Assert.IsTrue(pause.Command == active.PauseCommand && pause.Visibility == Visibility.Visible, "visible pause button bound to the running task");
+                    pause.Command.Execute(null);
+                    Assert.IsTrue(portable.IsPaused && active.PauseLabel == "继续" && !other.CanPause, "pause targets only the current download");
+                    active.PauseCommand.Execute(null);
+                    Assert.IsFalse(portable.IsPaused, "resume via task center");
+                    var old = queue.GetJob("custom", "middle");
+                    waiting.CancelCommand.Execute(null);
+                    Assert.IsTrue(waiting.Outcome == TaskOutcome.Cancelled && !waiting.CanRetry && !queue.Contains("custom", "middle"), "only the waiting row removed");
+                    Assert.IsTrue(queue.Contains("custom", "one") && queue.Contains("installers", "one"), "same page and other page preserved");
+                    queue.Submit("custom", "middle", SoftwareJobKind.Download, delegate { }, receive);
+                    Assert.IsFalse(queue.Cancel(old), "stale button cannot cancel a replacement job");
+                    center.ClearCommand.Execute(null);
+                    Assert.Equal(3, center.Items.Count, "clear history keeps live tasks");
+                    active.CancelCommand.Execute(null);
+                    release.Set();
+                    DrainUntil(queue, () => committing.IsSet);
+                    Assert.IsTrue(!other.CanCancel && !other.CanPause && other.State == "写入中", "no controls in commit phase");
+                    other.CancelCommand.Execute(null);
+                    Assert.IsFalse(queue.GetJob("installers", "one").CancelRequested, "commit cannot be cancelled by the row");
+                    finish.Set();
+                    DrainSoftwareTasks(queue);
+                    Assert.IsTrue(active.Outcome == TaskOutcome.Cancelled && other.Outcome == TaskOutcome.Success &&
+                        other.Detail.Contains("安装包已就绪"), "distinguish cancellation and prepared package");
+                    Assert.Equal("custom\0one,installers\0one,custom\0middle", string.Join(",", started), "remaining jobs keep their order");
+                    Assert.IsTrue(center.Summary.Contains("成功 2") && center.Summary.Contains("已取消 1"), "summarize completed tasks");
+                }
+                finally
+                {
+                    release.Set();
+                    finish.Set();
+                    queue.CancelPage("custom");
+                    queue.CancelPage("installers");
+                    DrainSoftwareTasks(queue);
+                }
+            }
+        }
+
+        private static void TestTaskCenterRetry()
+        {
+            int requests = 0;
+            var queue = new SoftwareTasks(1);
+            var releases = new ReleaseState(new Dictionary<string, object>(), delegate
+            {
+                if (Interlocked.Increment(ref requests) == 1) throw new IOException("offline");
+                return new List<Dictionary<string, object>> { MakeDummyRelease("v1", false, "tool.zip") };
+            });
+            bool blocked = false;
+            var center = new TaskCenterViewModel(() => blocked);
+            var row = new Dictionary<string, object> { { "id", "tool" }, { "name", "Tool" }, { "repository", "https://github.com/owner/tool" } };
+            var rows = new List<Dictionary<string, object>> { row, new Dictionary<string, object> { { "id", "empty" }, { "name", "Empty" } } };
+            var model = new PortableTasksViewModel(TestSession(queue, releases), rows, new OperationLog("test", delegate { }, null)) { Center = center };
+            model.Check(true, null);
+            DrainSoftwareTasks(queue);
+            var failed = center.Items[0];
+            Assert.IsTrue(failed.CanRetry && failed.Detail == "offline" && center.Summary.Contains("跳过 1"), "failure and preflight skip are distinct");
+            blocked = true;
+            failed.RetryCommand.Execute(null);
+            Assert.IsFalse(model.Checking, "no submissions during shutdown or manager update");
+            blocked = false;
+            row["repository"] = "https://github.com/owner/different";
+            center.RetryFailedCommand.Execute(null);
+            Assert.IsFalse(model.Checking, "do not retry a different repository");
+            row["repository"] = "https://github.com/owner/tool";
+            center.RetryFailedCommand.Execute(null);
+            Assert.IsTrue(model.Checking && !failed.CanRetry, "retry consumed exactly once");
+            DrainSoftwareTasks(queue);
+            Assert.IsTrue(requests == 2 && center.Items[0].Outcome == TaskOutcome.Success && !center.RetryFailedCommand.CanExecute(null), "only failed checks retry");
+            var profile = new SoftwareProfile(row);
+            queue.Submit("custom", profile.Id, SoftwareJobKind.Download, delegate { throw new IOException("installation failed"); },
+                (job, message) => model.Handle(job, message, profile));
+            DrainSoftwareTasks(queue);
+            Assert.IsTrue(center.Items[0].Outcome == TaskOutcome.Failed && !center.Items[0].CanRetry, "never replay installation");
+            for (int i = 0; i < 205; i++) center.Skip(model, profile, "下载", "无需下载");
+            Assert.Equal(200, center.Items.Count, "bounded history");
+            center.ClearCommand.Execute(null);
+            Assert.IsTrue(center.Empty && center.Summary.Contains("跳过 0"), "clear resets counts");
+        }
+
+        private static void TestTaskCenterDownload()
+        {
+            using (var temp = new TempDir())
+            {
+                const string asset = "tool-setup-1.0.exe";
+                File.WriteAllBytes(Path.Combine(temp.Path, asset), new byte[1024]);
+                var row = new Dictionary<string, object> {
+                    { "id", "tool" }, { "name", "Tool" }, { "repository", "https://github.com/owner/tool" },
+                    { "selected_version", "v1.0" }, { "selected_asset", asset }
+                };
+                int requests = 0, launches = 0;
+                var releases = new ReleaseState(new Dictionary<string, object>(), delegate
+                {
+                    if (Interlocked.Increment(ref requests) == 1) throw new IOException("offline");
+                    return new List<Dictionary<string, object>> {
+                        MakeDummyRelease("v2.0", false, "tool-setup-2.0.exe"), MakeDummyRelease("v1.0", false, asset)
+                    };
+                });
+                var queue = new SoftwareTasks(1);
+                var center = new TaskCenterViewModel(() => false);
+                var model = new InstallerTasksViewModel(TestSession(queue, releases), new List<Dictionary<string, object>> { row },
+                    new OperationLog("test", delegate { }, null)) { Center = center };
+                string directory = temp.Path;
+                model.CurrentDirectory = () => directory;
+                model.LaunchRequested += delegate { launches++; };
+                model.SaveHistory = profile => true;
+                model.Run(InstallerAction.Download, true, null, directory);
+                DrainSoftwareTasks(queue);
+                var failed = center.Items[0];
+                Assert.IsTrue(failed.CanRetry, "download-only failure can retry");
+                directory = temp.Path + "-changed";
+                failed.RetryCommand.Execute(null);
+                directory = temp.Path;
+                row["selected_asset"] = "different.exe";
+                failed.RetryCommand.Execute(null);
+                row["selected_asset"] = asset;
+                row["selected_version"] = "v2.0";
+                failed.RetryCommand.Execute(null);
+                Assert.IsFalse(model.PendingDownloads, "refuse changed folder, asset or version");
+                row["selected_version"] = "v1.0";
+                failed.RetryCommand.Execute(null);
+                DrainSoftwareTasks(queue);
+                Assert.IsTrue(center.Items[0].Outcome == TaskOutcome.Success && center.Items[0].Detail.Contains("已就绪"), "download retried successfully");
+                Assert.IsTrue(requests == 2 && launches == 0 && new SoftwareProfile(row).SelectedVersion == "v1.0", "retry pins the old selection and never launches");
             }
         }
 

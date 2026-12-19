@@ -46,7 +46,8 @@ namespace CpaManager
         private delegate void Operation(NetworkRoute route, DownloadControl control, Action<SoftwareTaskEvent> emit,
             Action<double?, string> progress);
 
-        private bool Submit(SoftwareProfile profile, SoftwareJobKind kind, string prefix, Operation run, SoftwareTaskHandler handle)
+        private bool Submit(SoftwareProfile profile, SoftwareJobKind kind, string prefix, Operation run, SoftwareTaskHandler handle,
+            bool downloadOnly = false, string downloadDirectory = null)
         {
             string id = profile.Id;
             string repository = profile.Repository;
@@ -58,6 +59,11 @@ namespace CpaManager
                 },
                 delegate(SoftwareJob job, SoftwareTaskEvent message)
                 {
+                    if (message.Kind == SoftwareEventKind.Queued)
+                    {
+                        job.DownloadOnly = downloadOnly;
+                        job.DownloadDirectory = downloadDirectory;
+                    }
                     Dictionary<string, object> row = SoftwareProfiles.FindById(_profiles, id, repository);
                     if (message.IsReleaseResult && (row == null || _session != _releases.Current))
                     {
@@ -96,7 +102,7 @@ namespace CpaManager
         }
 
         public bool RunInstaller(SoftwareProfile row, InstallerAction action, string directory,
-            List<InstalledRecord> installedSnapshot, SoftwareTaskHandler handle)
+            List<InstalledRecord> installedSnapshot, SoftwareTaskHandler handle, bool retryDownload = false)
         {
             if (action == InstallerAction.Uninstall) throw new ArgumentOutOfRangeException("action");
             SoftwareProfile snapshot = row.Snapshot();
@@ -107,7 +113,8 @@ namespace CpaManager
             {
                 if (action != InstallerAction.Install || snapshot.Release == null)
                 {
-                    InstallerRefresh refresh = InstallerBackend.Refresh(snapshot, route, _session, check && !_allRows, action == InstallerAction.Install);
+                    InstallerRefresh refresh = InstallerBackend.Refresh(snapshot, route, _session, retryDownload || (check && !_allRows),
+                        retryDownload || action == InstallerAction.Install);
                     control.CheckCancel();
                     refresh.ApplyTo(snapshot);
                     emit(SoftwareTaskEvent.Refreshed(refresh));
@@ -120,14 +127,23 @@ namespace CpaManager
                         emit(SoftwareTaskEvent.SkipInstalled(snapshot));
                         return;
                     }
-                    if (InstallerBackend.SelectedAsset(snapshot.Data) == null || InstallerBackend.CachedDownload(snapshot.Data, true) != null) return;
+                    if (InstallerBackend.SelectedAsset(snapshot.Data) == null)
+                    {
+                        emit(SoftwareTaskEvent.Skipped("没有匹配的安装包。"));
+                        return;
+                    }
+                    if (InstallerBackend.CachedDownload(snapshot.Data, true) != null)
+                    {
+                        emit(SoftwareTaskEvent.Skipped("安装包已下载并通过校验。"));
+                        return;
+                    }
                 }
                 emit(SoftwareTaskEvent.Transfer);
                 string path;
                 Dictionary<string, object> prepared = InstallerBackend.Prepare(snapshot.Data, directory, route, progress, control, _workers, out path);
                 bool launch = action == InstallerAction.Install || action == InstallerAction.Update;
                 emit(SoftwareTaskEvent.Downloaded(new InstallerDownloadResult(prepared, path, launch)));
-            }, handle);
+            }, handle, action == InstallerAction.Download, directory);
         }
     }
 }

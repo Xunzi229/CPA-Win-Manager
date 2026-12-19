@@ -2,6 +2,7 @@ using System;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 
@@ -21,6 +22,8 @@ namespace CpaManager
         private readonly Grid _downloadMeter;
         private readonly Button _pauseTaskButton;
         private readonly Button _stopTaskButton;
+        private readonly Button _centerButton;
+        private readonly StackPanel _taskActions;
         private readonly Button _clearButton;
         private Action _onTogglePause;
         private Action _onStopTask;
@@ -93,9 +96,12 @@ namespace CpaManager
             Grid.SetColumn(_dragBar, 1);
             header.Children.Add(_dragBar);
 
-            StackPanel taskActions = new StackPanel();
-            taskActions.Orientation = Orientation.Horizontal;
-            taskActions.VerticalAlignment = VerticalAlignment.Center;
+            StackPanel taskActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _centerButton = new Button { Padding = new Thickness(10, 2, 10, 2), MinHeight = 24, Visibility = Visibility.Collapsed };
+            ApplyButtonStyle(_centerButton, "SoftAccentButton");
+            taskActions.Children.Add(_centerButton);
+            _taskActions = new StackPanel { Orientation = Orientation.Horizontal };
+            taskActions.Children.Add(_taskActions);
 
             _pauseTaskButton = new Button();
             _pauseTaskButton.Content = "⏸ 暂停";
@@ -104,7 +110,8 @@ namespace CpaManager
             _pauseTaskButton.Visibility = Visibility.Collapsed;
             ApplyButtonStyle(_pauseTaskButton, "SoftAccentButton");
             _pauseTaskButton.Click += delegate { if (_onTogglePause != null) _onTogglePause(); };
-            taskActions.Children.Add(_pauseTaskButton);
+            _pauseTaskButton.Margin = new Thickness(6, 0, 0, 0);
+            _taskActions.Children.Add(_pauseTaskButton);
 
             _stopTaskButton = new Button();
             _stopTaskButton.Content = "停止任务";
@@ -114,7 +121,7 @@ namespace CpaManager
             _stopTaskButton.Visibility = Visibility.Collapsed;
             ApplyButtonStyle(_stopTaskButton, "DangerButton");
             _stopTaskButton.Click += delegate { if (_onStopTask != null) _onStopTask(); };
-            taskActions.Children.Add(_stopTaskButton);
+            _taskActions.Children.Add(_stopTaskButton);
 
             Grid.SetColumn(taskActions, 2);
             header.Children.Add(taskActions);
@@ -153,7 +160,7 @@ namespace CpaManager
 
             HelpHintHelper.Attach(_dragBar, "上下拖动调整日志框高度，双击切换展开/默认高度；右键可查看更多选项。");
             HelpHintHelper.Attach(_pauseTaskButton, "暂停或继续当前下载任务。");
-            HelpHintHelper.Attach(_stopTaskButton, "停止或取消当前进行中的任务（已下载的分段缓存会保留）。");
+            HelpHintHelper.Attach(_stopTaskButton, "停止目标页面的全部任务。要单独取消一项，请打开任务中心。");
             HelpHintHelper.Attach(_clearButton, "清空当前运行日志内容。");
 
             _dragBar.MouseEnter += delegate { if (!_dragging) _handle.Background = AppTheme.Brush(AppTheme.PrimaryColor); };
@@ -196,13 +203,25 @@ namespace CpaManager
             }
         }
 
+        internal void AttachCenter(TaskCenterViewModel model, Action toggle)
+        {
+            _centerButton.SetBinding(Button.ContentProperty, new Binding("ButtonLabel") { Source = model });
+            _centerButton.Visibility = Visibility.Visible;
+            _centerButton.Click += delegate { toggle(); };
+        }
+
+        internal void ShowCenter(bool open)
+        {
+            _taskActions.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         public void SetTaskActionHandlers(Action onTogglePause, Action onStopTask)
         {
             _onTogglePause = onTogglePause;
             _onStopTask = onStopTask;
         }
 
-        public void UpdateTaskControls(bool canPause, bool isPaused, bool canCancel)
+        public void UpdateTaskControls(bool canPause, bool isPaused, bool canCancel, string stopLabel = "停止任务")
         {
             Visibility pauseVis = canPause ? Visibility.Visible : Visibility.Collapsed;
             if (_pauseTaskButton.Visibility != pauseVis) _pauseTaskButton.Visibility = pauseVis;
@@ -212,6 +231,7 @@ namespace CpaManager
                 _pauseTaskButton.Content = pauseText;
             }
             Visibility stopVis = canCancel ? Visibility.Visible : Visibility.Collapsed;
+            _stopTaskButton.Content = stopLabel;
             if (_stopTaskButton.Visibility != stopVis) _stopTaskButton.Visibility = stopVis;
         }
 

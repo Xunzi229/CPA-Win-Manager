@@ -322,7 +322,8 @@ namespace CpaManager
             return result;
         }
 
-        private static List<string> InstallationFiles(string root, string content, List<string> files, List<string> protectedPrefixes, Dictionary<string, Dictionary<string, object>> records, string repositoryLower)
+        private static List<string> InstallationFiles(string root, string content, List<string> files, List<string> protectedPrefixes,
+            Dictionary<string, Dictionary<string, object>> records, string repositoryLower, out List<string> replacements)
         {
             Dictionary<string, string> owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, Dictionary<string, object>> kv in records)
@@ -341,6 +342,7 @@ namespace CpaManager
 
             string resolvedRoot = FileSafety.GetFinalPath(root);
             List<string> selected = new List<string>();
+            replacements = new List<string>();
             for (int i = 0; i < files.Count; i++)
             {
                 string source = files[i];
@@ -355,7 +357,8 @@ namespace CpaManager
                     throw new InvalidOperationException("安装目标包含链接路径：" + rel.Replace('/', Path.DirectorySeparatorChar));
                 }
                 string key = rel.ToLowerInvariant();
-                if ((File.Exists(target) || Directory.Exists(target)) && IsProtected(key, protectedPrefixes))
+                bool exists = File.Exists(target);
+                if ((exists || Directory.Exists(target)) && IsProtected(key, protectedPrefixes))
                 {
                     continue;
                 }
@@ -393,6 +396,7 @@ namespace CpaManager
                 {
                     throw new InvalidOperationException("安装文件与已有目录冲突：" + rel.Replace('/', Path.DirectorySeparatorChar));
                 }
+                if (exists) replacements.Add(rel);
                 selected.Add(source);
             }
             return selected;
@@ -515,7 +519,9 @@ namespace CpaManager
                     string repoNorm = RepositoryUtil.Normalize(JsonUtil.GetString(release, "repository", ""));
                     string repoLower = repoNorm.ToLowerInvariant();
 
-                    files = InstallationFiles(root, content, files, protectedList, records, repoLower);
+                    // A null scope matches the entire directory, including unrelated applications.
+                    List<string> processScope;
+                    files = InstallationFiles(root, content, files, protectedList, records, repoLower, out processScope);
                     HashSet<string> owned = OwnedFiles(records.ContainsKey(repoLower) ? records[repoLower] : null);
                     for (int i = 0; i < files.Count; i++)
                     {
@@ -545,16 +551,15 @@ namespace CpaManager
 
                     if (cancel != null) cancel.CheckCancel();
 
-                    List<string> processScope = lowerName.EndsWith(".zip", StringComparison.Ordinal)
-                        ? null
-                        : new List<string> { GetRelativePosix(content, files[0]) };
-
-                    using (new ProcessServiceHelper.PausedServicesScope(root, processScope, report))
+                    using (processScope.Count == 0 ? null : new ProcessServiceHelper.PausedServicesScope(root, processScope, report))
                     {
-                        List<int> stopped = ProcessServiceHelper.StopDirectoryProcesses(root, 10, processScope);
-                        if (stopped.Count > 0 && report != null)
+                        if (processScope.Count > 0)
                         {
-                            report(82, "已关闭本次更新文件对应的运行程序：" + string.Join(", ", stopped));
+                            List<int> stopped = ProcessServiceHelper.StopDirectoryProcesses(root, 10, processScope);
+                            if (stopped.Count > 0 && report != null)
+                            {
+                                report(82, "已关闭本次更新文件对应的运行程序：" + string.Join(", ", stopped));
+                            }
                         }
                         if (cancel != null) cancel.CheckCancel();
 

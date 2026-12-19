@@ -82,6 +82,7 @@ mac/                            # macOS 独立实现
 - `SoftwareTasksViewModel` 不持有窗口或控件。`TaskProgressPanel` 通过 `INotifyPropertyChanged` 单向绑定状态、进度和可见性，暂停、继续和取消使用 `ICommand`。日志面板通过 `IManagerPage` 读取同一份状态，不再从按钮可见性反推任务能否暂停。安装向导收到 `Transfer` 后才支持暂停；进入提交阶段或进度达到 75% 时禁用暂停。进度照常刷新，仅重复下载日志按 1.5 秒间隔输出。
 - `PortableTasksViewModel` 汇总批量检查结果，并单独管理备份清理的取消与提交保护。`InstallerTasksViewModel` 管理已安装软件索引、批量跳过策略和下载历史合并。安装包即使在提交时收到取消请求，仍保存历史，但不请求启动安装器。
 - `SoftwareTaskSession` 在每次操作时捕获版本会话、网络路由和下载并发数，并按当前偏好读写版本目录。`SoftwareTaskBatch` 负责提交检查、免安装更新和安装包任务；`SoftwareTasks` 仍是唯一的共享队列，按页面和行 ID 去重，限制并发并处理取消。
+- `TaskCenterViewModel` 在 UI 线程按 `DownloadControl` 实例汇总项目和软件页的检查、下载与安装任务，不另建调度队列。单项取消核对任务实例，排队取消仍交付 `Cancelled` 和 `Done`。历史仅保留最近 200 条结束记录。重试使用当前网络设置重新提交，核对版本会话、软件源、选择和目录，不重放安装操作。
 - 工作线程只使用提交时的参数和快照。回调在界面线程上用 `SoftwareProfiles` 核对行 ID 和原仓库地址，旧会话的版本结果转为 `StaleRelease`，但仍处理 `Done`。`InstallerDownloadResult` 只携带历史、文件路径和启动意图，不回写旧版本或附件选择。
 - `SoftwareProfiles.FindByRepository` 对新增和编辑的软件源做规范化查重。`ProfileAutoSave` 合并 600 毫秒内的保存请求，页面或管理器忙时延后；显式保存和页面销毁时停止计时。页面各自保留输入校验、失败提示和安装确认。
 

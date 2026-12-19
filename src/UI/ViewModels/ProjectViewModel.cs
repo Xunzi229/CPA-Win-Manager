@@ -310,6 +310,14 @@ namespace CpaManager
                 }));
             ActiveControl = operation.Control;
             _cancellable = network;
+            if (Center != null && network)
+            {
+                var item = Center.Begin(this, ActiveControl, "", _backend.DisplayName,
+                    action == ProjectAction.Check ? "检查更新" : "安装 / 更新", RequestStop,
+                    action == ProjectAction.Check ? CheckRetry(Target, session.Id) : null);
+                item.Update(action == ProjectAction.Check ? "检查中" : "准备中", Target);
+                operation.Control.CommitStarted = () => _events.Enqueue(RefreshControls);
+            }
             SetProgress(0);
             PublishState();
             RefreshControls();
@@ -326,8 +334,32 @@ namespace CpaManager
                 {
                     if (failure == null) failure = OperationFailure.FromException(error);
                 }
-                _events.Enqueue(() => Finish(failure));
+                _events.Enqueue(delegate
+                {
+                    var item = Center == null ? null : Center.Find(operation.Control);
+                    if (item != null && action == ProjectAction.Check && session != _settings.Releases.Current)
+                    {
+                        item.SkipReason = "版本偏好已更改，已忽略旧检查结果。";
+                        item.Retry = null;
+                    }
+                    else if (item != null && failure == null && !operation.Control.IsCancelled)
+                    {
+                        item.Completion = action == ProjectAction.Install ? "安装完成。" :
+                            string.IsNullOrEmpty(_remoteVersion) ? "检查完成。" : "检查完成：" + _remoteVersion;
+                    }
+                    Finish(failure);
+                });
             });
+        }
+
+        private Func<bool> CheckRetry(string target, Guid session)
+        {
+            return delegate
+            {
+                if (!CanEdit || Target != target || _settings.Releases.Current.Id != session) return false;
+                Run(ProjectAction.Check);
+                return Busy;
+            };
         }
 
         private void Report(double? percent, string text)
@@ -343,6 +375,11 @@ namespace CpaManager
                 RefreshControls();
             }
             Status = message;
+            var item = Center == null ? null : Center.Find(ActiveControl);
+            if (item != null)
+            {
+                item.Update(download ? "下载中" : "进行中", message);
+            }
             if (!_showProgress)
             {
                 _showProgress = true;
@@ -360,6 +397,7 @@ namespace CpaManager
 
         private void Finish(OperationFailure failure)
         {
+            if (Center != null) Center.Finish(ActiveControl, failure);
             ActiveControl.Dispose();
             ActiveControl = null;
             PauseAllowed = false;

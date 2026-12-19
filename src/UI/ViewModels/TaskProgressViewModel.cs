@@ -10,6 +10,8 @@ namespace CpaManager
 
         public readonly string PageKey;
         public readonly OperationLog Log;
+        internal TaskCenterViewModel Center { get; set; }
+        internal bool Controls(DownloadControl control) { return control != null && ActiveControl == control; }
         public RelayCommand PauseCommand { get; private set; }
         public RelayCommand CancelCommand { get; private set; }
         public event Action ControlsChanged;
@@ -55,6 +57,8 @@ namespace CpaManager
             Notify("CanCancel");
             PauseCommand.Refresh();
             CancelCommand.Refresh();
+            var item = Center == null ? null : Center.Find(ActiveControl);
+            if (item != null) item.Refresh();
             if (ControlsChanged != null) ControlsChanged();
         }
 
