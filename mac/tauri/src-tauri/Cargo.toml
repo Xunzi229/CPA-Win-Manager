@@ -1,6 +1,6 @@
 [package]
 name = "cpa-mac-manager"
-version = "1.5.25"
+version = "1.5.26"
 description = "CPA Mac Manager - Standalone Desktop Client"
 edition = "2021"
 
