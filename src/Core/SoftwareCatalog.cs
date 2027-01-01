@@ -50,7 +50,7 @@ namespace CpaManager
                 new string[] { "Nomo", "所见即所得 Markdown 编辑器", "Xunzi229/nomo" }
             }),
             new GroupDef("网络 / 代理", new string[][] {
-                new string[] { "FlClash", "基于 ClashMeta 的跨平台代理客户端", "chen08209/FlClash" },
+                new string[] { "FlClash", "基于 ClashMeta 的跨平台代理客户端", "concord-net/FlClash" },
                 new string[] { "v2rayN", "支持 Xray 和 sing-box 的代理客户端", "2dust/v2rayN" },
                 new string[] { "Clash Verge Rev", "基于 Tauri 的代理客户端", "clash-verge-rev/clash-verge-rev" },
                 new string[] { "Sparkle", "基于 Mihomo 的代理客户端", "xishang0128/sparkle" },

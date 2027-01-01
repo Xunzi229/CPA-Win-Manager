@@ -9,6 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 
+use crate::commands::normalize_repository;
 use crate::state::{commit_config, ActiveJob, AppState, JobQueue, SavedConfig};
 
 static NEXT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -81,14 +82,32 @@ fn apply_event(cfg: &mut SavedConfig, event: &Value) -> Result<(), String> {
     match event["type"].as_str().unwrap_or("") {
         "record" => {
             let records = if event["mode"] == "portable" { &mut cfg.portable } else { &mut cfg.packages };
-            if let Some(record) = records.iter_mut().find(|record| record.id == event["id"] && record.repository == event["repository"]) {
+            if let Some(index) = records.iter().position(|record| record.id == event["id"] && record.repository == event["repository"]) {
+                if let Some(target) = event["value"]["repository"].as_str() {
+                    let repo = normalize_repository(target)?;
+                    if records.iter().any(|r| r.id != event["id"] && normalize_repository(&r.repository).ok().is_some_and(|v| v.eq_ignore_ascii_case(&repo))) {
+                        return Err(format!("迁移后的 GitHub 地址已由另一行使用：{repo}"));
+                    }
+                    records[index].repository = repo;
+                }
+                let record = &mut records[index];
+                match event["value"]["prerelease_once"].as_bool() {
+                    Some(true) if !record.prerelease_once => {
+                        record.regular_release = Some(Box::new(record.clone()));
+                        record.prerelease_once = true;
+                    }
+                    Some(false) => record.restore_regular_release(),
+                    _ => {}
+                }
                 let mut value = serde_json::to_value(&*record).map_err(|error| error.to_string())?;
                 for field in ["local", "latest", "asset", "update", "selected_tag", "selected_asset", "preferred_asset", "installed_id", "installed_name", "installed_version", "installed_dir", "installed_auto_disabled"] {
                     if let Some(update) = event["value"].get(field) {
                         value[field] = update.clone();
                     }
                 }
-                *record = serde_json::from_value(value).map_err(|error| error.to_string())?;
+                let mut updated: crate::state::SoftwareRecord = serde_json::from_value(value).map_err(|error| error.to_string())?;
+                updated.regular_release = record.regular_release.take();
+                *record = updated;
             }
         }
         "project" => {
@@ -446,10 +465,10 @@ pub fn start(app: AppHandle, request: Value) -> Result<Value, String> {
             if restart { crate::lifecycle::restart_ready(&app).await; break; }
             let Some((next_id, mut next_request)) = next else { break };
             if let Ok(cfg) = state.config.lock() {
-                if let Ok(cfg_value) = serde_json::to_value(&*cfg) {
-                    next_request["generation"] = json!(cfg.generation);
-                    next_request["config"] = cfg_value;
-                }
+                let mut current = cfg.clone();
+                current.restore_regular_releases();
+                next_request["generation"] = json!(current.generation);
+                next_request["config"] = json!(current);
             }
             current_id = next_id;
             current_request = next_request;
@@ -512,6 +531,34 @@ mod tests {
         apply_event(&mut cfg, &json!({"type":"record", "mode":"package", "id":"test", "repository":"different/test",
             "value":{"selected_tag":"v4", "selected_asset":"wrong.zip"}})).unwrap();
         assert_eq!(cfg.packages[0].selected_tag, "v2");
+    }
+
+    #[test]
+    fn repository_transfer_survives_a_temporary_prerelease_check() {
+        let mut cfg = SavedConfig::default();
+        cfg.packages.push(serde_json::from_value(json!({
+            "id":"app", "name":"App", "repository":"old/app", "directory":"", "preserve":"",
+            "latest":"v1", "asset":"app.dmg", "local":"v1", "update":false
+        })).unwrap());
+        let target = "https://github.com/new/app";
+        let preview = json!({"type":"record", "mode":"package", "id":"app", "repository":"old/app",
+            "value":{"repository":target, "latest":"v2-beta", "selected_tag":"v2-beta", "prerelease_once":true}});
+        apply_event(&mut cfg, &preview).unwrap();
+        apply_event(&mut cfg, &json!({"type":"record", "mode":"package", "id":"app", "repository":target,
+            "value":{"selected_asset":"beta.dmg"}})).unwrap();
+        assert_eq!(cfg.packages[0].selected_asset, "beta.dmg");
+        assert!(cfg.packages[0].prerelease_once && !cfg.prerelease);
+        let mut saved = cfg.packages[0].clone();
+        saved.restore_regular_release();
+        assert_eq!(saved.repository, target);
+        assert_eq!(saved.latest, "v1");
+        assert!(saved.selected_asset.is_empty() && saved.selected_tag.is_empty());
+        assert!(serde_json::to_value(saved).unwrap().get("prerelease_once").is_none());
+        apply_event(&mut cfg, &json!({"type":"record", "mode":"package", "id":"app", "repository":target,
+            "value":{"latest":"v2", "prerelease_once":false}})).unwrap();
+        apply_event(&mut cfg, &preview).unwrap();
+        assert_eq!(cfg.packages[0].latest, "v2");
+        assert!(!cfg.packages[0].prerelease_once);
     }
 
     #[test]

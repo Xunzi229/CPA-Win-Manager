@@ -15,6 +15,8 @@ namespace CpaManager
         private readonly ManagerSettings _settings;
         private readonly OperationLog _log;
         private readonly DispatcherTimer _saveTimer;
+        private readonly TabItem _networkTab;
+        private readonly TabItem _downloadTab;
         private readonly CheckBox _proxyEnabledCheck;
         private readonly TextBox _proxyEntry;
         private readonly TextBox _downloadDirEntry;
@@ -37,7 +39,8 @@ namespace CpaManager
             Title = "设置";
             Owner = owner;
             ResizeMode = ResizeMode.NoResize;
-            SizeToContent = SizeToContent.WidthAndHeight;
+            Width = 600;
+            Height = Math.Min(440, SystemParameters.WorkArea.Height - 16);
             Background = AppTheme.Brush(AppTheme.WindowBgColor);
             AppTheme.ApplyWindowRendering(this);
             if (owner.Icon != null) Icon = owner.Icon;
@@ -46,55 +49,50 @@ namespace CpaManager
             _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _saveTimer.Tick += delegate { _saveTimer.Stop(); Persist(true); };
 
-            StackPanel body = new StackPanel { Margin = new Thickness(20), Width = 540 };
+            Grid body = new Grid { Margin = new Thickness(18, 16, 18, 12) };
+            body.RowDefinitions.Add(new RowDefinition());
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var network = new StackPanel();
+            var downloads = new StackPanel();
+            var features = new StackPanel();
+            var updates = new StackPanel();
+            _networkTab = SettingsTab("网络设置", network);
+            _downloadTab = SettingsTab("下载设置", downloads);
+            var pages = new TabControl();
+            pages.Items.Add(_networkTab);
+            pages.Items.Add(_downloadTab);
+            pages.Items.Add(SettingsTab("功能页面", features));
+            pages.Items.Add(SettingsTab("版本更新", updates));
+            body.Children.Add(pages);
 
             // Proxy
-            _proxyEnabledCheck = new CheckBox { Content = "启用代理", IsChecked = settings.ProxyEnabled, Margin = new Thickness(0, 0, 0, 6) };
-            body.Children.Add(_proxyEnabledCheck);
+            _proxyEnabledCheck = new CheckBox
+            {
+                Content = "启用 HTTP/HTTPS 代理",
+                IsChecked = settings.ProxyEnabled,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            network.Children.Add(_proxyEnabledCheck);
 
             _proxyEntry = new TextBox { Text = settings.ProxyUrl };
-            body.Children.Add(_proxyEntry);
-
-            body.Children.Add(new TextBlock
-            {
-                Text = "HTTP/HTTPS · 例如 http://127.0.0.1:7890",
-                Margin = new Thickness(0, 6, 0, 4)
-            });
-            body.Children.Add(new Separator { Margin = new Thickness(0, 10, 0, 10), Background = AppTheme.Brush(AppTheme.BorderLightColor) });
-
-            // Unified installer download dir
-            body.Children.Add(new TextBlock { Text = "统一安装器下载目录", Margin = new Thickness(0, 0, 0, 6) });
-            Grid dlRow = new Grid();
-            dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _downloadDirEntry = new TextBox { Text = settings.InstallerDownloadDirectory };
-            Grid.SetColumn(_downloadDirEntry, 0);
-            dlRow.Children.Add(_downloadDirEntry);
-
-            Button browseBtn = new Button { Content = "选择目录", Margin = new Thickness(8, 0, 0, 0) };
-            browseBtn.Click += delegate
-            {
-                string picked = FolderPicker.PickFolder(this, "选择统一安装器下载目录", _downloadDirEntry.Text);
-                if (!string.IsNullOrEmpty(picked)) _downloadDirEntry.Text = picked;
-            };
-            Grid.SetColumn(browseBtn, 1);
-            dlRow.Children.Add(browseBtn);
-            body.Children.Add(dlRow);
-
-            body.Children.Add(new TextBlock
-            {
-                Text = "所有安装向导软件共用此目录；免安装软件安装到各自已选目录。",
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
-                Margin = new Thickness(0, 4, 0, 10)
-            });
+            network.Children.Add(_proxyEntry);
+            network.Children.Add(Hint("用于版本查询和 GitHub 官方源下载。地址示例 http://127.0.0.1:7890"));
+            network.Children.Add(Divider());
 
             // GitHub mirror
-            Grid srcRow = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            Grid srcRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
             srcRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             srcRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            srcRow.Children.Add(new TextBlock { Text = "GitHub 下载源", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+            srcRow.Children.Add(new TextBlock
+            {
+                Text = "GitHub 下载源",
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 12, 0)
+            });
 
             _sourceCombo = new ComboBox();
             string currentMirror = settings.GitHubMirror ?? "";
@@ -108,25 +106,19 @@ namespace CpaManager
             _sourceCombo.SelectedItem = matchedSource;
             Grid.SetColumn(_sourceCombo, 1);
             srcRow.Children.Add(_sourceCombo);
-            body.Children.Add(srcRow);
+            network.Children.Add(srcRow);
 
             _mirrorEntry = new TextBox { Text = currentMirror, IsEnabled = matchedSource == "自定义反代" };
-            body.Children.Add(_mirrorEntry);
+            network.Children.Add(_mirrorEntry);
 
             _mirrorUseProxyCheck = new CheckBox
             {
-                Content = "镜像下载使用上方 HTTP/HTTPS 代理（默认直连）",
+                Content = "镜像下载也使用上方代理",
                 IsChecked = settings.MirrorUseProxy,
-                Margin = new Thickness(0, 6, 0, 0)
+                Margin = new Thickness(0, 12, 0, 0)
             };
-            body.Children.Add(_mirrorUseProxyCheck);
-
-            body.Children.Add(new TextBlock
-            {
-                Text = "第三方镜像默认直连；官方源和版本查询使用上方代理设置。",
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
-                Margin = new Thickness(0, 4, 0, 6)
-            });
+            network.Children.Add(_mirrorUseProxyCheck);
+            network.Children.Add(Hint("第三方镜像默认直连。选择“自定义反代”后可编辑镜像地址。"));
 
             _sourceCombo.SelectionChanged += delegate
             {
@@ -145,18 +137,30 @@ namespace CpaManager
                 OnChanged();
             };
 
-            body.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8), Background = AppTheme.Brush(AppTheme.BorderLightColor) });
+            // Unified installer download dir
+            downloads.Children.Add(Heading("统一安装器下载目录"));
+            Grid dlRow = new Grid();
+            dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            dlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _downloadDirEntry = new TextBox { Text = settings.InstallerDownloadDirectory };
+            Grid.SetColumn(_downloadDirEntry, 0);
+            dlRow.Children.Add(_downloadDirEntry);
+
+            Button browseBtn = new Button { Content = "选择目录", Margin = new Thickness(8, 0, 0, 0) };
+            browseBtn.Click += delegate
+            {
+                string picked = FolderPicker.PickFolder(this, "选择统一安装器下载目录", _downloadDirEntry.Text);
+                if (!string.IsNullOrEmpty(picked)) _downloadDirEntry.Text = picked;
+            };
+            Grid.SetColumn(browseBtn, 1);
+            dlRow.Children.Add(browseBtn);
+            downloads.Children.Add(dlRow);
+            downloads.Children.Add(Hint("安装向导软件共用此目录。免安装软件仍使用各自选定的目录。"));
+            downloads.Children.Add(Divider());
 
             // Workers
-            StackPanel workerHeader = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-            workerHeader.Children.Add(new TextBlock { Text = "并发下载分块数" });
-            workerHeader.Children.Add(new TextBlock
-            {
-                Text = string.Format(CultureInfo.InvariantCulture, "（范围 {0} ~ {1} · 自动限制）", DownloadEngine.MinWorkers, DownloadEngine.MaxWorkers),
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
-                Margin = new Thickness(4, 0, 0, 0)
-            });
-            body.Children.Add(workerHeader);
+            downloads.Children.Add(Heading("并发下载分块数"));
 
             StackPanel workersRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 4) };
             Button minusBtn = new Button { Content = "−", Width = 32, Padding = new Thickness(2), FontWeight = FontWeights.Bold };
@@ -202,47 +206,42 @@ namespace CpaManager
                 chip.Click += delegate { _workersEntry.Text = presetVal.ToString(CultureInfo.InvariantCulture); };
                 workersRow.Children.Add(chip);
             }
-            body.Children.Add(workersRow);
-
-            body.Children.Add(new TextBlock
-            {
-                Text = string.Format(CultureInfo.InvariantCulture,
-                    "每个大文件多线程分段加速下载；大于 {0} 自动限制为 {0}，小于 {1} 自动限制为 {1}。",
-                    DownloadEngine.MaxWorkers, DownloadEngine.MinWorkers),
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
-                Margin = new Thickness(0, 6, 0, 10)
-            });
+            downloads.Children.Add(workersRow);
+            downloads.Children.Add(Hint(string.Format(CultureInfo.InvariantCulture,
+                "大文件可分块并行下载。分块数会自动限制在 {0} 到 {1} 之间。",
+                DownloadEngine.MinWorkers, DownloadEngine.MaxWorkers)));
 
             // Feature tabs
-            GroupBox tabsArea = new GroupBox { Header = "集成功能", Margin = new Thickness(0, 0, 0, 12) };
-            StackPanel tabsContent = new StackPanel();
+            features.Children.Add(Heading("页面显示与顺序"));
             Grid tabsGrid = new Grid();
             tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            tabsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            tabsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            for (int i = 0; i < AppConfig.TabKeys.Length; i++)
+            for (int i = 0; i < settings.TabOrder.Count; i++)
             {
-                string key = AppConfig.TabKeys[i];
-                bool isSel = settings.VisibleTabs.Contains(key);
+                tabsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                string key = settings.TabOrder[i];
                 Border card = new Border
                 {
                     CornerRadius = new CornerRadius(6),
                     BorderThickness = new Thickness(1),
-                    Padding = new Thickness(10, 8, 10, 8),
-                    Margin = new Thickness(i % 2 == 0 ? 0 : 4, 0, i % 2 == 0 ? 4 : 0, 8)
+                    Cursor = Cursors.Hand,
+                    Padding = new Thickness(12, 9, 12, 9),
+                    Margin = new Thickness(0, 0, 6, 6)
                 };
                 CheckBox chk = new CheckBox
                 {
                     Content = AppConfig.TabTitles[key],
-                    IsChecked = isSel,
+                    IsChecked = settings.VisibleTabs.Contains(key),
+                    TabIndex = i * 3,
                     FontSize = 13
                 };
                 card.Child = chk;
-                Grid.SetRow(card, i / 2);
-                Grid.SetColumn(card, i % 2);
+                Grid.SetRow(card, i);
                 tabsGrid.Children.Add(card);
+                AddMoveButton(tabsGrid, i, -1);
+                AddMoveButton(tabsGrid, i, 1);
 
                 _tabChecks[key] = chk;
                 _tabCards[key] = card;
@@ -250,38 +249,30 @@ namespace CpaManager
 
                 card.MouseEnter += delegate { PaintTabCard(key, true); };
                 card.MouseLeave += delegate { PaintTabCard(key, false); };
-                chk.Click += delegate { ToggleTab(key); };
+                card.MouseLeftButtonUp += delegate(object sender, MouseButtonEventArgs e)
+                {
+                    if (e.OriginalSource != card) return;
+                    chk.IsChecked = chk.IsChecked != true;
+                    SaveTabSettings(key);
+                };
+                chk.Click += delegate { SaveTabSettings(key); };
             }
-            tabsContent.Children.Add(tabsGrid);
-            tabsContent.Children.Add(new TextBlock
-            {
-                Text = "取消勾选后隐藏对应功能页面，至少保留一个。",
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor)
-            });
-            tabsArea.Content = tabsContent;
-            body.Children.Add(tabsArea);
+            features.Children.Add(tabsGrid);
+            features.Children.Add(Hint("勾选要显示的页面，至少保留一个。隐藏的页面也可调整顺序。"));
 
             // Prerelease
-            GroupBox preArea = new GroupBox { Header = "预发版本设置", Margin = new Thickness(0, 0, 0, 12) };
-            StackPanel preContent = new StackPanel();
+            updates.Children.Add(Heading("版本偏好"));
             _prereleaseCheck = new CheckBox
             {
                 Content = "包含预发布版本 (Pre-release)",
-                IsChecked = settings.IncludePrerelease,
-                Margin = new Thickness(0, 0, 0, 4)
+                IsChecked = settings.IncludePrerelease
             };
-            preContent.Children.Add(_prereleaseCheck);
-            preContent.Children.Add(new TextBlock
-            {
-                Text = "勾选后在检查更新与拉取新版本时，将包含并优先升级到最新预发版本（支持所有软件及管理器）。",
-                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
-                TextWrapping = TextWrapping.Wrap
-            });
-            preArea.Content = preContent;
-            body.Children.Add(preArea);
+            updates.Children.Add(_prereleaseCheck);
+            updates.Children.Add(Hint("开启后，所有软件和管理器都会检查预发布版。\n如只需获取一次，请在软件列表中右键选择“获取预发布版（仅本次）”。"));
+            updates.Children.Add(Divider());
 
             // Manager update
-            GroupBox updateArea = new GroupBox { Header = "管理器更新", Margin = new Thickness(0, 0, 0, 14) };
+            updates.Children.Add(Heading("管理器更新"));
             var updContent = new StackPanel { DataContext = update };
             var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
             status.SetBinding(TextBlock.TextProperty, new Binding("Status"));
@@ -309,11 +300,10 @@ namespace CpaManager
             };
             updBtns.Children.Add(relPageBtn);
             updContent.Children.Add(updBtns);
-            updateArea.Content = updContent;
-            body.Children.Add(updateArea);
+            updates.Children.Add(updContent);
 
             // Footer
-            Grid footer = new Grid();
+            Grid footer = new Grid { Margin = new Thickness(2, 12, 0, 0) };
             footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -332,6 +322,7 @@ namespace CpaManager
             doneBtn.Click += delegate { CloseWithCheck(true); };
             Grid.SetColumn(doneBtn, 1);
             footer.Children.Add(doneBtn);
+            Grid.SetRow(footer, 1);
             body.Children.Add(footer);
 
             Content = body;
@@ -368,6 +359,42 @@ namespace CpaManager
             };
         }
 
+        private static TabItem SettingsTab(string title, StackPanel content)
+        {
+            content.Margin = new Thickness(20, 18, 20, 18);
+            return new TabItem
+            {
+                Header = title,
+                Width = 132,
+                Content = new ScrollViewer
+                {
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    Content = content
+                }
+            };
+        }
+
+        private static TextBlock Heading(string text)
+        {
+            return new TextBlock { Text = text, FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) };
+        }
+
+        private static TextBlock Hint(string text)
+        {
+            return new TextBlock
+            {
+                Text = text,
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = AppTheme.Brush(AppTheme.TextMutedColor),
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+        }
+
+        private static Separator Divider()
+        {
+            return new Separator { Margin = new Thickness(0, 16, 0, 16), Background = AppTheme.Brush(AppTheme.BorderLightColor) };
+        }
+
         private void PaintTabCard(string key, bool hover)
         {
             Border card = _tabCards[key];
@@ -378,17 +405,40 @@ namespace CpaManager
             card.Background = AppTheme.Brush(bgCol);
         }
 
-        private void ToggleTab(string key)
+        private void AddMoveButton(Grid grid, int row, int offset)
         {
-            List<string> selected = new List<string>();
-            for (int i = 0; i < AppConfig.TabKeys.Length; i++)
+            int column = offset < 0 ? 1 : 2;
+            var button = new Button
             {
-                string tk = AppConfig.TabKeys[i];
-                if (_tabChecks[tk].IsChecked == true) selected.Add(tk);
+                Content = offset < 0 ? "↑ 上移" : "↓ 下移",
+                IsEnabled = row + offset >= 0 && row + offset < _settings.TabOrder.Count,
+                TabIndex = row * 3 + column,
+                Padding = new Thickness(9, 2, 9, 2),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            button.Click += delegate { SaveTabSettings(_settings.TabOrder[row], offset); };
+            Grid.SetRow(button, row);
+            Grid.SetColumn(button, column);
+            grid.Children.Add(button);
+        }
+
+        private void SaveTabSettings(string key, int offset = 0)
+        {
+            var order = new List<string>(_settings.TabOrder);
+            int row = order.IndexOf(key);
+            if (offset != 0)
+            {
+                order[row] = order[row + offset];
+                order[row + offset] = key;
             }
             try
             {
-                _settings.SetVisibleTabs(selected);
+                _settings.SetVisibleTabs(order.FindAll(k => _tabChecks[k].IsChecked == true), order);
+                for (int i = 0; i < order.Count; i++)
+                {
+                    Grid.SetRow(_tabCards[order[i]], i);
+                    _tabChecks[order[i]].TabIndex = i * 3;
+                }
                 _noticeText.Text = "已保存";
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.SuccessColor);
             }
@@ -398,7 +448,7 @@ namespace CpaManager
                 _noticeText.Text = _log.Report("页面设置保存失败", ex);
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.DangerColor);
             }
-            PaintTabCard(key, true);
+            PaintTabCard(key, _tabCards[key].IsMouseOver);
         }
 
         private void OnChanged()
@@ -439,10 +489,17 @@ namespace CpaManager
             {
                 _noticeText.Text = _log.Report("设置保存失败", ex);
                 _noticeText.Foreground = AppTheme.Brush(AppTheme.DangerColor);
-                if (!quiet)
+                if (!quiet && ex is ArgumentException)
                 {
-                    if (ex.Message.Contains("下载分块数")) _workersEntry.Focus();
-                    else _proxyEntry.Focus();
+                    TextBox field;
+                    if (ex.Message.Contains("下载分块数")) field = _workersEntry;
+                    else if (ex.Message.Contains("反代地址")) field = _mirrorEntry;
+                    else if (ex.Message.Contains("代理")) field = _proxyEntry;
+                    else field = _downloadDirEntry;
+                    var tab = field == _workersEntry || field == _downloadDirEntry ? _downloadTab : _networkTab;
+                    tab.IsSelected = true;
+                    UpdateLayout();
+                    field.Focus();
                 }
                 return false;
             }

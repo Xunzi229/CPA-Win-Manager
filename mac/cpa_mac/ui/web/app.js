@@ -54,7 +54,27 @@ document.addEventListener("DOMContentLoaded", () => {
 async function handleClick(event) {
   if (closing || updatingManager) return;
   const target = event.target.closest?.("button, a") || event.target;
+  if (target === rowPrereleaseMenu) {
+    return await withBusyButton(menuCheckButton, () => runRowAction(menuCheckButton, true));
+  }
   return await withBusyButton(target, () => performClick(event));
+}
+
+async function runRowAction(button, prereleaseOnce = false) {
+  const {rowCheck, rowInstall, id} = button.dataset;
+  const mode = rowCheck || rowInstall;
+  const action = rowCheck ? "check" : "install";
+  const body = {id, force: Boolean(rowCheck)};
+  if (rowCheck) {
+    clearInlineOptions(id);
+    if (prereleaseOnce) body.prerelease_once = true;
+  } else {
+    const rows = mode === "portable" ? state.portable : state.packages;
+    if (rows.find(row => row.id === id)?.prerelease_once) body.prerelease_once = true;
+  }
+  const data = await api(`/api/software/${mode}/${action}`, body);
+  if (data?.job_id) await poll(data.job_id, rowCheck ? () => clearInlineOptions(id) : null, null, action);
+  else await refresh();
 }
 
 async function performClick(event) {
@@ -316,25 +336,7 @@ async function performClick(event) {
   }
 
   if (target.dataset.rowCheck || target.dataset.rowInstall) {
-    const rowMode = target.dataset.rowCheck || target.dataset.rowInstall;
-    const rowAction = target.dataset.rowCheck ? "check" : "install";
-    const id = target.dataset.id;
-    if (rowAction === "check") {
-      delete inlineReleases[id];
-      delete inlineAssets[id];
-      delete inlineFailedAt[id];
-    }
-    try {
-      const data = await api(`/api/software/${rowMode}/${rowAction}`, {id, force: rowAction === "check"});
-      if (data && data.job_id) {
-        await poll(data.job_id, rowAction === "check" ? () => {
-          delete inlineReleases[id];
-          delete inlineAssets[id];
-        } : null, null, rowAction);
-      }
-      else await refresh();
-    } catch (err) { reportFailure("操作失败", err); }
-    return;
+    return await runRowAction(target);
   }
   if (target.dataset.rowUninstall) {
     const id = target.dataset.id;
@@ -477,23 +479,28 @@ async function performClick(event) {
   }
 }
 
+const rowMenu = document.getElementById("row-menu");
+const rowPrereleaseMenu = document.getElementById("row-prerelease-menu");
 const rowRemoveMenu = document.getElementById("row-remove-menu");
+let menuCheckButton;
 
 document.body.addEventListener("contextmenu", event => {
-  rowRemoveMenu.classList.add("hidden");
+  rowMenu.classList.add("hidden");
   const row = event.target.closest("tr[data-mode][data-id]");
   if (!row) return;
   event.preventDefault();
+  menuCheckButton = row.querySelector("button[data-row-check]");
+  rowPrereleaseMenu.disabled = menuCheckButton.disabled || row.querySelector("button[data-row-install]").disabled;
   rowRemoveMenu.dataset.remove = row.dataset.mode;
   rowRemoveMenu.dataset.id = row.dataset.id;
-  rowRemoveMenu.classList.remove("hidden");
-  rowRemoveMenu.style.left = `${Math.min(event.clientX, window.innerWidth - rowRemoveMenu.offsetWidth)}px`;
-  rowRemoveMenu.style.top = `${Math.min(event.clientY, window.innerHeight - rowRemoveMenu.offsetHeight)}px`;
-  rowRemoveMenu.focus();
+  rowMenu.classList.remove("hidden");
+  rowMenu.style.left = `${Math.min(event.clientX, window.innerWidth - rowMenu.offsetWidth)}px`;
+  rowMenu.style.top = `${Math.min(event.clientY, window.innerHeight - rowMenu.offsetHeight)}px`;
+  (rowPrereleaseMenu.disabled ? rowRemoveMenu : rowPrereleaseMenu).focus();
 });
 
 document.body.addEventListener("click", async event => {
-  rowRemoveMenu.classList.add("hidden");
+  rowMenu.classList.add("hidden");
   const link = typeof event?.target?.closest === "function" ? event.target.closest("a[href]") : null;
   if (link && typeof link.getAttribute === "function") {
     const href = (link.getAttribute("href") || "").trim();
@@ -582,7 +589,7 @@ document.body.addEventListener("focusout", async event => {
 });
 
 document.body.addEventListener("keydown", event => {
-  if (event.key === "Escape") rowRemoveMenu.classList.add("hidden");
+  if (event.key === "Escape") rowMenu.classList.add("hidden");
   const target = event.target;
   if (target && (target.id === "dir-cli" || target.id === "dir-plus")) {
     if (event.key === "Enter") {

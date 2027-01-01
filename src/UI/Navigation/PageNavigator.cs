@@ -66,7 +66,6 @@ namespace CpaManager
             };
             var tab = new TabItem { Header = header, Content = scroller };
             _entries.Add(new Entry { Key = key, Tab = tab, Page = page, Model = model });
-            Tabs.Items.Add(tab);
             model.ControlsChanged += RefreshControls;
             var software = model as SoftwareTasksViewModel;
             if (software != null) software.DownloadChanged += _panel.UpdateDownload;
@@ -89,9 +88,18 @@ namespace CpaManager
             {
                 var selected = Tabs.SelectedItem as TabItem;
                 TabItem first = null;
-                int count = 0;
-                foreach (var entry in _entries)
+                int count = 0, index = 0;
+                foreach (string key in _settings.TabOrder)
                 {
+                    var entry = _entries.Find(item => item.Key == key);
+                    if (entry == null) continue;
+                    int current = Tabs.Items.IndexOf(entry.Tab);
+                    if (current != index)
+                    {
+                        if (current >= 0) Tabs.Items.RemoveAt(current);
+                        Tabs.Items.Insert(index, entry.Tab);
+                    }
+                    index++;
                     bool visible = _settings.VisibleTabs.Contains(entry.Key);
                     entry.Tab.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
                     if (!visible) continue;
@@ -182,9 +190,10 @@ namespace CpaManager
         {
             var tabs = new List<object>();
             var directories = new Dictionary<string, object>(StringComparer.Ordinal);
-            foreach (var entry in _entries)
+            foreach (TabItem tab in Tabs.Items)
             {
-                if (entry.Tab.Visibility == Visibility.Visible) tabs.Add(AppConfig.TabTitles[entry.Key]);
+                var entry = _entries.Find(item => item.Tab == tab);
+                if (tab.Visibility == Visibility.Visible) tabs.Add(AppConfig.TabTitles[entry.Key]);
                 directories[entry.Page.PageKey] = entry.Page.TargetDirectory();
             }
             report["tabs"] = tabs;

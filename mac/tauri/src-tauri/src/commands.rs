@@ -9,7 +9,7 @@ use crate::installed_apps;
 use crate::github_search;
 use crate::native_tasks;
 use crate::state::{
-    default_visible_tabs, expand_tilde, normalize_visible_tabs, commit_config, AppState, FullState, JobSnapshot,
+    commit_config, expand_tilde, normalize_tab_order, normalize_visible_tabs, AppState, FullState, JobSnapshot,
     ProjectInfo, SoftwareRecord,
 };
 
@@ -149,10 +149,8 @@ pub async fn get_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Res
         download_directory: cfg.download_directory.clone(),
         download_workers: cfg.download_workers,
         prerelease: cfg.prerelease,
-        visible_tabs: match normalize_visible_tabs(&cfg.visible_tabs) {
-            tabs if tabs.is_empty() => default_visible_tabs(),
-            tabs => tabs,
-        },
+        visible_tabs: cfg.visible_tabs.clone(),
+        tab_order: cfg.tab_order.clone(),
         projects,
         portable: cfg.portable.clone(),
         packages: cfg.packages.clone(),
@@ -186,14 +184,18 @@ pub async fn save_settings(
     prerelease: Option<bool>,
     download_directory: Option<String>,
     visible_tabs: Option<Vec<String>>,
+    tab_order: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let _activity = state.lifecycle.enter()?;
     let github_mirror = github_mirror.map(|value| normalize_github_mirror(&value)).transpose()?;
     {
         let mut current = state.config.lock().map_err(|e| e.to_string())?;
         let mut cfg = current.clone();
+        if let Some(order) = tab_order {
+            cfg.tab_order = normalize_tab_order(&order);
+        }
         if let Some(tabs) = visible_tabs {
-            let tabs = normalize_visible_tabs(&tabs);
+            let tabs = normalize_visible_tabs(&tabs, &cfg.tab_order);
             if tabs.is_empty() { return Err("至少保留一个功能页面。".to_string()); }
             cfg.visible_tabs = tabs;
         }
@@ -208,6 +210,7 @@ pub async fn save_settings(
             cfg.manager_release = None;
             cfg.manager_last_check = 0.0;
             for record in cfg.portable.iter_mut().chain(cfg.packages.iter_mut()) {
+                record.restore_regular_release();
                 record.latest.clear();
                 record.asset.clear();
                 record.update = false;
@@ -387,7 +390,7 @@ fn rand_u128() -> u128 {
     (nanos << 16) ^ seq
 }
 
-fn normalize_repository(value: &str) -> Result<String, String> {
+pub(crate) fn normalize_repository(value: &str) -> Result<String, String> {
     let cleaned = value.trim().trim_end_matches('/').strip_suffix(".git").unwrap_or(value.trim().trim_end_matches('/'));
     let path = cleaned.strip_prefix("https://github.com/").or_else(|| cleaned.strip_prefix("http://github.com/")).unwrap_or(cleaned);
     let parts: Vec<_> = path.split('/').collect();
@@ -421,7 +424,8 @@ pub async fn software_action(
         return native_tasks::call(&app, request).await;
     }
     if matches!(action.as_str(), "check" | "install" | "upgrade_all" | "clean_downloads" | "clear_backups" | "uninstall") {
-        let cfg = state.config.lock().map_err(|error| error.to_string())?.clone();
+        let mut cfg = state.config.lock().map_err(|error| error.to_string())?.clone();
+        if action == "check" { cfg.restore_regular_releases(); }
         let mut request = native_tasks::request(&app, &cfg, "software", &action, body);
         request["mode"] = json!(mode);
         if matches!(action.as_str(), "check" | "install" | "upgrade_all") {
@@ -471,6 +475,7 @@ pub async fn software_action(
                 preserve: body["preserve"].as_str().unwrap_or("").trim().into(),
                 latest: String::new(), asset: String::new(), local: String::new(), update: false,
                 selected_tag: String::new(), selected_asset: String::new(), preferred_asset: String::new(),
+                prerelease_once: false, regular_release: None,
                 installed_id: String::new(), installed_name: String::new(), installed_version: String::new(),
                 installed_dir: String::new(), installed_auto_disabled: false,
                 pinned: false,
@@ -503,6 +508,7 @@ pub async fn software_action(
                 let record = &mut records[index];
                 if let Some(repository) = maybe_repo {
                     if repository != record.repository {
+                        record.restore_regular_release();
                         record.latest.clear(); record.asset.clear(); record.update = false;
                         record.selected_tag.clear(); record.selected_asset.clear();
                         record.preferred_asset.clear();
@@ -636,7 +642,7 @@ pub async fn get_catalog(
         json!({ "mode": "安装包", "category": "密码 / 安全", "name": "KeePassXC", "description": "离线高安全密码管理器", "repository": "https://github.com/keepassxreboot/keepassxc" }),
         json!({ "mode": "安装包", "category": "macOS / 系统增强", "name": "v2rayN", "description": "跨平台代理客户端", "repository": "https://github.com/2dust/v2rayn" }),
         json!({ "mode": "安装包", "category": "macOS / 系统增强", "name": "Clash Verge Rev", "description": "现代代理客户端", "repository": "https://github.com/clash-verge-rev/clash-verge-rev" }),
-        json!({ "mode": "安装包", "category": "macOS / 系统增强", "name": "FlClash", "description": "基于 Clash 的跨平台代理客户端", "repository": "https://github.com/chen08209/FlClash" }),
+        json!({ "mode": "安装包", "category": "macOS / 系统增强", "name": "FlClash", "description": "基于 Clash 的跨平台代理客户端", "repository": "https://github.com/concord-net/FlClash" }),
         json!({ "mode": "安装包", "category": "文件管理 / 搜索", "name": "Nomo", "description": "所见即所得的 Markdown 编辑器", "repository": "https://github.com/Xunzi229/nomo" }),
         json!({ "mode": "安装包", "category": "AI 工具", "name": "cc-switch", "description": "AI 编程工具配置切换管理器", "repository": "https://github.com/farion1231/cc-switch" }),
         json!({ "mode": "安装包", "category": "macOS / 系统增强", "name": "SwitchHosts", "description": "Hosts 文件管理与切换工具", "repository": "https://github.com/oldj/SwitchHosts" }),
@@ -761,22 +767,26 @@ mod tests {
     }
 
     #[test]
-    fn visible_tabs_keep_known_keys_in_fixed_order() {
+    fn visible_tabs_follow_saved_order_and_keep_legacy_selections() {
         let tabs = vec!["package".to_string(), "unknown".to_string(), "cli".to_string(), "cli".to_string()];
-        assert_eq!(normalize_visible_tabs(&tabs), vec!["cli".to_string(), "package".to_string()]);
-        assert!(normalize_visible_tabs(&["unknown".to_string()]).is_empty());
+        let order = normalize_tab_order(&tabs);
+        assert_eq!(order, ["package", "cli", "portable", "plus"]);
+        assert_eq!(normalize_visible_tabs(&tabs, &order), ["package", "cli"]);
+        assert!(normalize_visible_tabs(&["unknown".to_string()], &order).is_empty());
         let mut config = json!({
             "proxy_enabled": false, "proxy": "", "download_directory": "", "download_workers": 4,
             "prerelease": false, "cli_directory": "", "plus_directory": "", "portable": [], "packages": []
         });
         let saved: crate::state::SavedConfig = serde_json::from_value(config.clone()).unwrap();
-        assert_eq!(saved.visible_tabs, ["cli", "plus", "package"]);
+        assert_eq!(saved.visible_tabs, ["portable", "package"]);
+        assert_eq!(saved.tab_order, ["portable", "package", "cli", "plus"]);
         assert_eq!(crate::state::SavedConfig::default().visible_tabs, saved.visible_tabs);
         assert!(saved.github_mirror.is_empty());
         assert!(!saved.mirror_use_proxy);
-        config["visible_tabs"] = json!(["portable"]);
+        config["visible_tabs"] = json!(["plus"]);
         let saved: crate::state::SavedConfig = serde_json::from_value(config).unwrap();
-        assert_eq!(saved.visible_tabs, ["portable"]);
+        assert_eq!(saved.visible_tabs, ["plus"]);
+        assert_eq!(saved.tab_order, ["portable", "package", "cli", "plus"]);
     }
 
     #[test]

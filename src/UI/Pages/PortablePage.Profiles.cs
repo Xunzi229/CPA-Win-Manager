@@ -326,6 +326,10 @@ namespace CpaManager
                 checkItem.Click += delegate { Check(false); };
                 menu.Items.Add(checkItem);
 
+                MenuItem prereleaseItem = new MenuItem { Header = "获取预发布版（仅本次）", IsEnabled = !RowPending(rowId) };
+                prereleaseItem.Click += delegate { Check(false, prereleaseOnce: true); };
+                menu.Items.Add(prereleaseItem);
+
                 MenuItem installItem = new MenuItem
                 {
                     Header = "安装所选版本",

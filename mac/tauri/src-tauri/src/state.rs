@@ -50,6 +50,10 @@ pub struct SoftwareRecord {
     pub selected_asset: String,
     #[serde(default)]
     pub preferred_asset: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prerelease_once: bool,
+    #[serde(skip)]
+    pub regular_release: Option<Box<SoftwareRecord>>,
     #[serde(default)]
     pub installed_id: String,
     #[serde(default)]
@@ -62,6 +66,20 @@ pub struct SoftwareRecord {
     pub installed_auto_disabled: bool,
     #[serde(default)]
     pub pinned: bool,
+}
+
+impl SoftwareRecord {
+    pub fn restore_regular_release(&mut self) {
+        if let Some(regular) = self.regular_release.take() {
+            self.latest = regular.latest;
+            self.asset = regular.asset;
+            self.update = regular.update;
+            self.selected_tag = regular.selected_tag;
+            self.selected_asset = regular.selected_asset;
+            self.preferred_asset = regular.preferred_asset;
+        }
+        self.prerelease_once = false;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +128,7 @@ pub struct FullState {
     pub download_workers: u32,
     pub prerelease: bool,
     pub visible_tabs: Vec<String>,
+    pub tab_order: Vec<String>,
     pub projects: HashMap<String, ProjectInfo>,
     pub portable: Vec<SoftwareRecord>,
     pub packages: Vec<SoftwareRecord>,
@@ -135,6 +154,8 @@ pub struct SavedConfig {
     pub prerelease: bool,
     #[serde(default = "default_visible_tabs")]
     pub visible_tabs: Vec<String>,
+    #[serde(default = "default_tab_order")]
+    pub tab_order: Vec<String>,
     pub cli_directory: String,
     pub plus_directory: String,
     pub portable: Vec<SoftwareRecord>,
@@ -149,14 +170,36 @@ pub struct SavedConfig {
     pub downloaded_files: Vec<serde_json::Value>,
 }
 
-pub const TAB_KEYS: [&str; 4] = ["cli", "plus", "portable", "package"];
-
-pub fn default_visible_tabs() -> Vec<String> {
-    ["cli", "plus", "package"].into_iter().map(String::from).collect()
+impl SavedConfig {
+    pub fn restore_regular_releases(&mut self) {
+        for record in self.portable.iter_mut().chain(self.packages.iter_mut()) {
+            record.restore_regular_release();
+        }
+    }
 }
 
-pub fn normalize_visible_tabs(tabs: &[String]) -> Vec<String> {
-    TAB_KEYS.iter().filter(|key| tabs.iter().any(|tab| tab == *key)).map(|key| key.to_string()).collect()
+const TAB_KEYS: [&str; 4] = ["portable", "package", "cli", "plus"];
+
+fn default_visible_tabs() -> Vec<String> {
+    ["portable", "package"].into_iter().map(String::from).collect()
+}
+
+fn default_tab_order() -> Vec<String> {
+    TAB_KEYS.into_iter().map(String::from).collect()
+}
+
+pub fn normalize_tab_order(tabs: &[String]) -> Vec<String> {
+    let mut order = Vec::new();
+    for key in tabs.iter().cloned().chain(default_tab_order()) {
+        if TAB_KEYS.contains(&key.as_str()) && !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    order
+}
+
+pub fn normalize_visible_tabs(tabs: &[String], order: &[String]) -> Vec<String> {
+    order.iter().filter(|key| tabs.contains(*key)).cloned().collect()
 }
 
 impl Default for SavedConfig {
@@ -174,6 +217,7 @@ impl Default for SavedConfig {
             download_workers: 4,
             prerelease: false,
             visible_tabs: default_visible_tabs(),
+            tab_order: default_tab_order(),
             cli_directory: apps.join("CLIProxyAPI").to_string_lossy().to_string(),
             plus_directory: apps.join("CPA-Manager-Plus").to_string_lossy().to_string(),
             portable: Vec::new(),
@@ -339,6 +383,11 @@ pub fn load_config_from(path: &std::path::Path) -> Result<SavedConfig, String> {
     };
     if let Some(content) = content {
         if let Ok(mut cfg) = serde_json::from_str::<SavedConfig>(&content) {
+            cfg.tab_order = normalize_tab_order(&cfg.tab_order);
+            cfg.visible_tabs = normalize_visible_tabs(&cfg.visible_tabs, &cfg.tab_order);
+            if cfg.visible_tabs.is_empty() {
+                cfg.visible_tabs = normalize_visible_tabs(&default_visible_tabs(), &cfg.tab_order);
+            }
             let mut changed = false;
             for record in &mut cfg.packages {
                 if record.name == "releases" || record.name.is_empty() {
@@ -386,7 +435,10 @@ fn save_config_to(path: &std::path::Path, cfg: &SavedConfig) -> Result<(), Strin
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败：{err}"))?;
     }
-    let json = serde_json::to_vec_pretty(cfg).map_err(|err| format!("序列化配置失败：{err}"))?;
+    // 界面和安装任务使用临时版本，写盘时只还原版本选择，保留仓库迁移和本地版本。
+    let mut saved = cfg.clone();
+    saved.restore_regular_releases();
+    let json = serde_json::to_vec_pretty(&saved).map_err(|err| format!("序列化配置失败：{err}"))?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -446,6 +498,8 @@ mod config_tests {
         let mut current = load_config_from(&file).unwrap();
         let mut draft = current.clone();
         draft.download_workers = 12;
+        draft.tab_order.swap(0, 1);
+        draft.visible_tabs.swap(0, 1);
         assert!(commit_to(&file.join("invalid"), &mut current, draft.clone()).is_err());
         assert_eq!(current, load_config_from(&file).unwrap());
         assert_ne!(current, draft);

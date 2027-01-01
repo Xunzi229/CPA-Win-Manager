@@ -29,6 +29,7 @@ namespace CpaManager
         private readonly NetworkRoute _route;
         private readonly int _workers;
         private readonly bool _allRows;
+        private readonly HashSet<string> _configuredRepositories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public SoftwareTaskBatch(SoftwareTasks tasks, string page, List<Dictionary<string, object>> profiles,
             ReleaseState releases, NetworkRoute route, int workers, bool allRows)
@@ -41,6 +42,8 @@ namespace CpaManager
             _route = route;
             _workers = workers;
             _allRows = allRows;
+            foreach (var row in profiles)
+                _configuredRepositories.Add(RepositoryUtil.TryExtractGitHubRepo(JsonUtil.GetString(row, "repository", "")));
         }
 
         private delegate void Operation(NetworkRoute route, DownloadControl control, Action<SoftwareTaskEvent> emit,
@@ -76,16 +79,44 @@ namespace CpaManager
                 });
         }
 
-        public bool CheckPortable(SoftwareProfile profile, SoftwareTaskHandler handle)
+        public bool CheckPortable(SoftwareProfile profile, SoftwareTaskHandler handle, bool prereleaseOnce = false)
         {
             string repository = profile.Repository;
+            string directory = profile.Directory;
             return Submit(profile, SoftwareJobKind.Check, "", delegate(NetworkRoute route, DownloadControl control,
                 Action<SoftwareTaskEvent> emit, Action<double?, string> progress)
             {
-                ReleaseCatalog catalog = _session.Catalog(repository, route, !_allRows);
-                if (control.IsCancelled) throw new DownloadCancelled("版本检查已取消。");
+                ReleaseCatalog catalog = CheckCatalog(repository, route, prereleaseOnce);
+                MigrateInstallation(directory, RepositoryUtil.Normalize(repository), catalog.Repository, route, emit);
+                control.CheckCancel();
                 emit(SoftwareTaskEvent.CatalogReady(catalog));
             }, handle);
+        }
+
+        private ReleaseCatalog CheckCatalog(string repository, NetworkRoute route, bool prereleaseOnce)
+        {
+            ReleaseCatalog catalog = _session.Catalog(repository, route, !_allRows, prereleaseOnce);
+            string target = catalog.RedirectedRepository;
+            if (target.Length == 0) return catalog;
+            if (_configuredRepositories.Contains(target))
+                throw new InvalidOperationException("迁移后的 GitHub 地址已由另一行使用：" + target);
+            return catalog.UseRedirectedRepository();
+        }
+
+        private void MigrateInstallation(string directory, string source, string target, NetworkRoute route, Action<SoftwareTaskEvent> emit)
+        {
+            PortableBackend.MigrateRepository(directory, target, delegate(string old)
+            {
+                if (string.Equals(source, old, StringComparison.OrdinalIgnoreCase)) return target;
+                if (_configuredRepositories.Contains(old)) return null;
+                try { return _session.Catalog(old, route, false).RedirectedRepository; }
+                catch (DownloadCancelled) { throw; }
+                catch (Exception error)
+                {
+                    emit(SoftwareTaskEvent.Log("无法确认旧仓库迁移，保留原安装记录：" + old + "，" + error.Message));
+                    return null;
+                }
+            }, text => emit(SoftwareTaskEvent.Log(text)));
         }
 
         public bool InstallPortable(SoftwareProfile profile, Dictionary<string, object> release,
@@ -96,13 +127,15 @@ namespace CpaManager
             return Submit(profile, SoftwareJobKind.Download, "", delegate(NetworkRoute route, DownloadControl control,
                 Action<SoftwareTaskEvent> emit, Action<double?, string> progress)
             {
+                string repository = RepositoryUtil.Normalize(JsonUtil.GetString(releaseCopy, "repository", ""));
+                MigrateInstallation(target, repository, repository, route, emit);
                 PortableBackend.Install(releaseCopy, assetCopy, target, preserve, route, progress, control, _workers);
                 emit(SoftwareTaskEvent.Installed);
             }, handle);
         }
 
         public bool RunInstaller(SoftwareProfile row, InstallerAction action, string directory,
-            List<InstalledRecord> installedSnapshot, SoftwareTaskHandler handle, bool retryDownload = false)
+            List<InstalledRecord> installedSnapshot, SoftwareTaskHandler handle, bool retryDownload = false, bool prereleaseOnce = false)
         {
             if (action == InstallerAction.Uninstall) throw new ArgumentOutOfRangeException("action");
             SoftwareProfile snapshot = row.Snapshot();
@@ -111,15 +144,20 @@ namespace CpaManager
             return Submit(row, kind, snapshot.Name + "：", delegate(NetworkRoute route, DownloadControl control,
                 Action<SoftwareTaskEvent> emit, Action<double?, string> progress)
             {
+                if (check)
+                {
+                    ReleaseCatalog catalog = CheckCatalog(snapshot.Repository, route, prereleaseOnce);
+                    emit(SoftwareTaskEvent.Refreshed(new InstallerRefresh(catalog, catalog.SelectInstaller(snapshot, false))));
+                    return;
+                }
                 if (action != InstallerAction.Install || snapshot.Release == null)
                 {
-                    InstallerRefresh refresh = InstallerBackend.Refresh(snapshot, route, _session, retryDownload || (check && !_allRows),
+                    InstallerRefresh refresh = InstallerBackend.Refresh(snapshot, route, _session, retryDownload,
                         retryDownload || action == InstallerAction.Install);
                     control.CheckCancel();
                     refresh.ApplyTo(snapshot);
                     emit(SoftwareTaskEvent.Refreshed(refresh));
                 }
-                if (check) return;
                 if (action == InstallerAction.Download)
                 {
                     if (InstalledSoftware.IsProfileUpToDate(snapshot.Data, installedSnapshot))

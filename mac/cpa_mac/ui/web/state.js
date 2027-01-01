@@ -1,7 +1,7 @@
 let closing = false;
 let updatingManager = false;
 let state = null;
-let activeTab = "cli";
+let activeTab = "";
 let selected = {portable: "", package: ""};
 let libraryTargetMode = "package";
 let associateTargetId = null;
@@ -41,6 +41,13 @@ const usesNativeBridge = Boolean(window.__TAURI__ && window.__TAURI__.core);
 
 function publishState(snapshot, repaint = true) {
   ++refreshGeneration;
+  const previous = new Map(state?.packages?.map(row => [row.id, row]));
+  for (const row of snapshot.packages || []) {
+    const old = previous.get(row.id);
+    if (old && (old.repository !== row.repository || old.prerelease_once !== row.prerelease_once)) {
+      clearInlineOptions(row.id);
+    }
+  }
   state = snapshot;
   if (repaint) render();
 }

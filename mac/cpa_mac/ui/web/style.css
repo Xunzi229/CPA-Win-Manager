@@ -391,7 +391,7 @@ main {
 
 .feature-options {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   margin: 4px 0 8px;
 }
@@ -400,14 +400,28 @@ main {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 5px 8px 5px 12px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   font-size: 13px;
   white-space: nowrap;
-  cursor: pointer;
   transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.feature-option label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.feature-option button {
+  width: 30px;
+  min-height: 26px;
+  padding: 2px;
 }
 
 .feature-option span {
@@ -1116,24 +1130,26 @@ button.link-text {
 /* 右键浮动菜单与模态弹窗系统 */
 /* ========================================================================== */
 
-#row-remove-menu,
-.context-menu-item {
+#row-menu {
   position: fixed;
   z-index: 1200;
-  min-width: 128px;
-  padding: 8px 12px;
-  min-height: 32px;
+  display: grid;
+  padding: 4px;
   background: var(--bg-card);
-  border: none;
+  border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-menu);
+}
+
+.context-menu-item {
+  border: none;
+  box-shadow: none;
+  white-space: nowrap;
   font-size: 12.5px;
   font-weight: 600;
   justify-content: flex-start;
-  color: var(--text-primary);
 }
 
-#row-remove-menu.context-menu-danger,
 #row-remove-menu {
   color: var(--danger-text);
 }
@@ -1169,8 +1185,8 @@ button.link-text {
 }
 
 .modal-settings {
-  width: 550px;
-  max-height: 85vh;
+  width: min(550px, calc(100vw - 32px));
+  height: min(484px, calc(100vh - 32px));
 }
 
 .modal-library {
@@ -1285,6 +1301,53 @@ button.link-text {
 /* ========================================================================== */
 /* 设置弹窗内部组件 */
 /* ========================================================================== */
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 16px;
+  background: var(--bg-surface-well);
+  border-radius: var(--radius-lg);
+}
+
+.settings-tabs button {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  padding: 6px 4px;
+  box-shadow: none;
+}
+
+.settings-tabs button[aria-selected="true"] {
+  background: var(--bg-card);
+  color: var(--selected-fg);
+  border-color: var(--selected-border);
+  font-weight: 600;
+}
+
+.settings-content {
+  min-height: 0;
+  padding: 2px;
+}
+
+.settings-content .card-box:first-child {
+  margin-top: 0;
+}
+
+.settings-content .card-box .settings-hint {
+  display: block;
+  margin-top: 6px;
+}
+
+.settings-content .stepper-row,
+.settings-content .quick-pills,
+.settings-content .manager-update-row,
+#settings-updates .row-flex,
+.modal-settings .modal-footer {
+  flex-wrap: wrap;
+}
 
 .settings-group {
   display: flex;

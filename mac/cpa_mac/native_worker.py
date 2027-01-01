@@ -313,6 +313,8 @@ def execute(request, output=emit, cancel=None):
 
     mode = request["mode"]
     records = config["portable" if mode == "portable" else "packages"]
+    prerelease_once = body.get("prerelease_once") is True and not body.get("all")
+    prerelease = prerelease or prerelease_once
     if action in ("release_options", "release_assets", "select_release"):
         record = next((item for item in records if item["id"] == body.get("id")), None)
         if record is None:
@@ -386,6 +388,14 @@ def execute(request, output=emit, cancel=None):
                 target_tag = latest_tag if action == "check" else (record.get("selected_tag") or latest_tag)
                 value = {"latest": latest_tag, "asset": asset["name"], "local": local,
                          "update": not local or has_update(local, target_tag), **selection}
+                if action == "check":
+                    value["prerelease_once"] = prerelease_once
+                    if prerelease_once:
+                        value["selected_tag"] = latest_tag
+                    repository = release.get("repository")
+                    if repository and repository.lower() != github.repository(record["repository"]).lower():
+                        value["repository"] = repository
+                        report(None, f"已识别 GitHub 仓库迁移：{record['repository']} → {repository}")
                 output({"type": "record", "mode": mode, "id": record["id"], "repository": record["repository"], "value": value})
                 if not asset:
                     raise ValueError("该发布没有适合当前 Mac 架构的附件。")

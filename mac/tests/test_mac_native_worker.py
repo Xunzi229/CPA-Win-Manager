@@ -300,11 +300,14 @@ class NativeWorkerTests(unittest.TestCase):
         self.assertEqual(github.recommend([{"name": "AltTab-10.0.0.zip"}], "package", "arm64")["name"], "AltTab-10.0.0.zip")
 
     def test_release_web_fallback_uses_html_accept_header_and_same_proxy(self):
-        html = '<section><a href="/example/tool/releases/tag/v2.0.0">release</a></section>'
-        with patch.object(github, "network") as network, patch.object(github, "read_text", return_value=html), patch.object(github, "scrape_expanded_assets", return_value=[{"name": "tool-macos.dmg"}]):
+        html = '<section><a href="/renamed/tool/releases/tag/v2.0.0%2B1">release</a></section>'
+        final_url = "https://github.com/renamed/tool/releases"
+        with patch.object(github, "network") as network, patch.object(github, "read_text", return_value=(html, final_url)), \
+             patch.object(github, "scrape_expanded_assets", return_value=[{"name": "tool-macos.dmg"}]):
             release = github.scrape_latest_release("example/tool", "http://localhost:7890")
             network.assert_called_once_with("http://localhost:7890", accept="text/html")
-            self.assertEqual(release["tag"], "v2.0.0")
+            self.assertEqual(release["repository"], "https://github.com/renamed/tool")
+            self.assertEqual(release["tag"], "v2.0.0+1")
 
     def test_cli_brew_actions_and_missing_brew_handling(self):
         with tempfile.TemporaryDirectory() as folder:

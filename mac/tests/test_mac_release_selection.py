@@ -46,6 +46,56 @@ class ReleaseSelectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 selection.list_releases("example/test", page=page)
 
+    def test_redirect_preserves_record_identity_and_separates_one_time_prerelease(self):
+        old, new = "https://github.com/example/test", "https://github.com/next/tool"
+        releases = [{"tag_name": tag, "html_url": f"{new}/releases/tag/{tag}", "prerelease": preview,
+                     "assets": [{"name": "tool-macos.zip", "browser_download_url": f"{new}/releases/download/{tag}/tool-macos.zip"},
+                                {"name": "other-macos.zip", "browser_download_url": f"{old}/releases/download/{tag}/other-macos.zip"}]}
+                    for tag, preview in [("v3-beta", True), ("v2", False)]]
+        with tempfile.TemporaryDirectory() as directory, patch.object(github, "read_text", return_value=json.dumps(releases)):
+            root = Path(directory)
+            cache = selection.get_release_cache(root / "cache")
+            self.addCleanup(selection.set_release_cache, selection.get_release_cache())
+            selection.set_release_cache(cache)
+            request = self.request(root, "check")
+            request["body"].update(force=True, prerelease_once=True)
+            events = []
+            worker.execute(request, events.append)
+            event = next(event for event in events if event["type"] == "record")
+            self.assertEqual(event["repository"], "example/test")
+            self.assertEqual(event["value"]["repository"], new)
+            self.assertTrue(event["value"]["prerelease_once"])
+            self.assertEqual(event["value"]["selected_tag"], "v3-beta")
+            self.assertFalse(request["config"]["prerelease"])
+            self.assertEqual(cache.get(new), [])
+            self.assertEqual([a["name"] for a in cache.get(new, True)[0]["assets"]], ["tool-macos.zip"])
+            request["config"]["packages"][0]["repository"] = new
+            request["body"] = {"id": "test", "repository": new, "prerelease_once": True}
+            options = worker.execute({**request, "action": "release_options"})
+            self.assertEqual([item["tag"] for item in options["releases"]], ["v3-beta", "v2"])
+            request["body"] = {"all": True, "force": True}
+            events.clear()
+            worker.execute(request, events.append)
+            normal = next(event["value"] for event in events if event["type"] == "record")
+            self.assertFalse(normal["prerelease_once"])
+            self.assertNotIn("repository", normal)
+            self.assertEqual(normal["latest"], "v2")
+            self.assertEqual([item["tag"] for item in cache.get(new)], ["v2"])
+
+    def test_redirect_is_not_inferred_from_unrelated_downloads(self):
+        repo = "https://github.com/example/test"
+        for page in ("https://example.test/other/tool/releases/tag/v2", "https://github.com/other/tool/issues/1"):
+            release = selection.normalize_release(repo, {"tag_name": "v2", "html_url": page,
+                "assets": [{"name": "other.zip", "browser_download_url": "https://github.com/other/tool/releases/download/v2/other.zip"}]})
+            self.assertEqual(release["repository"], repo)
+            self.assertEqual(release["assets"], [])
+
+    def test_web_fallback_does_not_choose_a_prerelease_in_stable_mode(self):
+        html = '<section><a href="/next/tool/releases/tag/v3-beta">v3-beta</a>Pre-release</section>'
+        with patch.object(github, "read_text", return_value=(html, "https://github.com/next/tool/releases")), \
+             self.assertRaisesRegex(RuntimeError, "识别最新版本"):
+            github.scrape_latest_release("example/test")
+
     def test_rate_limit_html_uses_proxy_and_supports_encoded_tags(self):
         error = urllib.error.HTTPError("https://api.github.com", 429, "limit", {}, None)
         html = '<section><a href="/example/test/releases/tag/release%2Fv2">v2</a></section><a rel="next">Next</a>'

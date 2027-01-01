@@ -48,6 +48,22 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
   });
   nodes["add-package-input"] = element();
   const tabs = ["cli", "plus", "portable", "package"].map(tab => element({tab}));
+  nodes["main-tabs"].children = [...html.matchAll(/<button [^>]*data-tab="([^"]+)"/g)]
+    .map(([, key]) => tabs.find(tab => tab.dataset.tab === key));
+  nodes["feature-options"].children = [...html.matchAll(/class="feature-option" data-tab="([^"]+)"/g)]
+    .map(([, tab]) => element({tab}));
+  for (const list of [nodes["main-tabs"], nodes["feature-options"]]) {
+    list.insertBefore = (row, before) => {
+      list.children.splice(list.children.indexOf(row), 1);
+      list.children.splice(list.children.indexOf(before), 0, row);
+    };
+  }
+  const settingsTabs = [...html.matchAll(/<button id="(settings-tab-[^"]+)"[^>]+aria-controls="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
+    .map(([, id, panel, label]) => {
+      const attributes = {"aria-controls": panel};
+      return Object.assign(nodes[id], {textContent: label,
+        getAttribute: key => attributes[key], setAttribute: (key, value) => { attributes[key] = value; }});
+    });
   const pills = [1, 2, 4, 8, 16].map(workers => element({workers: String(workers)}));
   const documentListeners = {};
   const windowListeners = {};
@@ -57,7 +73,7 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
   const snapshot = {
     version: "1.5.14", proxy_enabled: false, proxy: "http://127.0.0.1:7890",
     download_directory: "/tmp/cpa-downloads", download_workers: 4, prerelease: false,
-    visible_tabs: fixtures.visibleTabs,
+    visible_tabs: fixtures.visibleTabs, tab_order: fixtures.tabOrder,
     projects: Object.fromEntries(["cli", "plus"].map(key => [key, {
       key, title: key, repo: "https://github.com/example/project", directory: "/tmp/" + key,
       installed: false, service: "未安装", endpoint: "", latest: "", asset: "", local: "",
@@ -72,6 +88,7 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
       if (result !== undefined) return result;
     }
     if (command === "plugin:dialog|message") return fixtures.confirm === false ? "Cancel" : "Ok";
+    if (command === "save_settings") Object.assign(snapshot, {visible_tabs: args.visible_tabs, tab_order: args.tab_order});
     if (command === "get_state" || command === "save_settings") return snapshot;
     if (command === "scan_installed_apps") return {apps: fixtures.apps || []};
     if (command === "get_catalog") return fixtures.catalog ? fixtures.catalog(args) : {items: [], total: 0};
@@ -94,7 +111,8 @@ async function loadFrontend(directory, native = true, fixtures = {}) {
     document: {
       body: element(),
       getElementById: identity => nodes[identity] || null,
-      querySelectorAll: selector => selector === ".main-tabs button" ? tabs : selector === ".quick-pill" ? pills : [],
+      querySelectorAll: selector => selector === ".main-tabs button" ? nodes["main-tabs"].children :
+        selector === ".settings-tabs button" ? settingsTabs : selector === ".quick-pill" ? pills : [],
       addEventListener: (name, callback) => { documentListeners[name] = callback; }
     },
     fetch: async (url, options) => {
@@ -143,7 +161,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   test(`${relative}: 打开应用时若距上次检查超过12小时则自动触发检查最新版本并记录时间`, async () => {
     const thirteenHoursAgo = (Date.now() - 13 * 3600 * 1000) / 1000;
     const app = await loadFrontend(directory, true, {
-      lastCheck: thirteenHoursAgo,
+      visibleTabs: ["cli", "plus"], lastCheck: thirteenHoursAgo,
       invoke: async (command, args) => {
         if (command === "project_action") {
           return {job_id: "test-job-" + args.key};
@@ -171,7 +189,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   test(`${relative}: 打开应用时若距上次检查不足12小时则不触发自动检查`, async () => {
     const oneHourAgo = (Date.now() - 3600 * 1000) / 1000;
     const app = await loadFrontend(directory, true, {
-      lastCheck: oneHourAgo
+      visibleTabs: ["cli", "plus"], lastCheck: oneHourAgo
     });
     for (let i = 0; i < 10; i++) {
       await new Promise(r => setImmediate(r));
@@ -436,6 +454,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
 
   test(`${relative}: 重置 Key 支持确认后调用原生 reset_key 并更新输入框与复制状态`, async () => {
     const app = await loadFrontend(directory, true, {
+      visibleTabs: ["cli", "plus"],
       confirm: true,
       invoke: (command, args) => {
         if (args?.action === "reset_key") {
@@ -457,7 +476,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   });
 
   test(`${relative}: 解压目录输入框渲染 readonly 且双击后移除 readonly 允许输入`, async () => {
-    const app = await loadFrontend(directory, true);
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"]});
     app.tabs[1].listeners.click();
     await new Promise(resolve => setImmediate(resolve));
     const html = app.nodes["panel-plus"].innerHTML;
@@ -534,7 +553,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   });
 
   test(`${relative}: Plus 页自动刷新 Key，不刷新其他页或覆盖改动中的目录`, async () => {
-    const app = await loadFrontend(directory, true, {invoke: (command, args) => {
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"], invoke: (command, args) => {
       if (args?.action === "read_key") return {directory: "/tmp/plus", admin_key: "fixture-key", admin_key_note: "已捕获"};
     }});
     app.calls.length = 0;
@@ -608,15 +627,16 @@ for (const relative of ["cpa_mac/ui/web"]) {
     test(`${relative}: ${mode} 右键移除记录只操作点中的行且可取消`, async () => {
       const records = [{id: "selected", repository: "example/first"}, {id: "clicked", repository: "example/second"}];
       const app = await loadFrontend(directory, true, {[mode === "portable" ? "portable" : "packages"]: records});
-      const menu = app.nodes["row-remove-menu"];
-      const row = {dataset: {id: "clicked", mode}};
+      const menu = app.nodes["row-menu"];
+      const remove = app.nodes["row-remove-menu"];
+      const row = {dataset: {id: "clicked", mode}, querySelector: () => element()};
       let prevented = false;
       const rightClick = {
         target: {closest: selector => selector === "tr[data-mode][data-id]" ? row : null},
         clientX: 99, clientY: 89,
         preventDefault: () => { prevented = true; }
       };
-      menu.closest = selector => selector.startsWith("button, a") ? menu : null;
+      remove.closest = selector => selector.startsWith("button, a") ? remove : null;
       Object.assign(menu, {offsetWidth: 30, offsetHeight: 20});
       Object.assign(app.context.window, {innerWidth: 100, innerHeight: 90, __mockConfirm: undefined});
 
@@ -624,7 +644,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
       assert.equal(prevented, true);
       assert.equal(menu.classList.contains("hidden"), false);
       assert.deepEqual(menu.style, {left: "70px", top: "70px"});
-      const cancelled = app.body.listeners.click({target: menu});
+      const cancelled = app.body.listeners.click({target: remove});
       assert.equal(menu.classList.contains("hidden"), true);
       assert.match(app.nodes["confirm-modal-message"].textContent, /不会卸载软件或删除本地文件/);
       app.nodes["confirm-modal-cancel"].onclick();
@@ -632,11 +652,60 @@ for (const relative of ["cpa_mac/ui/web"]) {
       assert.equal(app.calls.some(call => call.command === "software_action"), false);
 
       app.body.listeners.contextmenu(rightClick);
-      const confirmed = app.body.listeners.click({target: menu});
+      const confirmed = app.body.listeners.click({target: remove});
       app.nodes["confirm-modal-ok"].onclick();
       await confirmed;
       const call = app.calls.find(call => call.command === "software_action");
       assert.deepEqual([call.args.mode, call.args.action, call.args.body.id], [mode, "remove", "clicked"]);
+    });
+
+    test(`${relative}: ${mode} 右键仅对当前行临时获取预发布版，普通检查恢复`, async () => {
+      const clicked = {id: "clicked", repository: "example/old", latest: "v1"};
+      const records = [{id: "other", repository: "example/first"}, clicked];
+      const app = await loadFrontend(directory, true, releaseFixtures({
+        [mode === "portable" ? "portable" : "packages"]: records,
+        invoke(command, args) {
+          if (args?.action === "check") {
+            Object.assign(clicked, {repository: "example/moved", prerelease_once: !!args.body.prerelease_once,
+              selected_tag: args.body.prerelease_once ? "v2-beta" : "",
+              latest: args.body.prerelease_once ? "v2-beta" : "v1"});
+            return {job_id: "single-check"};
+          }
+          if (args?.action === "release_options" && args.body.prerelease_once) {
+            return {releases: [{tag: "v2-beta", prerelease: true}, {tag: "v1"}], page: 1, has_more: true};
+          }
+        }
+      }));
+      const check = {...element({rowCheck: mode, id: clicked.id}), closest: () => null};
+      const install = {...element({rowInstall: mode, id: clicked.id}), closest: () => null};
+      const row = {dataset: {mode, id: clicked.id}, querySelector: selector => selector.includes("row-check") ? check : install};
+      const menu = app.nodes["row-prerelease-menu"];
+      menu.closest = selector => selector.startsWith("button, a") ? menu : null;
+      app.body.listeners.contextmenu({target: {closest: () => row}, preventDefault() {}});
+      await app.body.listeners.click({target: menu});
+      const request = app.calls.find(call => call.args?.action === "check").args;
+      assert.deepEqual([request.mode, request.body.id, request.body.force, request.body.prerelease_once], [mode, "clicked", true, true]);
+      assert.equal(app.nodes["prerelease-enabled"].checked, false);
+      assert.match(app.nodes["panel-" + mode].innerHTML, /example\/moved/);
+      if (mode === "package") {
+        await app.context.preloadRowOptions(clicked.id, clicked.repository);
+        const versions = app.nodes["pkg-version-clicked"];
+        assert.match(versions.innerHTML, /value="v2-beta" selected>v2-beta（预发布）/);
+        versions.value = "__more__";
+        await app.body.listeners.change({target: versions});
+        versions.value = "v1";
+        await app.body.listeners.change({target: versions});
+        for (const action of ["release_options", "release_assets", "select_release"]) {
+          const calls = app.calls.filter(call => call.args?.action === action && call.args.body.id === clicked.id);
+          assert.ok(calls.length > 0 && calls.every(call => call.args.body.prerelease_once && call.args.body.repository === clicked.repository));
+        }
+      }
+      await app.body.listeners.click({target: install});
+      assert.equal(app.calls.find(call => call.args?.action === "install").args.body.prerelease_once, true);
+      await app.body.listeners.click({target: check});
+      assert.equal(app.calls.filter(call => call.args?.action === "check").at(-1).args.body.prerelease_once, undefined);
+      assert.doesNotMatch(app.nodes["panel-" + mode].innerHTML, /v2-beta/);
+      assert.equal(app.calls.some(call => call.command === "save_settings"), false);
     });
 
     for (const action of ["check", "install"]) {
@@ -771,7 +840,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   });
 
   test(`${relative}: Tauri 内置变量存在时可初始化并切换页面、打开设置`, async () => {
-    const app = await loadFrontend(directory);
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "portable"], tabOrder: ["cli", "portable", "package", "plus"]});
     assert.match(app.nodes["panel-cli"].innerHTML, /data-project="cli"/);
     app.tabs[2].listeners.click();
     assert.equal(app.nodes["panel-cli"].classList.contains("hidden"), true);
@@ -781,6 +850,60 @@ for (const relative of ["cpa_mac/ui/web"]) {
     app.nodes["settings-done-btn"].listeners.click();
     assert.equal(app.nodes["settings-modal"].classList.contains("hidden"), true);
     assert.equal(app.requests.length, 0);
+  });
+
+  test(`${relative}: 设置分组支持点击和键盘切换，不重置输入或切换主页面`, async () => {
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"]});
+    const tabs = ["network", "download", "pages", "updates"].map(key => app.nodes["settings-tab-" + key]);
+    assert.deepEqual(tabs.map(tab => tab.textContent), ["网络设置", "下载设置", "功能页面", "版本更新"]);
+    let focused;
+    tabs.forEach(tab => { tab.focus = () => { focused = tab; }; });
+    function assertGroup(index) {
+      assert.equal(focused, tabs[index]);
+      tabs.forEach((tab, i) => {
+        assert.equal(tab.getAttribute("aria-selected"), String(i === index));
+        assert.equal(tab.tabIndex, i === index ? 0 : -1);
+        assert.equal(app.nodes[tab.getAttribute("aria-controls")].classList.contains("hidden"), i !== index);
+      });
+    }
+    app.tabs[0].listeners.click();
+    app.nodes["settings-toggle"].listeners.click();
+    assertGroup(0);
+    const proxy = app.nodes["proxy-url"];
+    proxy.value = "http://localhost:8899";
+    proxy.listeners.input();
+    tabs[1].listeners.click();
+    assertGroup(1);
+    for (const [key, index] of [["ArrowRight", 2], ["End", 3], ["ArrowRight", 0], ["ArrowLeft", 3], ["Home", 0]]) {
+      focused.listeners.keydown({key, preventDefault() {}});
+      assertGroup(index);
+    }
+    assert.equal(proxy.value, "http://localhost:8899");
+    assert.equal(app.nodes["panel-cli"].classList.contains("hidden"), false);
+    assert.equal(app.calls.some(call => call.command === "save_settings"), false);
+    tabs[3].listeners.click();
+    await app.nodes["settings-done-btn"].listeners.click();
+    assert.equal(app.calls.find(call => call.command === "save_settings").args.proxy, "http://localhost:8899");
+    app.nodes["settings-toggle"].listeners.click();
+    assertGroup(0);
+  });
+
+  test(`${relative}: 在其他分组点击完成会定位到无效的反代地址`, async () => {
+    const app = await loadFrontend(directory, true, {invoke(command) {
+      if (command === "save_settings") throw new Error("请填写有效的 HTTP/HTTPS 反代地址。");
+    }});
+    app.nodes["settings-toggle"].listeners.click();
+    const mirror = app.nodes["github-mirror"];
+    let focused = false;
+    mirror.focus = () => { focused = true; };
+    mirror.value = "bad mirror";
+    mirror.listeners.input();
+    app.nodes["settings-tab-updates"].listeners.click();
+    await app.nodes["settings-done-btn"].listeners.click();
+    assert.equal(app.nodes["settings-modal"].classList.contains("hidden"), false);
+    assert.equal(app.nodes["settings-network"].classList.contains("hidden"), false);
+    assert.ok(focused);
+    assert.equal(mirror.value, "bad mirror");
   });
 
   test(`${relative}: 保存设置通过原生接口传递字段`, async () => {
@@ -1028,7 +1151,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
   });
 
   test(`${relative}: 工作页优先取消，隐藏页面下载可暂停且提交阶段隐藏控制`, async () => {
-    const app = await loadFrontend(directory);
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"]});
     vm.runInContext(`jobSnapshots.set("download", {id:"download", page:"package", transfer:{}});
       jobSnapshots.set("check", {id:"check", page:"cli", queued:true});
       syncTaskControls();`, app.context);
@@ -1417,6 +1540,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
 
   test(`${relative}: cli 端口被占用时定时器与聚焦事件触发自动刷新`, async () => {
     const app = await loadFrontend(directory, true, {
+      visibleTabs: ["cli", "plus"],
       projects: {
         cli: {
           installed: true,
@@ -1603,10 +1727,60 @@ for (const relative of ["cpa_mac/ui/web"]) {
     assert.match(app.nodes["panel-package"].innerHTML, /row-pinned/);
   });
 
-  test(`${relative}: 未配置显示页面时默认不勾选免安装软件`, async () => {
+  test(`${relative}: 新配置默认将免安装软件和安装向导软件排在前面并仅显示这两页`, async () => {
     const app = await loadFrontend(directory, true);
-    assert.deepEqual(app.tabs.map(tab => tab.classList.contains("hidden")), [false, false, true, false]);
-    assert.deepEqual(app.tabs.map(tab => app.nodes[`tab-visible-${tab.dataset.tab}`].checked), [true, true, false, true]);
+    const tabs = app.nodes["main-tabs"].children;
+    assert.deepEqual(tabs.map(tab => tab.dataset.tab), ["portable", "package", "cli", "plus"]);
+    assert.deepEqual(tabs.map(tab => tab.classList.contains("hidden")), [false, false, true, true]);
+    assert.deepEqual(tabs.map(tab => app.nodes[`tab-visible-${tab.dataset.tab}`].checked), [true, true, false, false]);
+    assert.equal(tabs[0].classList.contains("active"), true);
+  });
+
+  test(`${relative}: 旧配置保留勾选，移动显示或隐藏页面后按指定顺序加载`, async () => {
+    const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "package", "portable"]});
+    const {nodes} = app;
+    const active = () => nodes["main-tabs"].children.find(tab => tab.classList.contains("active")).dataset.tab;
+    assert.equal(active(), "portable");
+    assert.equal(nodes["tab-visible-cli"].checked, true);
+    assert.equal(nodes["tab-visible-plus"].checked, false);
+    assert.equal(nodes["tab-up-portable"].disabled, true);
+    assert.equal(nodes["tab-down-plus"].disabled, true);
+    await nodes["tab-up-package"].listeners.click();
+    assert.equal(active(), "portable");
+    assert.equal(nodes["tab-up-package"].disabled, true);
+    await nodes["tab-up-plus"].listeners.click();
+    const order = ["package", "portable", "plus", "cli"];
+    const saved = app.calls.filter(call => call.command === "save_settings").at(-1).args;
+    assert.deepEqual(Array.from(saved.tab_order), order);
+    assert.deepEqual(Array.from(saved.visible_tabs), ["package", "portable", "cli"]);
+    for (const name of ["main-tabs", "feature-options"]) {
+      assert.deepEqual(nodes[name].children.map(row => row.dataset.tab), order);
+    }
+    nodes["tab-visible-portable"].checked = false;
+    await nodes["tab-visible-portable"].listeners.change();
+    assert.equal(active(), "package");
+    const restored = await loadFrontend(directory, true, {tabOrder: order, visibleTabs: ["cli", "plus"]});
+    assert.deepEqual(restored.nodes["main-tabs"].children.map(row => row.dataset.tab), order);
+    assert.equal(restored.nodes["panel-plus"].classList.contains("hidden"), false);
+  });
+
+  test(`${relative}: 顺序保存失败时可撤销或重试，刷新保留草稿`, async () => {
+    let fail = true;
+    const app = await loadFrontend(directory, true, {invoke(command) {
+      if (command === "save_settings" && fail) throw new Error("写入配置失败");
+    }});
+    const {nodes} = app;
+    const first = name => nodes[name].children[0].dataset.tab;
+    await nodes["tab-down-portable"].listeners.click();
+    await app.context.refresh();
+    assert.equal(first("feature-options"), "package");
+    assert.equal(first("main-tabs"), "portable");
+    nodes["settings-revert"].listeners.click();
+    assert.equal(first("feature-options"), "portable");
+    await nodes["tab-down-portable"].listeners.click();
+    fail = false;
+    await nodes["settings-done-btn"].listeners.click();
+    assert.equal(first("main-tabs"), "package");
   });
 
   test(`${relative}: 隐藏的页面不显示，当前页被隐藏时切换到第一个可见页面且不自动检查`, async () => {

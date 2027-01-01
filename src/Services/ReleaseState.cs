@@ -18,10 +18,10 @@ namespace CpaManager
             _fetch = fetch;
         }
 
-        public ReleaseCatalog Catalog(string repository, NetworkRoute route, bool force)
+        public ReleaseCatalog Catalog(string repository, NetworkRoute route, bool force, bool prereleaseOnce = false)
         {
             string repo = RepositoryUtil.Normalize(repository);
-            if (!force)
+            if (!force && !prereleaseOnce)
             {
                 List<Dictionary<string, object>> cached = _catalogs.Get(repo, IncludePrerelease, GitHubBackend.CatalogCacheTtlSeconds);
                 if (cached.Count > 0)
@@ -30,11 +30,12 @@ namespace CpaManager
                     return new ReleaseCatalog(cached);
                 }
             }
-            List<Dictionary<string, object>> catalog = _fetch(repo, route, IncludePrerelease);
+            List<Dictionary<string, object>> catalog = _fetch(repo, route, IncludePrerelease || prereleaseOnce);
             if (route != null && route.Control != null) route.Control.CheckCancel();
-            if (!_catalogs.Put(repo, catalog, IncludePrerelease, null))
+            bool valid = prereleaseOnce ? GitHubBackend.ValidCatalog(catalog, repo) : _catalogs.Put(repo, catalog, IncludePrerelease, null);
+            if (!valid)
                 throw new InvalidOperationException("版本目录无效，请重新检查。");
-            return new ReleaseCatalog(catalog);
+            return new ReleaseCatalog(catalog, prereleaseOnce);
         }
     }
 

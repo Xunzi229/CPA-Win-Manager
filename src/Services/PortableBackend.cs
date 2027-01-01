@@ -679,17 +679,59 @@ namespace CpaManager
             }
         }
 
-        public static Dictionary<string, string> ReadInstalledMetadata(string directory, IEnumerable<string> excludedRepositories)
+        private static Dictionary<string, object> ReadMetadata(string directory)
         {
             if (string.IsNullOrEmpty(directory)) return null;
-            string metaPath = Path.Combine(directory, MetadataFilename);
-            Dictionary<string, object> data;
             try
             {
+                string metaPath = Path.Combine(directory, MetadataFilename);
                 if (!File.Exists(metaPath)) return null;
-                data = JsonUtil.ParseDict(File.ReadAllText(metaPath, Encoding.UTF8));
+                return JsonUtil.ParseDict(File.ReadAllText(metaPath, Encoding.UTF8));
             }
             catch { return null; }
+        }
+
+        internal static void MigrateRepository(string directory, string repository,
+            Func<string, string> resolveRedirect, Action<string> log)
+        {
+            var data = ReadMetadata(directory);
+            if (data == null) return;
+            var records = SoftwareRecords(data);
+            if (records.ContainsKey(repository)) return;
+
+            foreach (var record in records.Values)
+            {
+                string old = JsonUtil.GetString(record, "repository", "");
+                if (!string.Equals(resolveRedirect(old), repository, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // 联网确认后再加锁，保留共用目录内其他软件在此期间写入的记录。
+                using (new UpdateLock(directory))
+                {
+                    string path = Path.Combine(directory, MetadataFilename);
+                    data = JsonUtil.ParseDict(File.ReadAllText(path, Encoding.UTF8));
+                    records = SoftwareRecords(data);
+                    Dictionary<string, object> installed;
+                    if (records.ContainsKey(repository) || !records.TryGetValue(old, out installed)) return;
+                    records.Remove(old);
+                    installed["repository"] = repository;
+                    records[repository.ToLowerInvariant()] = installed;
+                    var software = new Dictionary<string, object>();
+                    foreach (var pair in records) software[pair.Key] = pair.Value;
+                    data["software"] = software;
+                    string top = NonEmpty(JsonUtil.GetString(data, "repository", ""), JsonUtil.GetString(data, "url", ""), JsonUtil.GetString(data, "repo", ""));
+                    if (top.Length > 0 && string.Equals(RecordRepository(top), old, StringComparison.OrdinalIgnoreCase))
+                        data["repository"] = repository;
+                    FileSafety.AtomicWriteText(path, JsonUtil.Stringify(data, false));
+                }
+                log("已迁移安装记录：" + old + " → " + repository);
+                return;
+            }
+        }
+
+        public static Dictionary<string, string> ReadInstalledMetadata(string directory, IEnumerable<string> excludedRepositories)
+        {
+            var data = ReadMetadata(directory);
+            if (data == null) return null;
 
             HashSet<string> excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (excludedRepositories != null)

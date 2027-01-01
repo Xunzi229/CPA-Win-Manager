@@ -43,15 +43,29 @@ namespace CpaManager.Tests
                 var pages = new PageNavigator(settings, panel, TestLog);
                 var portable = new Page("custom");
                 var installer = new Page("installers");
+                var cli = new Page("cli");
                 Assert.Throws(typeof(ArgumentException), () => pages.Register("portable", portable, installer), "reject mismatched task model");
-                pages.Register("portable", portable, portable);
+                pages.Register("cli", cli, cli);
                 pages.Register("package", installer, installer);
+                pages.Register("portable", portable, portable);
                 Assert.Throws(typeof(ArgumentException), () => pages.Register("package", installer, installer), "unique navigation key");
                 pages.Start();
                 pages.Start();
                 Assert.IsTrue(pages.ActivePage == portable && portable.Activation.Count == 1, "first visible tab activated once");
+                var portableTab = (TabItem)pages.Tabs.Items[0];
+                var installerTab = (TabItem)pages.Tabs.Items[1];
+                var cliTab = (TabItem)pages.Tabs.Items[2];
+                Assert.IsTrue(cliTab.Visibility == Visibility.Collapsed && cli.Activation.Count == 0, "hidden tab follows default order");
                 pages.Tabs.SelectedIndex = 1;
                 Assert.IsTrue(pages.ActivePage == installer && portable.Activation.Count == 2 && !portable.Activation[1], "deactivate before switching");
+                settings.SetVisibleTabs(new List<string> { "portable", "package" }, new List<string> { "package", "plus", "cli", "portable" });
+                Assert.IsTrue(pages.Tabs.Items[0] == installerTab && pages.Tabs.Items[1] == cliTab && pages.Tabs.Items[2] == portableTab,
+                    "move existing tabs including hidden pages and skip unregistered pages");
+                Assert.IsTrue(pages.Tabs.SelectedItem == installerTab && pages.ActivePage == installer && installer.Activation.Count == 1,
+                    "reordering preserves selection without restarting the active page");
+                var report = new Dictionary<string, object>();
+                pages.WriteSmokeReport(report);
+                Assert.Equal("安装向导软件,免安装软件", string.Join(",", (List<object>)report["tabs"]), "smoke reflects visible tab order");
                 portable.PendingDownloads = true;
                 portable.Changed();
                 Assert.IsTrue(pages.TaskPage == portable && panel.StopButtonVisible, "fallback to background task");
@@ -70,6 +84,8 @@ namespace CpaManager.Tests
                 installer.Busy = false;
                 installer.Changed();
                 Assert.IsFalse(panel.StopButtonVisible, "completion hides controls");
+                settings.SetVisibleTabs(new List<string> { "cli", "package" });
+                Assert.IsTrue(pages.ActivePage == installer && cliTab.Visibility == Visibility.Visible, "hidden selection falls back in configured order");
                 pages.Dispose();
                 pages.Dispose();
                 Assert.Throws(typeof(ObjectDisposedException), pages.Start, "no subscriptions after disposal");
@@ -138,6 +154,7 @@ namespace CpaManager.Tests
             using (var temp = new TempDir())
             {
                 var settings = new ManagerSettings(temp.Path, true);
+                settings.SetVisibleTabs(new List<string> { "cli" });
                 var app = Application.Current;
                 var previous = app.ShutdownMode;
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;

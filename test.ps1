@@ -156,7 +156,7 @@ try {
     $report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $report.frozen) { throw 'Smoke report frozen != true' }
     if (-not $report.https_ready) { throw "HTTPS not ready: $($report.https_error)" }
-    $expectedTabs = @('CLIProxyAPI', 'CPA-Manager-Plus', '免安装软件', '安装向导软件')
+    $expectedTabs = @('免安装软件', '安装向导软件', 'CLIProxyAPI', 'CPA-Manager-Plus')
     if (($report.tabs -join ',') -ne ($expectedTabs -join ',')) {
         throw "Unexpected smoke tabs: $($report.tabs -join ',')"
     }

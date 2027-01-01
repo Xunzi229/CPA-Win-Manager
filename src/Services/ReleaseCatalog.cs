@@ -6,15 +6,35 @@ namespace CpaManager
     internal sealed class ReleaseCatalog
     {
         public readonly List<Dictionary<string, object>> Records;
+        public readonly bool TemporaryPrerelease;
 
-        public ReleaseCatalog(List<Dictionary<string, object>> records)
+        public ReleaseCatalog(List<Dictionary<string, object>> records, bool temporaryPrerelease = false)
         {
             if (records == null) throw new ArgumentNullException("records");
             Records = records;
+            TemporaryPrerelease = temporaryPrerelease;
         }
 
         public int Count { get { return Records.Count; } }
         public Dictionary<string, object> Latest { get { return Count == 0 ? null : Records[0]; } }
+        public string Repository { get { return JsonUtil.GetString(Latest, "repository", ""); } }
+        public string RedirectedRepository { get { return JsonUtil.GetString(Latest, "canonical_repository", ""); } }
+
+        public ReleaseCatalog UseRedirectedRepository()
+        {
+            string repository = RedirectedRepository;
+            // 原目录仍由旧地址的会话缓存持有。
+            var records = Records.ConvertAll(record =>
+            {
+                var copy = new Dictionary<string, object>(record);
+                copy["repository"] = repository;
+                copy.Remove("canonical_repository");
+                return copy;
+            });
+            if (!GitHubBackend.ValidCatalog(records, repository))
+                throw new InvalidOperationException("迁移后的附件地址与新仓库不一致，请重新检查。");
+            return new ReleaseCatalog(records, TemporaryPrerelease);
+        }
 
         public List<string> Tags()
         {

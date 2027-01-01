@@ -211,6 +211,7 @@ namespace CpaManager.Tests
                 new KeyValuePair<string, Action>("CloseRetryAndCleanup", NavigationTests.CloseRetryAndCleanup),
                 new KeyValuePair<string, Action>("PortableTasksViewModel", TestPortableTasksViewModel),
                 new KeyValuePair<string, Action>("InstallerTasksViewModel", TestInstallerTasksViewModel),
+                new KeyValuePair<string, Action>("PrereleaseOnce", TestPrereleaseOnce),
                 new KeyValuePair<string, Action>("SoftwareTaskPanelBindings", TestSoftwareTaskPanelBindings),
                 new KeyValuePair<string, Action>("ProfileAutoSave", TestProfileAutoSave),
                 new KeyValuePair<string, Action>("ZipFallbackAndSecurity", TestZipFallbackAndSecurity),
@@ -326,10 +327,10 @@ namespace CpaManager.Tests
             Assert.Equal(940L, JsonUtil.GetLong(restored, "width").Value, "default width");
             Assert.Equal(820L, JsonUtil.GetLong(restored, "height").Value, "default height");
 
-            List<string> tabs = AppConfig.ParseVisibleTabs(new List<object> { "package", "unknown", "cli", "cli" });
+            List<string> tabs = AppConfig.ParseTabKeys(new List<object> { "package", "unknown", "cli", "cli" });
             Assert.Equal(2, tabs.Count, "visible tabs count");
-            Assert.Equal("cli", tabs[0], "visible tab order 0");
-            Assert.Equal("package", tabs[1], "visible tab order 1");
+            Assert.Equal("package", tabs[0], "preserve saved tab order 0");
+            Assert.Equal("cli", tabs[1], "preserve saved tab order 1");
         }
 
         private static void TestDpapiAndSettingsMigration()
@@ -616,6 +617,12 @@ namespace CpaManager.Tests
                         Assert.Equal("NEW_BIN", File.ReadAllText(Path.Combine(sharedTarget, "app.exe"), Encoding.UTF8), "portable v1 installed");
                         Assert.Equal("user-subdir-data", File.ReadAllText(Path.Combine(sharedTarget, "data", "keep.txt"), Encoding.UTF8), "portable preserve subdir");
 
+                        string movedRepo = "https://github.com/new-owner/tool";
+                        PortableBackend.MigrateRepository(sharedTarget, movedRepo, old => null, delegate { });
+                        Assert.Equal("v1.0.0", PortableBackend.LocalVersion(sharedTarget, repo), "same name alone cannot transfer ownership");
+                        PortableBackend.MigrateRepository(sharedTarget, movedRepo, old => movedRepo, delegate { });
+                        Assert.Equal("v1.0.0", PortableBackend.LocalVersion(sharedTarget, movedRepo), "migrated installation remains upgradable");
+
                         Dictionary<string, object> asset2 = new Dictionary<string, object>
                         {
                             { "name", "app-v2.zip" },
@@ -625,7 +632,7 @@ namespace CpaManager.Tests
                         };
                         Dictionary<string, object> rel2 = new Dictionary<string, object>
                         {
-                            { "repository", repo },
+                            { "repository", movedRepo },
                             { "tag", "v2.0.0" },
                             { "assets", new List<object> { asset2 } }
                         };
@@ -1474,6 +1481,58 @@ namespace CpaManager.Tests
             }
         }
 
+        private static void TestPrereleaseOnce()
+        {
+            const string repo = "https://github.com/owner/tool";
+            var releases = new ReleaseState(new Dictionary<string, object>(), delegate(string url, NetworkRoute route, bool preview)
+            {
+                var catalog = new List<Dictionary<string, object>>();
+                if (preview) catalog.Add(MakeDummyRelease("v2-beta", true, "tool.zip", "tool-setup.exe"));
+                catalog.Add(MakeDummyRelease("v1", false, "tool.zip", "tool-setup.exe"));
+                return catalog;
+            });
+            var queue = new SoftwareTasks(1);
+            var store = new SoftwareProfileStore(Path.Combine(Path.GetTempPath(), "cpa-test-" + Guid.NewGuid().ToString("N")));
+            var session = new SoftwareTaskSession(queue, store, releases, () => null, () => 2);
+            var log = new OperationLog("test", delegate { }, null);
+            var row = new Dictionary<string, object> { { "id", "portable" }, { "repository", repo } };
+            var profile = new SoftwareProfile(new Dictionary<string, object> { { "id", "installer" }, { "repository", repo } });
+            var portable = new PortableTasksViewModel(session, new List<Dictionary<string, object>> { row }, log);
+            var installer = new InstallerTasksViewModel(session, new List<Dictionary<string, object>> { profile.Data }, log);
+            ReleaseCatalog received = null;
+            portable.CatalogReady += (current, catalog) => received = catalog;
+
+            portable.Check(false, row);
+            installer.Run(InstallerAction.Check, false, profile.Data, "");
+            DrainSoftwareTasks(queue);
+            Assert.Equal("v1", string.Join(",", received.Tags()), "ordinary portable check excludes prereleases");
+            Assert.Equal("v1", profile.SelectedVersion, "ordinary installer check selects stable");
+
+            portable.Check(false, row, prereleaseOnce: true);
+            installer.Run(InstallerAction.Check, false, profile.Data, "", prereleaseOnce: true);
+            DrainSoftwareTasks(queue);
+            Assert.Equal("v2-beta,v1", string.Join(",", received.Tags()), "portable preview includes stable choices");
+            Assert.Equal("v2-beta", profile.SelectedVersion, "installer preview selected");
+            Assert.Equal("tool-setup.exe", profile.SelectedAsset, "preview has an installable asset");
+            ReleaseCatalog choices = installer.Catalog(profile);
+            Assert.Equal("v2-beta,v1", string.Join(",", choices.Tags()), "installer preview choices");
+            Assert.Equal("v1", ReleaseSelection.Installer(profile, choices.Find("v1")).Tag, "stable remains selectable");
+            Assert.IsFalse(releases.Current.IncludePrerelease, "temporary checks leave global preferences alone");
+            Assert.Equal("v1", string.Join(",", portable.Catalog(repo).Tags()), "saved portable catalog stays stable");
+            Assert.Equal("v1", string.Join(",", releases.Current.Catalog(repo, null, false).Tags()), "stable cache preserved");
+            var saved = new Dictionary<string, object>();
+            store.WriteTo(saved, portable.Profiles, new List<Dictionary<string, object>>(), installer.Profiles, false);
+            Assert.Equal("v1", JsonUtil.GetString((Dictionary<string, object>)JsonUtil.GetList(saved, "installer_software")[0],
+                "selected_version", ""), "autosave retains regular version during a one-time check");
+
+            portable.Check(true, null);
+            installer.Run(InstallerAction.Check, false, profile.Data, "");
+            DrainSoftwareTasks(queue);
+            Assert.Equal("v1", string.Join(",", received.Tags()), "portable check all returns to stable");
+            Assert.Equal("v1", string.Join(",", installer.Catalog(profile).Tags()), "ordinary installer check restores stable catalog");
+            Assert.Equal("v1", profile.SelectedVersion, "ordinary installer check restores stable selection");
+        }
+
         private static void TestSoftwareTaskPanelBindings()
         {
             var queue = new SoftwareTasks(1);
@@ -1717,6 +1776,48 @@ namespace CpaManager.Tests
             Assert.Equal(1, parsedAssets.Count, "filtered redirected + rejected spoofed asset");
             Assert.IsTrue(GitHubBackend.ValidRelease(rel, oldRepo), "ValidRelease accepts redirected canonical assets");
 
+            foreach (string configured in new[] { oldRepo, newRepo + "/releases" })
+            using (var td = new TempDir())
+            {
+                var installed = new Dictionary<string, object>
+                {
+                    { "repository", oldRepo }, { "version", "v0.9.4" }, { "files", new List<object> { "concrt140.dll" } }
+                };
+                var metadata = new Dictionary<string, object>
+                {
+                    { "repository", oldRepo }, { "version", "v0.9.4" },
+                    { "software", new Dictionary<string, object>
+                        {
+                            { oldRepo.ToLowerInvariant(), installed },
+                            { "other/tool", new Dictionary<string, object> { { "version", "v3" } } }
+                        }
+                    }
+                };
+                string path = Path.Combine(td.Path, PortableBackend.MetadataFilename);
+                File.WriteAllText(path, JsonUtil.Stringify(metadata, false));
+                var queue = new SoftwareTasks(1);
+                var releases = new ReleaseState(new Dictionary<string, object>(), (repo, route, preview) =>
+                    new List<Dictionary<string, object>> { GitHubBackend.ReleaseData(repo, apiPayload) });
+                var row = new Dictionary<string, object> { { "id", "fl" }, { "directory", td.Path }, { "repository", configured } };
+                var rows = new List<Dictionary<string, object>>
+                {
+                    row, new Dictionary<string, object> { { "id", "other" }, { "repository", "https://github.com/other/tool" } }
+                };
+                var tasks = new PortableTasksViewModel(TestSession(queue, releases), rows, new OperationLog("test", delegate { }, null));
+                tasks.Check(false, row);
+                DrainSoftwareTasks(queue);
+                Assert.Equal(newRepo, RepositoryUtil.Normalize(new SoftwareProfile(row).Repository), "check updates repository");
+                Assert.Equal("v0.9.4", PortableBackend.LocalVersion(td.Path, newRepo), "local version follows redirect");
+                Assert.IsTrue(PortableBackend.LocalVersion(td.Path, oldRepo) == null, "no stale owner");
+                Assert.Equal("v3", PortableBackend.LocalVersion(td.Path, "other/tool"), "unrelated owner preserved");
+                var migrated = JsonUtil.ParseDict(File.ReadAllText(path));
+                Assert.Equal(newRepo, migrated["repository"], "top-level metadata follows redirect");
+                var entry = JsonUtil.GetDict(JsonUtil.GetDict(migrated, "software"), newRepo.ToLowerInvariant());
+                Assert.Equal("concrt140.dll", JsonUtil.GetList(entry, "files")[0], "file ownership retained");
+                Assert.IsTrue(GitHubBackend.ValidRelease(tasks.Catalog(newRepo).Latest, newRepo), "cache uses new address");
+                Assert.Equal(newRepo, releases.Current.Catalog(oldRepo, null, false).RedirectedRepository, "old cache remains intact");
+            }
+
             // Unrelated spoofed url without matching canonical_repository must still be rejected
             Assert.Throws(typeof(InvalidOperationException), delegate
             {
@@ -1838,6 +1939,17 @@ namespace CpaManager.Tests
 
         private static void TestPrereleaseSelectionAndComparison()
         {
+            const string encoded = "/concord-net/FlClash/releases/tag/v0.9.8-pre.1%2B2";
+            string page = "<section aria-labelledby=\"release\"><a href=\"" + encoded + "\">Pre-release</a></section>";
+            var tags = GitHubBackend.ParseReleaseTags(page, "concord-net/FlClash", true);
+            Assert.Equal("v0.9.8-pre.1+2", tags[0].Tag, "HTML tags are decoded before fetching expanded assets");
+            Assert.Throws(typeof(InvalidOperationException), delegate
+            {
+                GitHubBackend.ParseReleaseTags(page, "concord-net/FlClash", false);
+            }, "ordinary checks exclude preview-only pages");
+            var fallback = GitHubBackend.ParseReleaseTags(encoded.Replace("/tag/", "/expanded_assets/"), "concord-net/FlClash", true);
+            Assert.IsTrue(fallback[0].IsPre && fallback[0].Tag == tags[0].Tag, "encoded expanded asset fallback");
+
             // Dated beta comparison between prereleases vs release
             Assert.IsTrue(VersionUtil.InstalledUpdateAvailable("v0.6.78-beta.20261203.1", "v0.6.78-beta.20261203.2"), "newer dated beta detected");
             Assert.IsFalse(VersionUtil.InstalledUpdateAvailable("0.6.68-beta.20261107.4", "v0.6.68"), "dated beta vs release unchanged");

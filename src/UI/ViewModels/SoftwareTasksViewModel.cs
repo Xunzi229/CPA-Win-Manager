@@ -215,6 +215,15 @@ namespace CpaManager
                 Status = Log.Report(label, message.Failure);
                 return;
             }
+            if (job.Kind == SoftwareJobKind.Check && message.IsReleaseResult)
+            {
+                string repository = (message.Catalog ?? message.Refresh.Catalog).Repository;
+                if (!string.Equals(RepositoryUtil.Normalize(profile.Repository), repository, StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Info("已更新 GitHub 地址：" + profile.Repository + " → " + repository);
+                    profile.Data["repository"] = repository;
+                }
+            }
             ApplyResult(job, message, profile, label);
         }
     }

@@ -60,18 +60,31 @@ function syncInlinePackageSelect(select, row) {
   }
 }
 
+function clearInlineOptions(id) {
+  delete inlineReleases[id];
+  delete inlineAssets[id];
+  delete inlineFailedAt[id];
+}
+
+function releaseRequest(row, params) {
+  const body = {id: row.id, repository: row.repository, ...params};
+  if (row.prerelease_once) body.prerelease_once = true;
+  return body;
+}
+
 let releaseGeneration = 0;
 async function preloadRowOptions(id, repository) {
   const generation = releaseGeneration;
+  const source = state.packages.find(row => row.id === id && row.repository === repository);
+  if (!source || inlineLoading[id]) return;
   const stale = () => generation !== releaseGeneration || closing
-    || !state.packages.some(row => row.id === id && row.repository === repository);
-  if (inlineLoading[id]) return;
+    || !state.packages.some(row => row.id === id && row.repository === repository && row.prerelease_once === source.prerelease_once);
   const failedAt = inlineFailedAt[id];
   if (failedAt && (Date.now() - failedAt) < INLINE_FAIL_BACKOFF_MS) return;
   inlineLoading[id] = true;
   try {
     if (!inlineReleases[id]) {
-      const res = await api("/api/software/package/release-options", { id, repository, page: 1 });
+      const res = await api("/api/software/package/release-options", releaseRequest(source, {page: 1}));
       if (stale()) return;
       inlineReleases[id] = res;
       const vSelect = document.getElementById("pkg-version-" + id);
@@ -83,7 +96,7 @@ async function preloadRowOptions(id, repository) {
     const current = (state.packages || []).find(p => p.id === id);
     const currentTag = current?.selected_tag || current?.latest || "";
     if (currentTag && (!inlineAssets[id] || !inlineAssets[id][currentTag])) {
-      const aRes = await api("/api/software/package/release-assets", { id, repository, tag: currentTag });
+      const aRes = await api("/api/software/package/release-assets", releaseRequest(current, {tag: currentTag}));
       if (stale()) return;
       if (!inlineAssets[id]) inlineAssets[id] = {};
       inlineAssets[id][currentTag] = aRes;
@@ -141,9 +154,7 @@ async function handleInlineVersionChange(event) {
     select.disabled = true;
     try {
       const currentPage = inlineReleases[id]?.page || 1;
-      const res = await api("/api/software/package/release-options", {
-        id, repository: row.repository, page: currentPage + 1
-      });
+      const res = await api("/api/software/package/release-options", releaseRequest(row, {page: currentPage + 1}));
       if (!inlineReleases[id]) inlineReleases[id] = { releases: [], page: 1, has_more: false };
       const seen = new Set(inlineReleases[id].releases.map(r => r.tag));
       inlineReleases[id].releases.push(...res.releases.filter(r => !seen.has(r.tag)));
@@ -185,7 +196,7 @@ async function saveInlineSelection(row, select, choice) {
     syncInlinePackageSelect(select, row);
     return;
   }
-  const {id, repository} = row;
+  const {id} = row;
   const versionSelect = document.getElementById("pkg-version-" + id);
   const assetSelect = document.getElementById("pkg-asset-" + id);
   const editingAsset = "asset" in choice;
@@ -196,7 +207,7 @@ async function saveInlineSelection(row, select, choice) {
   if (assetSelect) assetSelect.disabled = true;
 
   try {
-    const result = await api("/api/software/package/select-release", {id, repository, ...choice});
+    const result = await api("/api/software/package/select-release", releaseRequest(row, choice));
     if (editingAsset) delete inlineAssets[id];
     publishState(result, false);
     const value = editingAsset ? choice.asset || "推荐附件" : choice.tag || "最新版";
@@ -240,10 +251,8 @@ async function handleRowRepoChange(event) {
   try {
     const res = await api(`/api/software/${mode}/edit`, { id, repository: newRepo });
     if (res && res.error) throw new Error(res.error);
-    delete inlineReleases[id];
-    delete inlineAssets[id];
+    clearInlineOptions(id);
     delete inlineLoading[id];
-    delete inlineFailedAt[id];
     publishState(res);
     logLine(`[${mode === "portable" ? "免安装软件" : "安装向导软件"}] 已更新 GitHub 地址为：${newRepo}`);
   } catch (error) {

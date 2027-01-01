@@ -61,7 +61,9 @@ namespace CpaManager
             int idx = _assetCombo.SelectedIndex;
             if (_profile != null && idx >= 0 && idx < _assets.Count)
             {
-                GitHubBackend.RememberAsset(_profile, JsonUtil.GetString(_assets[idx], "name", ""), _selectedVersionTag);
+                string name = JsonUtil.GetString(_assets[idx], "name", "");
+                if (_catalog.TemporaryPrerelease) _profile["selected_asset"] = name;
+                else GitHubBackend.RememberAsset(_profile, name, _selectedVersionTag);
                 Persist(true);
             }
             SetStatus("已切换附件，可安装所选包。");
@@ -151,7 +153,7 @@ namespace CpaManager
             });
         }
 
-        private void Check(bool allRows)
+        private void Check(bool allRows, bool prereleaseOnce = false)
         {
             if (Busy || _runtime.Blocked)
             {
@@ -159,7 +161,7 @@ namespace CpaManager
                 return;
             }
             if (_tasks.Profiles.Count > 0 && (allRows || _profile != null) && !Persist(false)) return;
-            _tasks.Check(allRows, _profile);
+            _tasks.Check(allRows, _profile, prereleaseOnce);
         }
 
         private void ApplyCatalog(SoftwareProfile profile, ReleaseCatalog catalog)
@@ -171,6 +173,7 @@ namespace CpaManager
 
             if (ReferenceEquals(profile.Data, _profile))
             {
+                _repoEntry.Text = profile.Repository;
                 _catalog = catalog;
                 _versionChoices = catalog.Tags();
                 DisplayRelease(selected);

@@ -33,9 +33,10 @@ namespace CpaManager
             return new ReleaseCatalog(_store.Portable.Get(repository, _releases.Current.IncludePrerelease, null));
         }
 
-        public void SavePortableCatalog(string repository, ReleaseCatalog catalog)
+        public void SavePortableCatalog(SoftwareProfile profile, ReleaseCatalog catalog)
         {
-            if (_store.Portable.Put(repository, catalog.Records, _releases.Current.IncludePrerelease, null) && CatalogChanged != null)
+            if (_store.SaveCatalog(profile, catalog, _store.Portable, _releases.Current.IncludePrerelease) &&
+                !catalog.TemporaryPrerelease && CatalogChanged != null)
                 CatalogChanged();
         }
 
@@ -47,7 +48,7 @@ namespace CpaManager
         public bool ApplyInstaller(SoftwareProfile profile, InstallerRefresh refresh)
         {
             if (!_store.ApplyInstaller(profile, refresh, _releases.Current.IncludePrerelease)) return false;
-            if (CatalogChanged != null) CatalogChanged();
+            if (!refresh.Catalog.TemporaryPrerelease && CatalogChanged != null) CatalogChanged();
             return true;
         }
     }

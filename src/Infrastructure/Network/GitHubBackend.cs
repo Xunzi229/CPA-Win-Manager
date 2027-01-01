@@ -245,24 +245,15 @@ namespace CpaManager
             return rel;
         }
 
-        private sealed class ScrapedTagInfo
+        internal sealed class ScrapedTagInfo
         {
             public string Tag;
             public bool IsPre;
             public string Notes;
         }
 
-        public static List<Dictionary<string, object>> ScrapeReleaseCatalog(string value, NetworkRoute route, bool includePrerelease, int limit)
+        internal static List<ScrapedTagInfo> ParseReleaseTags(string content, string effectiveOwnerRepo, bool includePrerelease)
         {
-            string repo = RepositoryUtil.Normalize(value);
-            string ownerRepo = repo.Substring("https://github.com/".Length).Trim('/');
-            string releasesUrl = "https://github.com/" + ownerRepo + "/releases";
-            string finalUrl;
-            string content = HttpEngine.ReadText(releasesUrl, route, "CLIProxyAPI-Updater/1.0", out finalUrl);
-            string canonicalRepo = CanonicalReleaseRepo(repo, finalUrl);
-            string effectiveRepo = canonicalRepo ?? repo;
-            string effectiveOwnerRepo = effectiveRepo.Substring("https://github.com/".Length).Trim('/');
-
             MatchCollection sections = Regex.Matches(content, @"<section[^>]*aria-labelledby=""[^""]*""[^>]*>(.*?)</section>", RegexOptions.Singleline);
             if (sections.Count == 0)
             {
@@ -279,7 +270,7 @@ namespace CpaManager
                     Match tm = Regex.Match(s, @"/releases/tag/([^""\s<>/?#]+)");
                     if (!tm.Success) tm = Regex.Match(s, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
                     if (!tm.Success) continue;
-                    string tag = tm.Groups[1].Value;
+                    string tag = Uri.UnescapeDataString(tm.Groups[1].Value);
                     if (!seen.Add(tag)) continue;
                     bool isPre = Regex.IsMatch(s, @"Pre-release", RegexOptions.IgnoreCase);
                     Match bm = Regex.Match(s, @"data-test-selector=""body-content""[^>]*>(.*?)</div>", RegexOptions.Singleline);
@@ -297,11 +288,11 @@ namespace CpaManager
                 MatchCollection tagsRaw = Regex.Matches(content, @"/" + Regex.Escape(effectiveOwnerRepo) + @"/releases/expanded_assets/([^""\s<>]+)", RegexOptions.IgnoreCase);
                 for (int i = 0; i < tagsRaw.Count; i++)
                 {
-                    string tag = tagsRaw[i].Groups[1].Value;
+                    string tag = Uri.UnescapeDataString(tagsRaw[i].Groups[1].Value);
                     if (!seen.Add(tag)) continue;
                     ScrapedTagInfo info = new ScrapedTagInfo();
                     info.Tag = tag;
-                    info.IsPre = false;
+                    info.IsPre = IsReleasePreview(null, tag);
                     info.Notes = "暂无更新说明。";
                     infos.Add(info);
                 }
@@ -318,7 +309,19 @@ namespace CpaManager
                 if (!includePrerelease && infos[i].IsPre) continue;
                 filtered.Add(infos[i]);
             }
-            if (filtered.Count == 0) filtered = infos;
+            if (filtered.Count == 0) throw new InvalidOperationException("此仓库没有可用的正式 Release。");
+            return filtered;
+        }
+
+        public static List<Dictionary<string, object>> ScrapeReleaseCatalog(string value, NetworkRoute route, bool includePrerelease, int limit)
+        {
+            string repo = RepositoryUtil.Normalize(value);
+            string finalUrl;
+            string content = HttpEngine.ReadText(repo + "/releases", route, "CLIProxyAPI-Updater/1.0", out finalUrl);
+            string canonicalRepo = CanonicalReleaseRepo(repo, finalUrl);
+            string effectiveRepo = canonicalRepo ?? repo;
+            string effectiveOwnerRepo = effectiveRepo.Substring("https://github.com/".Length);
+            List<ScrapedTagInfo> filtered = ParseReleaseTags(content, effectiveOwnerRepo, includePrerelease);
 
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
             int take = Math.Min(limit, filtered.Count);

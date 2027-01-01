@@ -14,12 +14,7 @@ def normalize_release(repo, data):
     tag = data.get("tag_name")
     if not isinstance(tag, str) or not tag:
         raise ValueError("发布信息缺少版本号。")
-    assets = []
-    for item in data.get("assets") or []:
-        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"] and isinstance(item.get("browser_download_url"), str) and item["browser_download_url"]:
-            assets.append({"name": item["name"], "url": item["browser_download_url"],
-                           "size": item.get("size") if type(item.get("size")) is int else None,
-                           "digest": item.get("digest") or ""})
+    repo, assets = github.release_assets(repo, data)
     return {"repository": repo, "tag": tag, "prerelease": bool(data.get("prerelease")), "assets": assets}
 
 
@@ -107,7 +102,8 @@ def fetch_catalog(value, proxy="", include_prerelease=False, force=False):
 
     if not releases:
         try:
-            text = github.read_text(github.network(proxy, accept="text/html"), f"{repo}/releases")
+            text, final_url = github.read_text(github.network(proxy, accept="text/html"), f"{repo}/releases", with_url=True)
+            repo = github.release_repository(repo, final_url)
             seen = set()
             for section in re.findall(r"<section[^>]*>(.*?)</section>", text, re.DOTALL):
                 match = re.search(r'/releases/tag/([^"\s<>?#]+)', section)
@@ -127,7 +123,7 @@ def fetch_catalog(value, proxy="", include_prerelease=False, force=False):
             pass
 
     if releases:
-        cache.put(repo, releases, include_prerelease=include_prerelease)
+        cache.put(releases[0]["repository"], releases, include_prerelease=include_prerelease)
         cache.flush()
         return releases
 

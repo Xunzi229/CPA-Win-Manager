@@ -1,6 +1,16 @@
 let settingsDirty = false;
 let settingsRevision = 0;
 let settingsPending = null;
+let featureOrder = TAB_KEYS;
+
+function updateFeatureOrder(order) {
+  featureOrder = order;
+  applyTabOrder("feature-options", order);
+  order.forEach((key, index) => {
+    document.getElementById(`tab-up-${key}`).disabled = index === 0;
+    document.getElementById(`tab-down-${key}`).disabled = index === order.length - 1;
+  });
+}
 
 function settingsSnapshot() {
   const workers = Math.max(1, Math.min(16, parseInt(document.getElementById("download-workers").value, 10) || 1));
@@ -13,13 +23,15 @@ function settingsSnapshot() {
     download_directory: document.getElementById("download-dir").value.trim(),
     download_workers: workers,
     prerelease: document.getElementById("prerelease-enabled").checked,
-    visible_tabs: TAB_KEYS.filter(tab => document.getElementById(`tab-visible-${tab}`).checked)
+    tab_order: featureOrder,
+    visible_tabs: featureOrder.filter(tab => document.getElementById(`tab-visible-${tab}`).checked)
   };
 }
 
 function markSettingsDirty() {
   settingsDirty = true;
   settingsRevision++;
+  document.getElementById("github-mirror").ariaInvalid = "false";
   document.getElementById("auto-save-indicator").textContent = "尚未保存";
 }
 
@@ -52,6 +64,7 @@ function autoSaveSettings() {
       return true;
     } catch (error) {
       if (revision === settingsRevision) {
+        if (error.message.includes("反代地址")) document.getElementById("github-mirror").ariaInvalid = "true";
         document.getElementById("auto-save-indicator").textContent = "保存失败，点击完成重试";
         if (state) document.getElementById("settings-revert").classList.remove("hidden");
         reportFailure("保存设置失败", error);
@@ -75,11 +88,37 @@ async function flushSettings() {
 }
 
 function bindSettings() {
+  const tabs = [...document.querySelectorAll(".settings-tabs button")];
+  function selectGroup(index) {
+    tabs.forEach((tab, i) => {
+      tab.setAttribute("aria-selected", String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      document.getElementById(tab.getAttribute("aria-controls")).classList.toggle("hidden", i !== index);
+    });
+    tabs[index].focus();
+  }
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => selectGroup(index));
+    tab.addEventListener("keydown", event => {
+      let next;
+      switch (event.key) {
+        case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
+        case "ArrowRight": next = (index + 1) % tabs.length; break;
+        case "Home": next = 0; break;
+        case "End": next = tabs.length - 1; break;
+        default: return;
+      }
+      event.preventDefault();
+      selectGroup(next);
+    });
+  });
+
   const revert = document.getElementById("settings-revert");
   revert.addEventListener("click", () => {
     if (settingsPending || !state) return;
     settingsRevision++;
     settingsDirty = false;
+    document.getElementById("github-mirror").ariaInvalid = "false";
     revert.classList.add("hidden");
     document.getElementById("auto-save-indicator").textContent = "已恢复已保存的设置";
     render();
@@ -87,10 +126,17 @@ function bindSettings() {
   document.getElementById("settings-toggle").addEventListener("click", () => {
     if (closing || updatingManager) return;
     document.getElementById("settings-modal").classList.remove("hidden");
+    selectGroup(0);
   });
   for (const id of ["settings-close-x", "settings-done-btn"]) {
     onBusyClick(document.getElementById(id), async () => {
-      if ((!settingsDirty && !settingsPending) || await flushSettings()) document.getElementById("settings-modal").classList.add("hidden");
+      if ((!settingsDirty && !settingsPending) || await flushSettings()) {
+        document.getElementById("settings-modal").classList.add("hidden");
+        document.getElementById("settings-toggle").focus();
+      } else if (document.getElementById("github-mirror").ariaInvalid === "true") {
+        selectGroup(0);
+        document.getElementById("github-mirror").focus();
+      }
     });
   }
   for (const id of ["proxy-url", "github-mirror", "download-dir", "download-workers"]) {
@@ -111,6 +157,19 @@ function bindSettings() {
   document.getElementById("prerelease-enabled").addEventListener("change", autoSaveSettings);
   document.getElementById("download-dir").addEventListener("change", autoSaveSettings);
   TAB_KEYS.forEach(tab => {
+    for (const [direction, step] of [["up", -1], ["down", 1]]) {
+      const button = document.getElementById(`tab-${direction}-${tab}`);
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        const order = featureOrder.slice();
+        const index = order.indexOf(tab);
+        const next = index + step;
+        [order[index], order[next]] = [order[next], order[index]];
+        updateFeatureOrder(order);
+        if (!button.disabled) button.focus();
+        return autoSaveSettings();
+      });
+    }
     const box = document.getElementById(`tab-visible-${tab}`);
     box.addEventListener("change", () => {
       if (!TAB_KEYS.some(key => document.getElementById(`tab-visible-${key}`).checked)) {

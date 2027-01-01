@@ -23,6 +23,7 @@ namespace CpaManager
         internal ReleaseState Releases { get; private set; }
         public bool IncludePrerelease { get { return Releases.Current.IncludePrerelease; } }
         public List<string> VisibleTabs { get; private set; }
+        public List<string> TabOrder { get; private set; }
         public int DownloadWorkers { get; private set; }
         public int TableHeightPortable { get; set; }
         public int TableHeightInstaller { get; set; }
@@ -84,8 +85,12 @@ namespace CpaManager
 
             ProxySettings = AppConfig.SharedProxySettings(saved, ProjectProfiles);
             Releases = new ReleaseState(saved, GitHubBackend.FetchCatalog);
-            List<string> parsedTabs = AppConfig.ParseVisibleTabs(saved.ContainsKey("visible_tabs") ? saved["visible_tabs"] : null);
-            VisibleTabs = parsedTabs.Count > 0 ? parsedTabs : new List<string>(AppConfig.TabKeys);
+            TabOrder = AppConfig.ParseTabKeys(JsonUtil.GetList(saved, "tab_order"));
+            foreach (string key in AppConfig.TabKeys)
+                if (!TabOrder.Contains(key)) TabOrder.Add(key);
+            var visible = AppConfig.ParseTabKeys(JsonUtil.GetList(saved, "visible_tabs"));
+            if (visible.Count == 0) visible.AddRange(new[] { "portable", "package" });
+            VisibleTabs = TabOrder.FindAll(visible.Contains);
             WindowPreferences = JsonUtil.GetDict(saved, "window");
 
             object savedWorkersObj;
@@ -199,12 +204,15 @@ namespace CpaManager
             catch (Exception error) { log.Report(context, error); }
         }
 
-        public void SetVisibleTabs(List<string> tabs)
+        public void SetVisibleTabs(List<string> tabs, List<string> order = null)
         {
-            List<string> parsed = AppConfig.ParseVisibleTabs(new List<object>(tabs));
-            if (parsed.Count == 0) throw new ArgumentException("至少保留一个功能页面。");
+            var nextOrder = order ?? TabOrder;
+            var selected = nextOrder.FindAll(tabs.Contains);
+            if (selected.Count == 0) throw new ArgumentException("至少保留一个功能页面。");
             List<string> old = VisibleTabs;
-            VisibleTabs = parsed;
+            var oldOrder = TabOrder;
+            VisibleTabs = selected;
+            TabOrder = nextOrder;
             try
             {
                 Save();
@@ -212,6 +220,7 @@ namespace CpaManager
             catch
             {
                 VisibleTabs = old;
+                TabOrder = oldOrder;
                 throw;
             }
             if (VisibleTabsChanged != null) VisibleTabsChanged();
@@ -272,6 +281,7 @@ namespace CpaManager
             Releases.WriteTo(rootObj);
 
             rootObj["visible_tabs"] = new List<object>(VisibleTabs);
+            rootObj["tab_order"] = new List<object>(TabOrder);
 
             rootObj["download_workers"] = (long)DownloadWorkers;
             rootObj["table_height_portable"] = (long)TableHeightPortable;

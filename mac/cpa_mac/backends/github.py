@@ -45,6 +45,27 @@ def owner_repo(value):
     return repository(value).removeprefix("https://github.com/")
 
 
+def release_repository(repo, url):
+    # 仓库迁移只依据 GitHub API 的发布页地址或页面请求的最终地址。
+    if isinstance(url, str) and re.match(r"https://github\.com/[^/]+/[^/]+/releases(?:/|$)", url, re.I):
+        return repository(url)
+    return repo
+
+
+def release_assets(repo, data):
+    repo = release_repository(repo, data.get("html_url"))
+    prefix = repo.lower() + "/releases/download/"
+    assets = []
+    for item in data.get("assets") or []:
+        if not isinstance(item, dict):
+            continue
+        name, url = item.get("name"), item.get("browser_download_url")
+        if isinstance(name, str) and name and isinstance(url, str) and url.lower().startswith(prefix):
+            assets.append({"name": name, "url": url, "digest": item.get("digest") or "",
+                           "size": item.get("size") if type(item.get("size")) is int else None})
+    return repo, assets
+
+
 _search_lock = threading.Lock()
 _last_search = float("-inf")
 
@@ -161,7 +182,8 @@ def scrape_expanded_assets(repo, tag, opener):
     owner_rp = owner_repo(repo_url)
     url = f"https://github.com/{owner_rp}/releases/expanded_assets/{urllib.parse.quote(tag, safe='')}"
     try:
-        content = read_text(opener, url)
+        content, final_url = read_text(opener, url, with_url=True)
+        repo_url = release_repository(repo_url, final_url)
     except Exception:
         return []
     items = re.findall(r'<li[^>]*class="[^"]*Box-row[^"]*"[^>]*>(.*?)</li>', content, re.DOTALL)
@@ -173,6 +195,8 @@ def scrape_expanded_assets(repo, tag, opener):
         path = m.group('path')
         name = html.unescape(m.group('name'))
         url = "https://github.com" + path
+        if not url.lower().startswith(repo_url.lower() + "/releases/download/"):
+            continue
         digest_m = re.search(r'sha256:([0-9a-fA-F]{64})', li)
         digest = digest_m.group(1).lower() if digest_m else ""
         size_m = re.search(r'>\s*([\d.]+\s*(?:[KMGTP]?B|Bytes))\s*</span>', li, re.IGNORECASE)
@@ -183,11 +207,11 @@ def scrape_expanded_assets(repo, tag, opener):
 
 def scrape_latest_release(value, proxy="", include_prerelease=False):
     repo = repository(value)
-    owner_rp = owner_repo(repo)
     opener = network(proxy, accept="text/html")
-    releases_url = f"https://github.com/{owner_rp}/releases"
     try:
-        html_text = read_text(opener, releases_url)
+        html_text, final_url = read_text(opener, f"{repo}/releases", with_url=True)
+        repo = release_repository(repo, final_url)
+        owner_rp = owner_repo(repo)
     except Exception as error:
         raise RuntimeError("无法通过网页获取 Release 列表：" + str(error)) from error
 
@@ -201,7 +225,7 @@ def scrape_latest_release(value, proxy="", include_prerelease=False):
             tag_m = re.search(r'/releases/tag/([^"\s<>/?#]+)', s) or re.search(rf'/{re.escape(owner_rp)}/releases/expanded_assets/([^"\s<>]+)', s)
             if not tag_m:
                 continue
-            tag = tag_m.group(1)
+            tag = urllib.parse.unquote(tag_m.group(1))
             if tag in seen:
                 continue
             seen.add(tag)
@@ -210,11 +234,9 @@ def scrape_latest_release(value, proxy="", include_prerelease=False):
     else:
         tags_raw = re.findall(rf'/{re.escape(owner_rp)}/releases/expanded_assets/([^"\s<>]+)', html_text)
         for t in list(dict.fromkeys(tags_raw)):
-            releases_info.append((t, False))
+            releases_info.append((urllib.parse.unquote(t), False))
 
     filtered = [item for item in releases_info if include_prerelease or not item[1]]
-    if not filtered:
-        filtered = releases_info
     if not filtered:
         raise RuntimeError("无法通过网页识别最新版本。")
 
@@ -259,16 +281,11 @@ def fetch_latest(value, proxy="", include_prerelease=False, force=False):
     if not target_item:
         raise RuntimeError("仓库没有可用的 Release。")
 
-    assets = []
-    for item in target_item.get("assets") or []:
-        name, download_url = item.get("name"), item.get("browser_download_url")
-        if isinstance(name, str) and name and isinstance(download_url, str) and download_url:
-            assets.append({"name": name, "url": download_url, "digest": item.get("digest") or "",
-                           "size": item.get("size") if type(item.get("size")) is int else None})
+    release_repo, assets = release_assets(repo, target_item)
     tag = target_item.get("tag_name")
     if not isinstance(tag, str) or not tag or not assets:
         raise RuntimeError("此仓库的最新 Release 没有可下载附件。")
-    res = {"repository": repo, "tag": tag, "assets": assets, "prerelease": bool(target_item.get("prerelease", False))}
+    res = {"repository": release_repo, "tag": tag, "assets": assets, "prerelease": bool(target_item.get("prerelease", False))}
     set_cached_release(repo, res, include_prerelease=include_prerelease)
     return res
 

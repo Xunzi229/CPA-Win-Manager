@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -29,26 +30,37 @@ namespace CpaManager.Tests
             {
                 string file = Path.Combine(temp.Path, SettingsStore.SettingsFilename);
                 var settings = new ManagerSettings(temp.Path, false);
+                var initialOrder = new[] { "portable", "package", "cli", "plus" };
+                Assert.IsTrue(settings.TabOrder.SequenceEqual(initialOrder) && settings.VisibleTabs.SequenceEqual(initialOrder.Take(2)),
+                    "only the two software pages are visible by default");
+                File.WriteAllText(file, "{\"visible_tabs\":[\"cli\",\"package\"]}");
+                settings = new ManagerSettings(temp.Path, false);
+                Assert.IsTrue(settings.TabOrder.SequenceEqual(initialOrder) && settings.VisibleTabs.SequenceEqual(new[] { "package", "cli" }),
+                    "legacy settings keep checked pages in the new default order");
                 int changes = 0, tabChanges = 0;
                 settings.PreferencesChanged += changed => { if (changed) changes++; };
                 settings.VisibleTabsChanged += delegate { tabChanges++; };
-                settings.SetVisibleTabs(new List<string> { "plus" });
+                var order = new List<string> { "plus", "package", "portable", "cli" };
+                settings.SetVisibleTabs(new List<string> { "plus" }, order);
                 settings.SetSettings(false, "", temp.Path, "4", true, "", false);
                 var session = settings.Releases.Current;
                 Assert.IsTrue(changes == 1 && tabChanges == 1, "preferences published after commit");
                 var restored = new ManagerSettings(temp.Path, true);
-                Assert.IsTrue(restored.IncludePrerelease && restored.VisibleTabs[0] == "plus", "preferences round trip");
+                Assert.IsTrue(restored.IncludePrerelease && restored.VisibleTabs[0] == "plus" && restored.TabOrder.SequenceEqual(order),
+                    "preferences and hidden tab positions round trip");
                 restored.SetVisibleTabs(new List<string> { "cli" });
+                Assert.IsTrue(restored.TabOrder.SequenceEqual(order), "changing visibility keeps the saved order");
                 Assert.Equal("plus", new ManagerSettings(temp.Path, true).VisibleTabs[0], "smoke mode never writes");
 
                 using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
                 {
                     settings.Save();
-                    Assert.Throws(typeof(IOException), () => settings.SetVisibleTabs(new List<string> { "cli" }), "locked settings file");
+                    Assert.Throws(typeof(IOException), () => settings.SetVisibleTabs(new List<string> { "cli" }, initialOrder.ToList()), "locked settings file");
                     Assert.Throws(typeof(IOException), () => settings.SetSettings(false, "", Path.Combine(temp.Path, "other"),
                         "2", false, "", false), "failed preference transaction");
                 }
-                Assert.IsTrue(settings.VisibleTabs[0] == "plus" && tabChanges == 1, "tabs rolled back without publishing");
+                Assert.IsTrue(settings.VisibleTabs[0] == "plus" && settings.TabOrder.SequenceEqual(order) && tabChanges == 1,
+                    "visibility and order rolled back without publishing");
                 Assert.IsTrue(settings.Releases.Current == session && changes == 1 && settings.InstallerDownloadDirectory == temp.Path &&
                     settings.DownloadWorkers == 4, "release session and network options rolled back together");
             }
@@ -234,16 +246,55 @@ namespace CpaManager.Tests
                     try
                     {
                         owner.Show();
-                        var dialog = new SettingsWindow(owner, settings, model, Log);
-                        var body = (StackPanel)dialog.Content;
-                        StackPanel update = null;
-                        foreach (UIElement child in body.Children)
+                        var dialog = new SettingsWindow(owner, settings, model, Log)
                         {
-                            var group = child as GroupBox;
-                            var content = group == null ? null : group.Content as StackPanel;
-                            if (content != null && content.DataContext == model) update = content;
-                        }
-                        Assert.IsTrue(update != null, "settings uses the shared update model");
+                            ShowActivated = false, ShowInTaskbar = false, Opacity = 0
+                        };
+                        dialog.Show();
+                        var pages = ((Grid)dialog.Content).Children.OfType<TabControl>().Single();
+                        string[] groups = { "网络设置", "下载设置", "功能页面", "版本更新" };
+                        Assert.IsTrue(pages.SelectedIndex == 0 && pages.Items.Cast<TabItem>().Select(t => (string)t.Header).SequenceEqual(groups),
+                            "settings opens on network with four groups");
+                        double height = dialog.ActualHeight;
+                        var network = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var source = network.Children.OfType<Grid>().Single().Children.OfType<ComboBox>().Single();
+                        source.SelectedItem = "自定义反代";
+                        var mirror = network.Children.OfType<TextBox>().Last();
+                        mirror.Text = "bad mirror";
+                        pages.SelectedIndex = 3;
+                        Assert.IsTrue(!dialog.CloseWithCheck(true) && pages.SelectedIndex == 0 && mirror.IsVisible,
+                            "done reveals the invalid custom mirror");
+                        source.SelectedItem = "GitHub 官方源";
+                        pages.SelectedIndex = 1;
+                        var downloads = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var workers = downloads.Children.OfType<StackPanel>().Single().Children.OfType<TextBox>().Single();
+                        workers.Text = "invalid";
+                        pages.SelectedIndex = 2;
+                        dialog.UpdateLayout();
+                        Assert.IsTrue(dialog.ActualHeight == height && !dialog.Persist(true) && pages.SelectedIndex == 2,
+                            "switching tabs keeps the dialog size and background validation stays quiet");
+                        Assert.IsTrue(!dialog.CloseWithCheck(true) && pages.SelectedIndex == 1 && workers.Text == "invalid",
+                            "done reveals the invalid download setting without losing edits");
+                        workers.Text = "8";
+                        pages.SelectedIndex = 2;
+                        var features = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var grid = features.Children.OfType<Grid>().Single();
+                        var cards = grid.Children.OfType<Border>().OrderBy(Grid.GetRow).ToArray();
+                        var moves = grid.Children.OfType<Button>().ToArray();
+                        Assert.IsTrue(cards.Select(c => ((CheckBox)c.Child).IsChecked == true).SequenceEqual(new[] { true, true, false, false }),
+                            "only the first two feature cards are checked");
+                        Assert.IsTrue(!moves.First().IsEnabled && !moves.Last().IsEnabled, "disable moves past either end");
+                        moves[1].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Assert.IsTrue(Grid.GetRow(cards[0]) == 1 && Grid.GetRow(cards[1]) == 0 &&
+                            settings.VisibleTabs.SequenceEqual(new[] { "package", "portable" }), "moving the first page down swaps the visible pages");
+                        moves[5].RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Assert.IsTrue(settings.TabOrder.SequenceEqual(new[] { "package", "portable", "plus", "cli" }) &&
+                            settings.VisibleTabs.Count == 2, "moving a hidden page keeps it hidden");
+                        pages.SelectedIndex = 3;
+                        Assert.IsTrue(dialog.Persist(false) && settings.DownloadWorkers == 8, "save edits from another tab");
+                        var updates = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var update = updates.Children.OfType<StackPanel>().Single();
+                        Assert.IsTrue(update.DataContext == model, "settings uses the shared update model");
                         var status = (TextBlock)update.Children[0];
                         var progress = (ProgressBar)update.Children[1];
                         var actions = (StackPanel)update.Children[2];

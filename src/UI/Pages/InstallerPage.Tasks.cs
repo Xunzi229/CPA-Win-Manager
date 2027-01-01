@@ -7,7 +7,7 @@ namespace CpaManager
 {
     public sealed partial class InstallerPage
     {
-        private void Run(InstallerAction action, bool allRows)
+        private void Run(InstallerAction action, bool allRows, bool prereleaseOnce = false)
         {
             if (Busy || _runtime.Blocked)
             {
@@ -19,7 +19,7 @@ namespace CpaManager
                 UninstallSelected();
                 return;
             }
-            _tasks.Run(action, allRows, allRows ? null : CurrentProfile(), TargetDirectory());
+            _tasks.Run(action, allRows, allRows ? null : CurrentProfile(), TargetDirectory(), prereleaseOnce);
         }
 
         private void ApplyRefresh(SoftwareProfile profile)

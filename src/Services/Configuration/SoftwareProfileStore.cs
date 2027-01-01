@@ -7,6 +7,17 @@ namespace CpaManager
     internal sealed class SoftwareProfileStore
     {
         private readonly HashSet<Dictionary<string, object>> _legacy = new HashSet<Dictionary<string, object>>();
+        private static readonly string[] SelectionFields = { "latest_version", "selected_version", "selected_prerelease", "selected_asset" };
+        private readonly Dictionary<Dictionary<string, object>, TemporarySelection> _temporary =
+            new Dictionary<Dictionary<string, object>, TemporarySelection>();
+
+        private sealed class TemporarySelection
+        {
+            public string Repository;
+            public ReleaseCatalog Catalog;
+            public readonly Dictionary<string, object> Previous = new Dictionary<string, object>();
+        }
+
         public readonly ReleaseCache Portable;
         public readonly ReleaseCache Installers;
 
@@ -68,12 +79,36 @@ namespace CpaManager
 
         public ReleaseCatalog InstallerCatalog(SoftwareProfile profile, bool prerelease)
         {
+            TemporarySelection selection;
+            if (_temporary.TryGetValue(profile.Data, out selection) && selection.Repository == profile.Repository)
+                return selection.Catalog;
             return new ReleaseCatalog(Installers.Get(profile.Repository, prerelease, null));
+        }
+
+        public bool SaveCatalog(SoftwareProfile profile, ReleaseCatalog catalog, ReleaseCache cache, bool prerelease)
+        {
+            if (!catalog.TemporaryPrerelease)
+            {
+                _temporary.Remove(profile.Data);
+                return cache.Put(profile.Repository, catalog.Records, prerelease, null);
+            }
+
+            // 临时查询只替换当前行显示的版本，自动保存时保留查询前的选择。
+            TemporarySelection selection;
+            if (!_temporary.TryGetValue(profile.Data, out selection) || selection.Repository != profile.Repository)
+            {
+                selection = new TemporarySelection { Repository = profile.Repository };
+                foreach (string key in SelectionFields)
+                    if (profile.Data.ContainsKey(key)) selection.Previous[key] = profile.Data[key];
+                _temporary[profile.Data] = selection;
+            }
+            selection.Catalog = catalog;
+            return true;
         }
 
         public bool ApplyInstaller(SoftwareProfile profile, InstallerRefresh result, bool prerelease)
         {
-            if (!Installers.Put(profile.Repository, result.Catalog.Records, prerelease, null)) return false;
+            if (!SaveCatalog(profile, result.Catalog, Installers, prerelease)) return false;
             result.ApplyTo(profile);
             return true;
         }
@@ -97,6 +132,13 @@ namespace CpaManager
                 copy.Remove("release_catalog");
                 Dictionary<string, object> release = JsonUtil.GetDict(profile, "release");
                 if (release != null) copy["selected_version"] = JsonUtil.GetString(release, "tag", "");
+                TemporarySelection selection;
+                if (profile.ContainsKey("selected_version") && _temporary.TryGetValue(profile, out selection) &&
+                    selection.Repository == JsonUtil.GetString(profile, "repository", ""))
+                {
+                    foreach (string key in SelectionFields) copy.Remove(key);
+                    foreach (var field in selection.Previous) copy[field.Key] = field.Value;
+                }
                 if (_legacy.Contains(profile))
                 {
                     List<object> pending = cache.PendingCatalog(JsonUtil.GetString(profile, "repository", ""), prerelease);
@@ -113,6 +155,7 @@ namespace CpaManager
 
         public bool Clear()
         {
+            _temporary.Clear();
             _legacy.Clear();
             bool portableCleared = Portable.Clear();
             return Installers.Clear() && portableCleared;

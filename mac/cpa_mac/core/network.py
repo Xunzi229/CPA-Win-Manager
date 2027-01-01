@@ -26,6 +26,7 @@ def network(proxy: str, user_agent="CPA-Mac-Manager/1.0", accept="application/vn
     return NetworkLogOpener(opener, report) if report else opener
 
 
-def read_text(opener, url):
+def read_text(opener, url, *, with_url=False):
     with opener.open(url, timeout=45) as response:
-        return response.read().decode("utf-8-sig")
+        text = response.read().decode("utf-8-sig")
+        return (text, response.geturl()) if with_url else text

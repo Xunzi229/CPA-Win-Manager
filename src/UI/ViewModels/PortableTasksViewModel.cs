@@ -69,7 +69,7 @@ namespace CpaManager
             return !Cleaning && !downloadOnly && CreateBatch(false).CheckPortable(profile, Handle);
         }
 
-        public void Check(bool allRows, Dictionary<string, object> selected)
+        public void Check(bool allRows, Dictionary<string, object> selected, bool prereleaseOnce = false)
         {
             if (Profiles.Count == 0 || (!allRows && selected == null))
             {
@@ -111,7 +111,7 @@ namespace CpaManager
                     if (Center != null) Center.Skip(this, profile, "检查更新", Status);
                     continue;
                 }
-                if (batch.CheckPortable(profile, handle)) pending++;
+                if (batch.CheckPortable(profile, handle, prereleaseOnce)) pending++;
                 else skipped++;
             }
         }
@@ -127,7 +127,7 @@ namespace CpaManager
             switch (message.Kind)
             {
                 case SoftwareEventKind.Catalog:
-                    Session.SavePortableCatalog(profile.Repository, message.Catalog);
+                    Session.SavePortableCatalog(profile, message.Catalog);
                     if (CatalogReady != null) CatalogReady(profile, message.Catalog);
                     Status = label + "：检查完成。";
                     Log.Info(Status);

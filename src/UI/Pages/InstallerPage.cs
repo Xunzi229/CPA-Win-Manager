@@ -321,6 +321,10 @@ namespace CpaManager
                     checkItem.Click += delegate { Run(InstallerAction.Check, false); };
                     menu.Items.Add(checkItem);
 
+                    MenuItem prereleaseItem = new MenuItem { Header = "获取预发布版（仅本次）", IsEnabled = !RowPending(rowId) };
+                    prereleaseItem.Click += delegate { Run(InstallerAction.Check, false, prereleaseOnce: true); };
+                    menu.Items.Add(prereleaseItem);
+
                     MenuItem installItem = new MenuItem { Header = ActionLabel(rowId, "install", "安装") };
                     installItem.Click += delegate { Run(InstallerAction.Install, false); };
                     menu.Items.Add(installItem);

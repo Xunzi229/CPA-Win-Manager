@@ -8,7 +8,7 @@ namespace CpaManager
 {
     public static class AppConfig
     {
-        public static readonly string[] TabKeys = new string[] { "cli", "plus", "portable", "package" };
+        public static readonly string[] TabKeys = new string[] { "portable", "package", "cli", "plus" };
         public static readonly Dictionary<string, string> TabTitles = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             { "cli", "CLIProxyAPI" },
@@ -40,20 +40,14 @@ namespace CpaManager
             new KeyValuePair<int, string>(40, "宽松 (40px)")
         };
 
-        public static List<string> ParseVisibleTabs(object value)
+        public static List<string> ParseTabKeys(List<object> list)
         {
-            List<object> list = value as List<object>;
             List<string> result = new List<string>();
             if (list == null) return result;
-            HashSet<string> present = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < list.Count; i++)
+            foreach (object item in list)
             {
-                string s = list[i] as string;
-                if (s != null) present.Add(s);
-            }
-            for (int i = 0; i < TabKeys.Length; i++)
-            {
-                if (present.Contains(TabKeys[i])) result.Add(TabKeys[i]);
+                string key = item as string;
+                if (key != null && TabTitles.ContainsKey(key) && !result.Contains(key)) result.Add(key);
             }
             return result;
         }

@@ -69,7 +69,7 @@ namespace CpaManager
                 directory, InstalledSnapshot(), Handle, downloadOnly);
         }
 
-        public void Run(InstallerAction action, bool allRows, Dictionary<string, object> selected, string directory)
+        public void Run(InstallerAction action, bool allRows, Dictionary<string, object> selected, string directory, bool prereleaseOnce = false)
         {
             if (Profiles.Count == 0 || (!allRows && selected == null))
             {
@@ -101,7 +101,8 @@ namespace CpaManager
             }
             SoftwareTaskBatch batch = CreateBatch(allRows);
             List<InstalledRecord> snapshot = InstalledSnapshot();
-            foreach (var row in rows) batch.RunInstaller(new SoftwareProfile(row), action, directory, snapshot, Handle);
+            foreach (var row in rows)
+                batch.RunInstaller(new SoftwareProfile(row), action, directory, snapshot, Handle, prereleaseOnce: prereleaseOnce);
         }
 
         protected override void ApplyResult(SoftwareJob job, SoftwareTaskEvent message, SoftwareProfile profile, string label)

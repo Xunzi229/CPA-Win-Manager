@@ -27,28 +27,31 @@
 <main>
   <div id="workspace-shell" class="workspace-shell">
     <div id="nav-wrap" class="nav-wrap">
-      <nav class="main-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected="true" data-tab="cli" class="active">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli" aria-hidden="true"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-tab="plus">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus" aria-hidden="true"></span></button>
-        <button type="button" role="tab" aria-selected="false" data-tab="portable" class="hidden">免安装软件 <span class="tab-dot hidden" id="dot-portable" aria-hidden="true"></span></button>
+      <nav class="main-tabs" id="main-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected="true" data-tab="portable" class="active">免安装软件 <span class="tab-dot hidden" id="dot-portable" aria-hidden="true"></span></button>
         <button type="button" role="tab" aria-selected="false" data-tab="package">安装向导软件 / 安装包 <span class="tab-dot hidden" id="dot-package" aria-hidden="true"></span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab="cli" class="hidden">CLIProxyAPI <span class="tab-dot hidden" id="dot-cli" aria-hidden="true"></span></button>
+        <button type="button" role="tab" aria-selected="false" data-tab="plus" class="hidden">CPA-Manager-Plus <span class="tab-dot hidden" id="dot-plus" aria-hidden="true"></span></button>
       </nav>
     </div>
 
     <!-- CLIProxyAPI 面板 -->
-    <section id="panel-cli" class="panel-section"></section>
+    <section id="panel-cli" class="panel-section hidden"></section>
 
     <!-- CPA-Manager-Plus 面板 -->
     <section id="panel-plus" class="panel-section hidden"></section>
 
     <!-- 免安装软件 面板 -->
-    <section id="panel-portable" class="panel-section hidden"></section>
+    <section id="panel-portable" class="panel-section"></section>
 
     <!-- 安装向导软件 面板 -->
     <section id="panel-package" class="panel-section hidden"></section>
   </div>
 
-  <button id="row-remove-menu" type="button" class="context-menu-item context-menu-danger hidden">移除记录</button>
+  <div id="row-menu" class="hidden">
+    <button id="row-prerelease-menu" type="button" class="context-menu-item">获取预发布版（仅本次）</button>
+    <button id="row-remove-menu" type="button" class="context-menu-item">移除记录</button>
+  </div>
 
   <!-- 全局下载与任务进度 -->
   <div id="progress-container" class="progress-wrap hidden">
@@ -78,14 +81,20 @@
         <h3>设置</h3>
         <button type="button" class="modal-close-x" id="settings-close-x" aria-label="关闭">✕</button>
       </div>
-      <div class="modal-body settings-content">
+      <div class="settings-tabs" role="tablist" aria-label="设置分组">
+        <button id="settings-tab-network" type="button" role="tab" aria-controls="settings-network" aria-selected="true">网络设置</button>
+        <button id="settings-tab-download" type="button" role="tab" aria-controls="settings-download" aria-selected="false" tabindex="-1">下载设置</button>
+        <button id="settings-tab-pages" type="button" role="tab" aria-controls="settings-pages" aria-selected="false" tabindex="-1">功能页面</button>
+        <button id="settings-tab-updates" type="button" role="tab" aria-controls="settings-updates" aria-selected="false" tabindex="-1">版本更新</button>
+      </div>
+      <div id="settings-network" class="modal-body settings-content" role="tabpanel" aria-labelledby="settings-tab-network">
         <!-- 代理设置 -->
         <div class="settings-group">
           <label class="checkbox-label">
-            <input id="proxy-enabled" type="checkbox"> <strong>启用代理</strong>
+            <input id="proxy-enabled" type="checkbox"> <strong>启用 HTTP/HTTPS 代理</strong>
           </label>
-          <input id="proxy-url" type="text" class="input-full" placeholder="http://127.0.0.1:7890">
-          <span class="settings-hint">示例：http://127.0.0.1:7890</span>
+          <input id="proxy-url" type="text" class="input-full" placeholder="http://127.0.0.1:7890" aria-label="代理地址">
+          <span class="settings-hint">用于版本查询和 GitHub 官方源下载。地址示例 http://127.0.0.1:7890</span>
         </div>
 
         <div class="settings-group">
@@ -97,27 +106,26 @@
             <option value="custom">自定义反代</option>
           </select>
           <input id="github-mirror" type="text" class="input-full" placeholder="https://gh-proxy.com/" aria-label="GitHub 反代前缀">
-          <label class="checkbox-label"><input id="mirror-use-proxy" type="checkbox"> 镜像下载同时走上方代理（默认直连）</label>
-          <span class="settings-hint">第三方镜像默认直连；官方源和版本查询使用上方代理设置。</span>
+          <label class="checkbox-label"><input id="mirror-use-proxy" type="checkbox"> 镜像下载也使用上方代理</label>
+          <span class="settings-hint">第三方镜像默认直连。选择“自定义反代”后可编辑镜像地址。</span>
         </div>
-
-        <div class="divider"></div>
-
+      </div>
+      <div id="settings-download" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-download">
         <!-- 下载目录 -->
         <div class="settings-group">
-          <span class="settings-label">统一安装器下载目录</span>
+          <label class="settings-label" for="download-dir">统一安装器下载目录</label>
           <div class="row-flex">
             <input id="download-dir" type="text" class="input-flex">
             <button id="browse-download" type="button" class="btn-default">选择目录</button>
           </div>
-          <span class="settings-hint">所有安装向导软件共用此目录；免安装软件安装到各自选目录。</span>
+          <span class="settings-hint">所有安装向导软件共用此目录。免安装软件安装到各自选定的目录。</span>
         </div>
 
         <div class="divider"></div>
 
         <!-- 并发下载分块数 -->
         <div class="settings-group">
-          <span class="settings-label">并发下载分块数 <span class="settings-subtext">（范围 1 ～ 16，自动限制）</span></span>
+          <label class="settings-label" for="download-workers">并发下载分块数 <span class="settings-subtext">（范围 1 ～ 16，自动限制）</span></label>
           <div class="stepper-row">
             <div class="stepper-control">
               <button type="button" id="workers-minus" class="stepper-btn">-</button>
@@ -133,27 +141,44 @@
               <button type="button" class="quick-pill" data-workers="16">16 (最大)</button>
             </div>
           </div>
-          <span class="settings-hint">每个大文件多线程分段加速下载；大于 16 自动限制为 16，小于 1 自动限制为 1。</span>
+          <span class="settings-hint">将大文件分成多块并行下载。超出范围时自动调整到 1 或 16。</span>
         </div>
-
+      </div>
+      <div id="settings-pages" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-pages">
         <div class="card-box">
-          <h4 class="card-box-title">集成功能</h4>
-          <div class="feature-options">
-            <label class="feature-option"><input id="tab-visible-cli" type="checkbox" data-visible-tab="cli" checked><span>CLIProxyAPI</span></label>
-            <label class="feature-option"><input id="tab-visible-plus" type="checkbox" data-visible-tab="plus" checked><span>CPA-Manager-Plus</span></label>
-            <label class="feature-option"><input id="tab-visible-portable" type="checkbox" data-visible-tab="portable"><span>免安装软件</span></label>
-            <label class="feature-option"><input id="tab-visible-package" type="checkbox" data-visible-tab="package" checked><span>安装向导软件 / 安装包</span></label>
+          <h4 class="card-box-title">页面显示与顺序</h4>
+          <div id="feature-options" class="feature-options">
+            <div class="feature-option" data-tab="portable">
+              <label><input id="tab-visible-portable" type="checkbox" data-visible-tab="portable" checked><span>免安装软件</span></label>
+              <button id="tab-up-portable" type="button" aria-label="上移 免安装软件" disabled>↑</button>
+              <button id="tab-down-portable" type="button" aria-label="下移 免安装软件">↓</button>
+            </div>
+            <div class="feature-option" data-tab="package">
+              <label><input id="tab-visible-package" type="checkbox" data-visible-tab="package" checked><span>安装向导软件 / 安装包</span></label>
+              <button id="tab-up-package" type="button" aria-label="上移 安装向导软件 / 安装包">↑</button>
+              <button id="tab-down-package" type="button" aria-label="下移 安装向导软件 / 安装包">↓</button>
+            </div>
+            <div class="feature-option" data-tab="cli">
+              <label><input id="tab-visible-cli" type="checkbox" data-visible-tab="cli"><span>CLIProxyAPI</span></label>
+              <button id="tab-up-cli" type="button" aria-label="上移 CLIProxyAPI">↑</button>
+              <button id="tab-down-cli" type="button" aria-label="下移 CLIProxyAPI">↓</button>
+            </div>
+            <div class="feature-option" data-tab="plus">
+              <label><input id="tab-visible-plus" type="checkbox" data-visible-tab="plus"><span>CPA-Manager-Plus</span></label>
+              <button id="tab-up-plus" type="button" aria-label="上移 CPA-Manager-Plus">↑</button>
+              <button id="tab-down-plus" type="button" aria-label="下移 CPA-Manager-Plus" disabled>↓</button>
+            </div>
           </div>
-          <span class="settings-hint">取消勾选后隐藏对应功能页面，至少保留一个。</span>
+          <span class="settings-hint">勾选要显示的页面，至少保留一个。隐藏的页面也可调整顺序。</span>
         </div>
-
-        <!-- 预发版本设置卡片 -->
+      </div>
+      <div id="settings-updates" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-updates">
         <div class="card-box">
-          <h4 class="card-box-title">预发版本设置</h4>
+          <h4 class="card-box-title">版本偏好</h4>
           <label class="checkbox-label">
             <input id="prerelease-enabled" type="checkbox"> 包含预发布版本 (Pre-release)
           </label>
-          <span class="settings-hint">勾选后在检查更新与拉取新版本时，将包含并优先升级到最新预发版本（支持所有软件及管理器）。</span>
+          <span class="settings-hint">开启后，所有软件和管理器都会检查预发布版。<br>如只需获取一次，请在软件列表中右键选择“获取预发布版（仅本次）”。</span>
         </div>
 
         <!-- 管理器更新卡片 -->

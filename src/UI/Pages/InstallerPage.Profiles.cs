@@ -305,7 +305,8 @@ namespace CpaManager
             }
             if (colKey == "package")
             {
-                GitHubBackend.RememberAsset(prof, value ?? "", JsonUtil.GetString(JsonUtil.GetDict(prof, "release"), "tag", ""));
+                if (_tasks.Catalog(new SoftwareProfile(prof)).TemporaryPrerelease) prof["selected_asset"] = value ?? "";
+                else GitHubBackend.RememberAsset(prof, value ?? "", JsonUtil.GetString(JsonUtil.GetDict(prof, "release"), "tag", ""));
                 _tasks.ResetProgress();
                 UpdateRow(prof);
                 Persist(false);

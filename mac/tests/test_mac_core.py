@@ -223,7 +223,7 @@ class OptimizationTests(unittest.TestCase):
         release_json = {
             "tag_name": "v1.2.0",
             "prerelease": False,
-            "assets": [{"name": "demo-darwin-arm64.tar.gz", "browser_download_url": "https://example.com/demo.tar.gz", "size": 1024}]
+            "assets": [{"name": "demo-darwin-arm64.tar.gz", "browser_download_url": repo + "/releases/download/v1.2.0/demo-darwin-arm64.tar.gz", "size": 1024}]
         }
         with patch("cpa_mac.backends.github.read_text", return_value=json_lib.dumps(release_json)) as read_mock:
             # First fetch calls network
@@ -264,13 +264,13 @@ class OptimizationTests(unittest.TestCase):
         </ul>
         '''
 
-        def mock_read_text(opener, url):
+        def mock_read_text(opener, url, *, with_url=False):
             if "api.github.com" in url:
                 raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
             if url.endswith("/releases"):
-                return releases_html
+                return releases_html, url
             if "expanded_assets" in url:
-                return assets_html
+                return assets_html, url
             raise RuntimeError(f"Unexpected url: {url}")
 
         with patch("cpa_mac.backends.github.read_text", side_effect=mock_read_text):
