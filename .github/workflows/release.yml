@@ -10,7 +10,7 @@ on:
       tag:
         description: 'Release tag to build and publish'
         required: true
-        default: 'v1.5.25'
+        default: 'v1.5.26'
 
 permissions:
   contents: read
