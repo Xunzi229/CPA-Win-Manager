@@ -130,4 +130,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-推送 `v*` 标签后，GitHub Actions 会构建并发布 Windows 和 macOS Release。
+发布新版本：在 GitHub 的 Actions → Release → Run workflow 中选择 `main`，标签留空运行。工作流会自动计算版本号、更新源码中的版本、创建标签，再构建并发布 Windows 和 macOS Release。
+
+版本号统一为三位 `X.Y.Z`，末位最大为 9，超过后第二位加 1、末位归零，例如 `1.5.9` 的下一版是 `1.6.0`。也可手动推送符合规则的 `vX.Y.Z` 标签发布。构建失败时使用 “Re-run failed jobs” 重试，避免跳过版本号。

@@ -127,7 +127,44 @@ try {
 }
 Write-Host '[PASS] BuildLifecycleTests (5 modes)'
 
-Write-Host '4. Running smoke test against built CPA-Unified-Manager.exe...'
+Write-Host '4. Running release version rule tests...'
+$versionScript = Join-Path $PSScriptRoot 'release-version.ps1'
+$versionCases = [ordered]@{ '1.0.0' = '1.0.1'; '1.5.8' = '1.5.9'; '1.5.9' = '1.6.0'; 'v1.5.26' = '1.6.0'; '1.9.9' = '1.10.0' }
+foreach ($case in $versionCases.GetEnumerator()) {
+    $actual = & $versionScript -Current $case.Key
+    if ($actual -ne $case.Value) { throw "Next version of $($case.Key) is $actual, expected $($case.Value)" }
+}
+& $versionScript -Validate 'v1.6.9'
+foreach ($badTag in @('v1.5.26', 'v1.6', '1.6.0', 'v1.6.0-preview.1', 'v1.06.0')) {
+    $rejected = $false
+    try { & $versionScript -Validate $badTag } catch { $rejected = $true }
+    if (-not $rejected) { throw "Release tag should be rejected: $badTag" }
+}
+$versionRoot = Join-Path $env:TEMP ('cpa-version-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $versionFiles = @('src/AppVersion.cs', 'src/app.manifest', 'mac/build_mac.sh', 'mac/cpa_mac/config.py',
+        'mac/cpa_mac/ui/web/index.html', 'mac/cpa_mac/ui/web/panels.js', 'mac/tauri/package.json', 'mac/tauri/package-lock.json',
+        'mac/tauri/src-tauri/Cargo.toml', 'mac/tauri/src-tauri/Cargo.lock', 'mac/tauri/src-tauri/tauri.conf.json')
+    foreach ($file in $versionFiles) {
+        $copy = Join-Path $versionRoot $file
+        New-Item -ItemType Directory -Path (Split-Path $copy) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $copy
+    }
+    [void](& $versionScript -Current '97.98.9' -Apply -Root $versionRoot)
+    foreach ($file in $versionFiles) {
+        $before = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot $file))
+        $after = [IO.File]::ReadAllLines((Join-Path $versionRoot $file))
+        $changed = @(for ($i = 0; $i -lt $before.Count; $i++) { if ($before[$i] -cne $after[$i]) { $after[$i] } })
+        if ($before.Count -ne $after.Count -or !$changed.Count -or @($changed | Where-Object { $_ -notmatch '97\.99\.0' }).Count) {
+            throw "Unexpected version update in $file"
+        }
+    }
+} finally {
+    Remove-Item $versionRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host '[PASS] ReleaseVersionTests'
+
+Write-Host '5. Running smoke test against built CPA-Unified-Manager.exe...'
 $exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { Join-Path $PSScriptRoot 'CPA-Unified-Manager.exe' }
 if (-not (Test-Path -LiteralPath $exeToTest -PathType Leaf)) { throw "Executable not found: $exeToTest" }
 if (-not $env:CPA_TEST_FROZEN_EXE) {

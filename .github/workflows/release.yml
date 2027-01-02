@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish'
-        required: true
-        default: 'v1.5.26'
+        description: '留空自动递增版本号并发布；填写已有标签则重新构建该版本'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -20,7 +20,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:INPUT_TAG) {
+            # Rebuilds may target tags published before the single-digit patch rule.
+            $tag = $env:INPUT_TAG
+            if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Expected vX.Y.Z: $tag" }
+            git rev-parse --verify --quiet "refs/tags/$tag"
+          } elseif ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+            ./release-version.ps1 -Validate $tag
+          } else {
+            if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Automatic releases must run from main.' }
+            $tag = 'v' + (./release-version.ps1 -Apply)
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit --all --allow-empty --message "🔧 chore(release): 发布 $tag"
+            git tag $tag
+            # Pushes made with GITHUB_TOKEN start no workflow, so this tag does not release twice.
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
   build:
+    needs: prepare
     name: Build Windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -35,11 +75,11 @@ jobs:
             platform: anycpu
     env:
       PACKAGE_ARCH: ${{ matrix.arch }}
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ needs.prepare.outputs.tag }}
       - name: Build
         shell: pwsh
         run: .\build.ps1 -Platform ${{ matrix.platform }}
@@ -69,6 +109,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: prepare
     name: Build macOS ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -83,12 +124,12 @@ jobs:
             python_arch: x64
     env:
       PACKAGE_ARCH: ${{ matrix.arch }}
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       APPLE_SIGNING_IDENTITY: '-'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ needs.prepare.outputs.tag }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -114,12 +155,12 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build, build-macos]
+    needs: [prepare, build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:

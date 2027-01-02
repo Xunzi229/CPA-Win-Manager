@@ -28,6 +28,7 @@ tests/
   ViewModelTests.cs             # 配置事务、项目操作、管理器更新与设置窗口绑定测试
 build.ps1 / build.bat           # 调用系统自带 csc.exe 的构建脚本（含优雅关闭与重启生命周期）
 test.ps1                        # 编译运行 C# 测试、build.ps1 生命周期测试与 EXE 冒烟测试
+release-version.ps1             # 正式版版本号规则与各端版本同步
 assets/                         # 程序图标
 docs/                           # 开发文档
 mac/                            # macOS 独立实现
