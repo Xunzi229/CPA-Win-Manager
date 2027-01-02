@@ -89,13 +89,34 @@ async function flushSettings() {
 
 function bindSettings() {
   const tabs = [...document.querySelectorAll(".settings-tabs button")];
-  function selectGroup(index) {
+  const scroller = document.getElementById("settings-scroll");
+  const sections = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
+  let scrollTarget = null;
+  function markGroup(index) {
     tabs.forEach((tab, i) => {
       tab.setAttribute("aria-selected", String(i === index));
       tab.tabIndex = i === index ? 0 : -1;
-      document.getElementById(tab.getAttribute("aria-controls")).classList.toggle("hidden", i !== index);
     });
+  }
+  function selectGroup(index, smooth = true) {
+    markGroup(index);
     tabs[index].focus();
+    const top = sections[index].offsetTop;
+    scrollTarget = smooth && Math.abs(scroller.scrollTop - top) > 1 ? top : null;
+    scroller.style.scrollBehavior = smooth ? "" : "auto";
+    scroller.scrollTop = top;
+  }
+  scroller.addEventListener("scroll", () => {
+    // Keeps the clicked tab selected while the animation passes other sections.
+    if (scrollTarget !== null && Math.abs(scroller.scrollTop - scrollTarget) > 1) return;
+    scrollTarget = null;
+    const line = scroller.scrollTop + scroller.clientHeight / 3;
+    let current = 0;
+    while (current + 1 < sections.length && sections[current + 1].offsetTop <= line) current++;
+    markGroup(current);
+  });
+  for (const name of ["wheel", "pointerdown", "keydown"]) {
+    scroller.addEventListener(name, () => { scrollTarget = null; }, {passive: true});
   }
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectGroup(index));
@@ -126,7 +147,7 @@ function bindSettings() {
   document.getElementById("settings-toggle").addEventListener("click", () => {
     if (closing || updatingManager) return;
     document.getElementById("settings-modal").classList.remove("hidden");
-    selectGroup(0);
+    selectGroup(0, false);
   });
   for (const id of ["settings-close-x", "settings-done-btn"]) {
     onBusyClick(document.getElementById(id), async () => {
@@ -134,7 +155,7 @@ function bindSettings() {
         document.getElementById("settings-modal").classList.add("hidden");
         document.getElementById("settings-toggle").focus();
       } else if (document.getElementById("github-mirror").ariaInvalid === "true") {
-        selectGroup(0);
+        selectGroup(0, false);
         document.getElementById("github-mirror").focus();
       }
     });

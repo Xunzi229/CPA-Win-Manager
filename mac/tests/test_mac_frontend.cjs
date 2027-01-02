@@ -852,19 +852,32 @@ for (const relative of ["cpa_mac/ui/web"]) {
     assert.equal(app.requests.length, 0);
   });
 
-  test(`${relative}: 设置分组支持点击和键盘切换，不重置输入或切换主页面`, async () => {
+  test(`${relative}: 设置整页滚动，标签支持点击和键盘定位，不重置输入或切换主页面`, async () => {
     const app = await loadFrontend(directory, true, {visibleTabs: ["cli", "plus"]});
     const tabs = ["network", "download", "pages", "updates"].map(key => app.nodes["settings-tab-" + key]);
     assert.deepEqual(tabs.map(tab => tab.textContent), ["网络设置", "下载设置", "功能页面", "版本更新"]);
+    const html = fs.readFileSync(path.join(directory, "index.html"), "utf8");
+    assert.equal([...html.matchAll(/<div id="settings-[^"]+" class="settings-content" role="tabpanel"/g)].length, 4, "所有分组应同时显示");
+    const scroller = app.nodes["settings-scroll"];
+    const sections = tabs.map(tab => app.nodes[tab.getAttribute("aria-controls")]);
+    sections.forEach((section, i) => { section.offsetTop = i * 300; });
+    scroller.clientHeight = 300;
     let focused;
     tabs.forEach(tab => { tab.focus = () => { focused = tab; }; });
-    function assertGroup(index) {
-      assert.equal(focused, tabs[index]);
+    function assertSelected(index) {
       tabs.forEach((tab, i) => {
         assert.equal(tab.getAttribute("aria-selected"), String(i === index));
         assert.equal(tab.tabIndex, i === index ? 0 : -1);
-        assert.equal(app.nodes[tab.getAttribute("aria-controls")].classList.contains("hidden"), i !== index);
       });
+    }
+    function assertGroup(index) {
+      assert.equal(focused, tabs[index]);
+      assert.equal(scroller.scrollTop, index * 300);
+      assertSelected(index);
+    }
+    function scrollTo(top) {
+      scroller.scrollTop = top;
+      scroller.listeners.scroll();
     }
     app.tabs[0].listeners.click();
     app.nodes["settings-toggle"].listeners.click();
@@ -878,6 +891,20 @@ for (const relative of ["cpa_mac/ui/web"]) {
       focused.listeners.keydown({key, preventDefault() {}});
       assertGroup(index);
     }
+    for (const [top, index] of [[0, 0], [199, 0], [200, 1], [620, 2], [900, 3], [100, 0]]) {
+      scrollTo(top);
+      assertSelected(index);
+    }
+    assert.equal(focused, tabs[0], "滚动不应抢走焦点");
+    tabs[3].listeners.click();
+    scrollTo(450);
+    assertSelected(3);
+    scrollTo(900);
+    assertSelected(3);
+    tabs[0].listeners.click();
+    scroller.listeners.wheel();
+    scrollTo(600);
+    assertSelected(2);
     assert.equal(proxy.value, "http://localhost:8899");
     assert.equal(app.nodes["panel-cli"].classList.contains("hidden"), false);
     assert.equal(app.calls.some(call => call.command === "save_settings"), false);
@@ -901,7 +928,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
     app.nodes["settings-tab-updates"].listeners.click();
     await app.nodes["settings-done-btn"].listeners.click();
     assert.equal(app.nodes["settings-modal"].classList.contains("hidden"), false);
-    assert.equal(app.nodes["settings-network"].classList.contains("hidden"), false);
+    assert.equal(app.nodes["settings-tab-network"].getAttribute("aria-selected"), "true");
     assert.ok(focused);
     assert.equal(mirror.value, "bad mirror");
   });

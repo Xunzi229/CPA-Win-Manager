@@ -87,7 +87,9 @@
         <button id="settings-tab-pages" type="button" role="tab" aria-controls="settings-pages" aria-selected="false" tabindex="-1">功能页面</button>
         <button id="settings-tab-updates" type="button" role="tab" aria-controls="settings-updates" aria-selected="false" tabindex="-1">版本更新</button>
       </div>
-      <div id="settings-network" class="modal-body settings-content" role="tabpanel" aria-labelledby="settings-tab-network">
+      <div id="settings-scroll" class="modal-body settings-scroll">
+      <div id="settings-network" class="settings-content" role="tabpanel" aria-labelledby="settings-tab-network">
+        <h4 class="settings-section-title">网络设置</h4>
         <!-- 代理设置 -->
         <div class="settings-group">
           <label class="checkbox-label">
@@ -110,7 +112,8 @@
           <span class="settings-hint">第三方镜像默认直连。选择“自定义反代”后可编辑镜像地址。</span>
         </div>
       </div>
-      <div id="settings-download" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-download">
+      <div id="settings-download" class="settings-content" role="tabpanel" aria-labelledby="settings-tab-download">
+        <h4 class="settings-section-title">下载设置</h4>
         <!-- 下载目录 -->
         <div class="settings-group">
           <label class="settings-label" for="download-dir">统一安装器下载目录</label>
@@ -144,7 +147,8 @@
           <span class="settings-hint">将大文件分成多块并行下载。超出范围时自动调整到 1 或 16。</span>
         </div>
       </div>
-      <div id="settings-pages" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-pages">
+      <div id="settings-pages" class="settings-content" role="tabpanel" aria-labelledby="settings-tab-pages">
+        <h4 class="settings-section-title">功能页面</h4>
         <div class="card-box">
           <h4 class="card-box-title">页面显示与顺序</h4>
           <div id="feature-options" class="feature-options">
@@ -172,7 +176,8 @@
           <span class="settings-hint">勾选要显示的页面，至少保留一个。隐藏的页面也可调整顺序。</span>
         </div>
       </div>
-      <div id="settings-updates" class="modal-body settings-content hidden" role="tabpanel" aria-labelledby="settings-tab-updates">
+      <div id="settings-updates" class="settings-content" role="tabpanel" aria-labelledby="settings-tab-updates">
+        <h4 class="settings-section-title">版本更新</h4>
         <div class="card-box">
           <h4 class="card-box-title">版本偏好</h4>
           <label class="checkbox-label">
@@ -194,6 +199,7 @@
             <a id="manager-releases-link" href="https://github.com/Xunzi229/OpenShelf/releases" target="_blank" rel="noopener noreferrer" class="btn-default link-btn">发布页面</a>
           </div>
         </div>
+      </div>
       </div>
       <div class="modal-footer">
         <span class="auto-saved-text" id="auto-save-indicator">已自动保存</span>
