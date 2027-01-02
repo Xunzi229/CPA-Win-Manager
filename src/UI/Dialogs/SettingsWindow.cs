@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Windows.Data;
 using System.Globalization;
 using System.Windows;
@@ -15,8 +16,14 @@ namespace CpaManager
         private readonly ManagerSettings _settings;
         private readonly OperationLog _log;
         private readonly DispatcherTimer _saveTimer;
-        private readonly TabItem _networkTab;
-        private readonly TabItem _downloadTab;
+        private readonly TabControl _tabs = new TabControl();
+        private readonly StackPanel _sections = new StackPanel();
+        private readonly ScrollViewer _scroller;
+        private readonly DispatcherTimer _scrollTimer;
+        private readonly Stopwatch _scrollClock = new Stopwatch();
+        private double _scrollFrom;
+        private int _scrollTarget;
+        private bool _syncingTab;
         private readonly CheckBox _proxyEnabledCheck;
         private readonly TextBox _proxyEntry;
         private readonly TextBox _downloadDirEntry;
@@ -53,18 +60,25 @@ namespace CpaManager
             body.RowDefinitions.Add(new RowDefinition());
             body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var network = new StackPanel();
-            var downloads = new StackPanel();
-            var features = new StackPanel();
-            var updates = new StackPanel();
-            _networkTab = SettingsTab("网络设置", network);
-            _downloadTab = SettingsTab("下载设置", downloads);
-            var pages = new TabControl();
-            pages.Items.Add(_networkTab);
-            pages.Items.Add(_downloadTab);
-            pages.Items.Add(SettingsTab("功能页面", features));
-            pages.Items.Add(SettingsTab("版本更新", updates));
-            body.Children.Add(pages);
+            var network = AddSection("网络设置");
+            var downloads = AddSection("下载设置");
+            var features = AddSection("功能页面");
+            var updates = AddSection("版本更新");
+            _tabs.SelectedIndex = 0;
+            _scroller = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Content = _sections };
+            _scrollTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
+            _scrollTimer.Tick += delegate { AnimateScroll(); };
+            _tabs.SelectionChanged += delegate(object s, SelectionChangedEventArgs e)
+            {
+                if (e.OriginalSource == _tabs && !_syncingTab) ScrollToSection(_tabs.SelectedIndex, true);
+            };
+            _scroller.ScrollChanged += OnScrollChanged;
+            _scroller.PreviewMouseWheel += OnPreviewMouseWheel;
+            _scroller.PreviewMouseDown += delegate { _scrollTimer.Stop(); };
+            _scroller.PreviewKeyDown += delegate { _scrollTimer.Stop(); };
+            body.Children.Add(_tabs);
+            // A sibling overlay: inside the TabControl, every tab change would pull keyboard focus from the field to the tab header.
+            body.Children.Add(_scroller);
 
             // Proxy
             _proxyEnabledCheck = new CheckBox
@@ -214,6 +228,7 @@ namespace CpaManager
             // Feature tabs
             features.Children.Add(Heading("页面显示与顺序"));
             Grid tabsGrid = new Grid();
+            KeyboardNavigation.SetTabNavigation(tabsGrid, KeyboardNavigationMode.Local);
             tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -344,6 +359,13 @@ namespace CpaManager
             PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape) { CloseWithCheck(false); e.Handled = true; }
+                else if (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && _scroller.IsKeyboardFocusWithin)
+                {
+                    int step = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? _tabs.Items.Count - 1 : 1;
+                    ScrollToSection((_tabs.SelectedIndex + step) % _tabs.Items.Count, true);
+                    ((TabItem)_tabs.SelectedItem).Focus();
+                    e.Handled = true;
+                }
             };
             Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
             {
@@ -359,19 +381,90 @@ namespace CpaManager
             };
         }
 
-        private static TabItem SettingsTab(string title, StackPanel content)
+        private StackPanel AddSection(string title)
         {
-            content.Margin = new Thickness(20, 18, 20, 18);
-            return new TabItem
+            int index = _sections.Children.Count;
+            var content = new StackPanel();
+            content.Children.Add(new TextBlock
             {
-                Header = title,
-                Width = 132,
-                Content = new ScrollViewer
-                {
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    Content = content
-                }
-            };
+                Text = title,
+                FontSize = 15,
+                FontWeight = FontWeights.Bold,
+                Foreground = AppTheme.Brush(AppTheme.PrimaryColor),
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+            _sections.Children.Add(new Border
+            {
+                Padding = new Thickness(20, 16, 20, 20),
+                BorderBrush = AppTheme.Brush(AppTheme.BorderLightColor),
+                BorderThickness = new Thickness(0, index == 0 ? 0 : 1, 0, 0),
+                Child = content
+            });
+
+            var tab = new TabItem { Header = title, Width = 132 };
+            tab.PreviewMouseLeftButtonDown += delegate { if (tab.IsSelected) ScrollToSection(index, true); };
+            if (index == 0) tab.SizeChanged += delegate { _scroller.Margin = new Thickness(1, tab.ActualHeight, 1, 1); };
+            _tabs.Items.Add(tab);
+            return content;
+        }
+
+        private double SectionTop(int index)
+        {
+            return _sections.Children[index].TranslatePoint(new Point(), _sections).Y;
+        }
+
+        private void ScrollToSection(int index, bool animate)
+        {
+            _scrollTimer.Stop();
+            SelectTab(index);
+            if (!animate || !IsLoaded || !SystemParameters.ClientAreaAnimation)
+            {
+                _scroller.ScrollToVerticalOffset(SectionTop(index));
+                return;
+            }
+            _scrollTarget = index;
+            _scrollFrom = _scroller.VerticalOffset;
+            _scrollClock.Restart();
+            _scrollTimer.Start();
+        }
+
+        private void AnimateScroll()
+        {
+            double remaining = 1 - Math.Min(1, _scrollClock.ElapsedMilliseconds / 260.0);
+            if (remaining == 0) _scrollTimer.Stop();
+            double target = SectionTop(_scrollTarget);
+            _scroller.ScrollToVerticalOffset(target + (_scrollFrom - target) * remaining * remaining * remaining);
+        }
+
+        private void SelectTab(int index)
+        {
+            _syncingTab = true;
+            try { _tabs.SelectedIndex = index; }
+            finally { _syncingTab = false; }
+        }
+
+        private void OnScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (e.OriginalSource != _scroller) return;
+            // Lets the last section reach the top of the viewport.
+            if (e.ViewportHeightChange != 0)
+                ((Border)_sections.Children[_sections.Children.Count - 1]).MinHeight = e.ViewportHeight;
+            if (_scrollTimer.IsEnabled) return;
+            int current = 0;
+            while (current + 1 < _sections.Children.Count && SectionTop(current + 1) <= e.VerticalOffset + e.ViewportHeight / 3) current++;
+            SelectTab(current);
+        }
+
+        private void OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            _scrollTimer.Stop();
+            if (_sourceCombo.IsDropDownOpen) return;
+            // Handled here because a focused ComboBox would change the download source,
+            // and ScrollViewer moves a fixed step per event whatever the wheel delta is.
+            e.Handled = true;
+            _scroller.ScrollToVerticalOffset(_scroller.VerticalOffset - e.Delta * 0.4);
+            // VerticalOffset is stale until layout runs, so a fast spin would lose notches.
+            _scroller.UpdateLayout();
         }
 
         private static TextBlock Heading(string text)
@@ -496,10 +589,10 @@ namespace CpaManager
                     else if (ex.Message.Contains("反代地址")) field = _mirrorEntry;
                     else if (ex.Message.Contains("代理")) field = _proxyEntry;
                     else field = _downloadDirEntry;
-                    var tab = field == _workersEntry || field == _downloadDirEntry ? _downloadTab : _networkTab;
-                    tab.IsSelected = true;
+                    ScrollToSection(field == _workersEntry || field == _downloadDirEntry ? 1 : 0, false);
                     UpdateLayout();
                     field.Focus();
+                    field.BringIntoView();
                 }
                 return false;
             }

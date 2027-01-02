@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 
 namespace CpaManager.Tests
@@ -256,8 +257,33 @@ namespace CpaManager.Tests
                         Assert.IsTrue(pages.SelectedIndex == 0 && pages.Items.Cast<TabItem>().Select(t => (string)t.Header).SequenceEqual(groups),
                             "settings opens on network with four groups");
                         double height = dialog.ActualHeight;
-                        var network = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var scroller = ((Grid)dialog.Content).Children.OfType<ScrollViewer>().Single();
+                        var stack = (StackPanel)scroller.Content;
+                        var sections = stack.Children.Cast<Border>().ToArray();
+                        Func<int, double> top = i => sections[i].TranslatePoint(new Point(), stack).Y;
+                        dialog.UpdateLayout();
+                        for (int i = groups.Length - 1; i >= 0; i--)
+                        {
+                            scroller.ScrollToVerticalOffset(top(i));
+                            dialog.UpdateLayout();
+                            Assert.IsTrue(pages.SelectedIndex == i && Math.Abs(scroller.VerticalOffset - top(i)) < 1, "scrolling selects the matching tab");
+                        }
+                        foreach (int i in new[] { 3, 1, 2, 0 })
+                        {
+                            pages.SelectedIndex = i;
+                            var limit = DateTime.UtcNow.AddSeconds(5);
+                            while (Math.Abs(scroller.VerticalOffset - top(i)) >= 1 && DateTime.UtcNow < limit)
+                            {
+                                Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Background, new Action(delegate { }));
+                                Assert.Equal(i, pages.SelectedIndex, "tab stays selected while its section scrolls into view");
+                            }
+                            Assert.IsTrue(Math.Abs(scroller.VerticalOffset - top(i)) < 1 && pages.SelectedIndex == i, "selecting a tab scrolls to its section");
+                        }
+                        var network = (StackPanel)sections[0].Child;
                         var source = network.Children.OfType<Grid>().Single().Children.OfType<ComboBox>().Single();
+                        for (int i = 0; i < 3; i++)
+                            source.RaiseEvent(new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120) { RoutedEvent = UIElement.PreviewMouseWheelEvent });
+                        Assert.IsTrue(Math.Abs(scroller.VerticalOffset - 144) < 1 && source.SelectedIndex == 0, "every wheel notch scrolls the page and keeps the source");
                         source.SelectedItem = "自定义反代";
                         var mirror = network.Children.OfType<TextBox>().Last();
                         mirror.Text = "bad mirror";
@@ -266,7 +292,7 @@ namespace CpaManager.Tests
                             "done reveals the invalid custom mirror");
                         source.SelectedItem = "GitHub 官方源";
                         pages.SelectedIndex = 1;
-                        var downloads = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var downloads = (StackPanel)sections[1].Child;
                         var workers = downloads.Children.OfType<StackPanel>().Single().Children.OfType<TextBox>().Single();
                         workers.Text = "invalid";
                         pages.SelectedIndex = 2;
@@ -277,7 +303,7 @@ namespace CpaManager.Tests
                             "done reveals the invalid download setting without losing edits");
                         workers.Text = "8";
                         pages.SelectedIndex = 2;
-                        var features = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var features = (StackPanel)sections[2].Child;
                         var grid = features.Children.OfType<Grid>().Single();
                         var cards = grid.Children.OfType<Border>().OrderBy(Grid.GetRow).ToArray();
                         var moves = grid.Children.OfType<Button>().ToArray();
@@ -292,7 +318,7 @@ namespace CpaManager.Tests
                             settings.VisibleTabs.Count == 2, "moving a hidden page keeps it hidden");
                         pages.SelectedIndex = 3;
                         Assert.IsTrue(dialog.Persist(false) && settings.DownloadWorkers == 8, "save edits from another tab");
-                        var updates = (StackPanel)((ScrollViewer)pages.SelectedContent).Content;
+                        var updates = (StackPanel)sections[3].Child;
                         var update = updates.Children.OfType<StackPanel>().Single();
                         Assert.IsTrue(update.DataContext == model, "settings uses the shared update model");
                         var status = (TextBlock)update.Children[0];
