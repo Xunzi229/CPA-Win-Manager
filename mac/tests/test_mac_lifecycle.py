@@ -177,7 +177,7 @@ class TaskTests(unittest.TestCase):
 class UpdateTests(unittest.TestCase):
     def test_release_requires_exact_architecture_and_tag(self):
         release = {"tag": "v2.1.0", "assets": [
-            {"name": f"CPA-Mac-Manager-v2.1.0-darwin-{arch}.zip"} for arch in ("arm64", "x86_64")]}
+            {"name": f"OpenShelf-v2.1.0-darwin-{arch}.zip"} for arch in ("arm64", "x86_64")]}
         self.assertIs(updater.select_package(release, "amd64"), release["assets"][1])
         self.assertIs(updater.select_package(release, "arm64"), release["assets"][0])
         release["assets"].append(release["assets"][0])
@@ -203,11 +203,11 @@ class UpdateTests(unittest.TestCase):
 
     def test_verified_update_handoff_and_cancel(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
-            current = Path(folder) / updater.BUNDLE
+            current = Path(folder) / "CPA Mac Manager.app"  # installs from before the rename keep their path
             current.mkdir()
             request = {"config": {"download_workers": 4, "prerelease": False},
                        "body": {"version": "2.1.0", "pid": 123}, "source_root": str(current)}
-            release = {"tag": "v2.1.0", "assets": [{"name": "CPA-Mac-Manager-v2.1.0-darwin-arm64.zip"}]}
+            release = {"tag": "v2.1.0", "assets": [{"name": "OpenShelf-v2.1.0-darwin-arm64.zip"}]}
             stack.enter_context(patch.object(sys, "platform", "darwin"))
             stack.enter_context(patch.object(sys, "executable", str(current / "Contents/Resources/cpa-native-worker")))
             stack.enter_context(patch.object(updater, "SOURCE_VERSION", "1.0.0"))

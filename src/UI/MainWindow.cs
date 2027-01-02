@@ -37,7 +37,7 @@ namespace CpaManager
         {
             _smokeReport = smokeReport;
             string adminSuffix = Elevation.IsElevated() ? "（管理员启动）" : "";
-            Title = "开源软件管理器 v" + _managerVersion + adminSuffix;
+            Title = SingleInstance.WindowTitle + " v" + _managerVersion + adminSuffix;
             Background = AppTheme.Brush(AppTheme.WindowBgColor);
             AppTheme.ApplyWindowRendering(this);
             ImageSource icon = AppPaths.LoadEmbeddedIcon();
@@ -68,7 +68,7 @@ namespace CpaManager
             StackPanel identity = new StackPanel();
             identity.Children.Add(new TextBlock
             {
-                Text = "开源软件管理器",
+                Text = SingleInstance.WindowTitle,
                 FontSize = 20,
                 FontWeight = FontWeights.Bold,
                 Foreground = AppTheme.Brush(AppTheme.TextMainColor)

@@ -21,7 +21,7 @@ fn client(proxy: &str) -> Result<Client, String> {
         }
     }
     let mut builder = Client::builder()
-        .user_agent(concat!("CPA-Mac-Manager/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("OpenShelf/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .no_proxy();
@@ -285,7 +285,7 @@ mod tests {
         let request = server.join().unwrap().to_lowercase();
         assert!(request.contains("q=v2rayn+in%3aname"));
         assert!(request.contains("per_page=30"));
-        let expected_ua = concat!("user-agent: cpa-mac-manager/", env!("CARGO_PKG_VERSION"));
+        let expected_ua = concat!("user-agent: openshelf/", env!("CARGO_PKG_VERSION"));
         assert!(request.contains(expected_ua));
         assert!(request.contains("accept: application/vnd.github+json"));
         assert_eq!(results.items[0]["name"], "v2rayN");

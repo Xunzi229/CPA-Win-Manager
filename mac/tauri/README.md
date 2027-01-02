@@ -1,4 +1,4 @@
-# CPA Mac Manager (Tauri 原生桌面端)
+# OpenShelf (Tauri 原生桌面端)
 
 基于 **Tauri v2 + Rust + WebKit** 构建的 macOS 原生极简高性能客户端。
 
@@ -41,7 +41,7 @@ npm run build
 
 打包完成后，产物输出在：
 - `src-tauri/target/release/bundle/dmg/`：带背景与拖拽安装指令的原生 DMG 安装镜像。
-- `src-tauri/target/release/bundle/macos/CPA Mac Manager.app`：独立原生应用程序包。
+- `src-tauri/target/release/bundle/macos/OpenShelf.app`：独立原生应用程序包。
 
 ### 3. 交互回归验证
 

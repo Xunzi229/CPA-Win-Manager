@@ -40,7 +40,7 @@ if ($Apply) {
     # Anchored to this project's own entries: lock files also list dependencies with similar versions.
     $targets = @(
         @('src/AppVersion.cs', 1, '(SourceVersion = ")', '(")'),
-        @('src/app.manifest', 1, '(<assemblyIdentity version=")', '(\.0" name="CPAUnifiedManager)'),
+        @('src/app.manifest', 1, '(<assemblyIdentity version=")', '(\.0" name="OpenShelf)'),
         @('mac/build_mac.sh', 2, '(GITHUB_REF_NAME:-v|TAG="v)', '([}"])'),
         @('mac/cpa_mac/config.py', 2, '((?:or|_raw_version =) ")', '(")'),
         @('mac/cpa_mac/ui/web/index.html', 2, '(id="(?:header-version-text|manager-current-ver)">[^<]*v)', '(<)'),
@@ -49,7 +49,7 @@ if ($Apply) {
         @('mac/tauri/package-lock.json', 2, '("name": "cpa-mac-manager",\s+"version": ")', '(")'),
         @('mac/tauri/src-tauri/Cargo.toml', 1, '(name = "cpa-mac-manager"\r?\nversion = ")', '(")'),
         @('mac/tauri/src-tauri/Cargo.lock', 1, '(name = "cpa-mac-manager"\r?\nversion = ")', '(")'),
-        @('mac/tauri/src-tauri/tauri.conf.json', 1, '("productName": "CPA Mac Manager",\s+"version": ")', '(")')
+        @('mac/tauri/src-tauri/tauri.conf.json', 1, '("productName": "OpenShelf",\s+"version": ")', '(")')
     )
     $updates = foreach ($target in $targets) {
         $path = Join-Path $Root $target[0]

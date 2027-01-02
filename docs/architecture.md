@@ -1,6 +1,6 @@
 # 项目结构与开发约定
 
-Windows 主线采用 **C# 5（.NET Framework 4.8 + WPF）** 实现，零第三方依赖，直接调用 Windows 自带 `csc.exe` 编译为仓库根目录下的单个独立可执行文件 `CPA-Unified-Manager.exe`。
+Windows 主线采用 **C# 5（.NET Framework 4.8 + WPF）** 实现，零第三方依赖，直接调用 Windows 自带 `csc.exe` 编译为仓库根目录下的单个独立可执行文件 `OpenShelf.exe`。
 
 ```text
 src/
@@ -102,7 +102,7 @@ mac/                            # macOS 独立实现
 
 ## 构建与验证
 
-编译（输出根目录 `CPA-Unified-Manager.exe`）：
+编译（输出根目录 `OpenShelf.exe`）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1

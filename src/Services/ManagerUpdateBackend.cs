@@ -12,8 +12,10 @@ namespace CpaManager
 {
     public static class ManagerUpdateBackend
     {
-        public const string Repository = "https://github.com/Xunzi229/CPA-Win-Manager";
-        public const string Executable = "CPA-Unified-Manager.exe";
+        public const string Repository = "https://github.com/Xunzi229/OpenShelf";
+        public const string Executable = "OpenShelf.exe";
+        // Releases up to v1.5.26 only carry packages under the previous product name.
+        private const string LegacyExecutable = "CPA-Unified-Manager.exe";
 
         public static ManagerReleaseInfo LatestRelease(NetworkRoute route, bool includePrerelease)
         {
@@ -54,10 +56,14 @@ namespace CpaManager
                 HashSet<string> links = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int j = 0; j < hrefs.Count; j++) links.Add(WebUtility.HtmlDecode(hrefs[j].Groups[1].Value));
                 string prefix = "/" + assetOwnerRepo + "/releases/download/" + tag + "/";
-                string filename = string.Format(CultureInfo.InvariantCulture, "CPA-Unified-Manager-{0}-windows-{1}.zip", tag, arch);
-                if (links.Contains(prefix + filename) && links.Contains(prefix + "SHA256SUMS.txt"))
+                foreach (string executable in new[] { Executable, LegacyExecutable })
                 {
-                    return new ManagerReleaseInfo(tag, "https://github.com" + prefix + filename, "https://github.com" + prefix + "SHA256SUMS.txt");
+                    string filename = string.Format(CultureInfo.InvariantCulture, "{0}-{1}-windows-{2}.zip",
+                        Path.GetFileNameWithoutExtension(executable), tag, arch);
+                    if (links.Contains(prefix + filename) && links.Contains(prefix + "SHA256SUMS.txt"))
+                    {
+                        return new ManagerReleaseInfo(tag, "https://github.com" + prefix + filename, "https://github.com" + prefix + "SHA256SUMS.txt");
+                    }
                 }
             }
             if (includePrerelease) return LatestRelease(route, false);
@@ -110,7 +116,7 @@ namespace CpaManager
                         List<ZipArchiveEntry> entries = new List<ZipArchiveEntry>();
                         for (int i = 0; i < pkg.Entries.Count; i++)
                         {
-                            if (pkg.Entries[i].FullName == Executable) entries.Add(pkg.Entries[i]);
+                            if (pkg.Entries[i].FullName == Executable || pkg.Entries[i].FullName == LegacyExecutable) entries.Add(pkg.Entries[i]);
                         }
                         if (entries.Count != 1 || entries[0].Length > maxExeBytes)
                         {
@@ -171,7 +177,7 @@ namespace CpaManager
                 "    if ($owner -and -not $owner.WaitForExit(60000)) { throw 'Manager exit timed out' }\r\n" +
                 "    for ($attempt = 0; $attempt -lt 30; $attempt++) {\r\n" +
                 "        try {\r\n" +
-                "            [System.IO.File]::Replace((Join-Path $stage 'CPA-Unified-Manager.exe'), $target, $backup, $true)\r\n" +
+                "            [System.IO.File]::Replace((Join-Path $stage '" + Executable + "'), $target, $backup, $true)\r\n" +
                 "            break\r\n" +
                 "        } catch {\r\n" +
                 "            if ($attempt -eq 29) { throw }\r\n" +

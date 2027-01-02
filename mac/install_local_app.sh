@@ -2,7 +2,7 @@
 # 安装前结束已有的管理器进程，再覆盖到本机应用程序目录。
 set -euo pipefail
 
-SRC="${1:?请传入 CPA Mac Manager.app 路径}"
+SRC="${1:?请传入 OpenShelf.app 路径}"
 if [[ ! -d "$SRC" ]]; then
     echo "找不到应用程序：$SRC" >&2
     exit 1
@@ -19,13 +19,14 @@ if [[ -z "$PYTHON" ]]; then
 fi
 
 if [[ -w /Applications ]]; then
-    DEST="/Applications/CPA Mac Manager.app"
+    DEST="/Applications/OpenShelf.app"
 else
     mkdir -p "${HOME}/Applications"
-    DEST="${HOME}/Applications/CPA Mac Manager.app"
+    DEST="${HOME}/Applications/OpenShelf.app"
 fi
 
-"$PYTHON" - "$DEST" "${HOME}/Applications/开源软件管理器.app" "/Applications/开源软件管理器.app" <<'PY'
+"$PYTHON" - "$DEST" "${HOME}/Applications/CPA Mac Manager.app" "/Applications/CPA Mac Manager.app" \
+    "${HOME}/Applications/开源软件管理器.app" "/Applications/开源软件管理器.app" <<'PY'
 import os
 import signal
 import subprocess
@@ -121,9 +122,9 @@ else:
         print("没有需要结束的管理器进程。")
 PY
 
-rm -rf "$DEST" "${HOME}/Applications/开源软件管理器.app"
+rm -rf "$DEST" "${HOME}/Applications/CPA Mac Manager.app" "${HOME}/Applications/开源软件管理器.app"
 if [[ -w /Applications ]]; then
-    rm -rf "/Applications/开源软件管理器.app"
+    rm -rf "/Applications/CPA Mac Manager.app" "/Applications/开源软件管理器.app"
 fi
 ditto "$SRC" "$DEST"
 xattr -rd com.apple.quarantine "$DEST" >/dev/null 2>&1 || true

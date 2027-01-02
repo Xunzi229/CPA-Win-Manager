@@ -11,7 +11,7 @@ namespace CpaManager
 {
     public sealed class SingleInstance : IDisposable
     {
-        public const string WindowTitle = "开源软件管理器";
+        public const string WindowTitle = "OpenShelf";
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern IntPtr CreateMutexW(IntPtr lpMutexAttributes, bool bInitialOwner, string lpName);

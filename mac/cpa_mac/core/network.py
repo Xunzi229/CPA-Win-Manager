@@ -4,7 +4,7 @@ import urllib.request
 from cpa_mac.core.github_mirror import GitHubMirrorHandler, DownloadProxyHandler, RouteRedirectHandler, NetworkLogHandler, NetworkLogOpener
 
 
-def network(proxy: str, user_agent="CPA-Mac-Manager/1.0", accept="application/vnd.github+json"):
+def network(proxy: str, user_agent="OpenShelf/1.0", accept="application/vnd.github+json"):
     mirror = getattr(proxy, "github_mirror", "")
     mirror_use_proxy = getattr(proxy, "mirror_use_proxy", False)
     report = getattr(proxy, "report", None)

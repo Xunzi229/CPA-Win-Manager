@@ -69,7 +69,7 @@ foreach ($mode in @('running', 'other-directory', 'not-running', 'timeout', 'fai
     $tempDir = Join-Path $env:TEMP ('cpa-lifecycle-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
     try {
-        $targetExe = Join-Path $tempDir 'CPA-Unified-Manager.exe'
+        $targetExe = Join-Path $tempDir 'OpenShelf.exe'
         $runner = @'
 param([string]$Source, [string]$Target, [string]$Mode)
 $ErrorActionPreference = 'Stop'
@@ -87,7 +87,7 @@ function Get-ManagerProcessPath { param($ManagerProcess) return $ManagerProcess.
 function Get-Process {
     [CmdletBinding()] param([string]$Name)
     if ($Mode -eq 'not-running') { return }
-    $path = if ($Mode -eq 'other-directory') { Join-Path (Split-Path $Target) 'other/CPA-Unified-Manager.exe' } else { $Target }
+    $path = if ($Mode -eq 'other-directory') { Join-Path (Split-Path $Target) 'other/OpenShelf.exe' } else { $Target }
     $process = [pscustomobject]@{ Path = $path; HasExited = $false }
     $process | Add-Member ScriptMethod CloseMainWindow { $script:events.Add('close'); return $true }
     $process | Add-Member ScriptMethod WaitForExit { param($ms) $script:events.Add('wait'); return $script:allowShutdown }
@@ -164,8 +164,8 @@ try {
 }
 Write-Host '[PASS] ReleaseVersionTests'
 
-Write-Host '5. Running smoke test against built CPA-Unified-Manager.exe...'
-$exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { Join-Path $PSScriptRoot 'CPA-Unified-Manager.exe' }
+Write-Host '5. Running smoke test against built OpenShelf.exe...'
+$exeToTest = if ($env:CPA_TEST_FROZEN_EXE) { $env:CPA_TEST_FROZEN_EXE } else { Join-Path $PSScriptRoot 'OpenShelf.exe' }
 if (-not (Test-Path -LiteralPath $exeToTest -PathType Leaf)) { throw "Executable not found: $exeToTest" }
 if (-not $env:CPA_TEST_FROZEN_EXE) {
     $exeTime = (Get-Item -LiteralPath $exeToTest).LastWriteTimeUtc
@@ -178,7 +178,7 @@ if (-not $env:CPA_TEST_FROZEN_EXE) {
 $smokeDir = Join-Path $env:TEMP ('cpa-smoke-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
 try {
-    $smokeExe = Join-Path $smokeDir 'CPA-Unified-Manager.exe'
+    $smokeExe = Join-Path $smokeDir 'OpenShelf.exe'
     Copy-Item -LiteralPath $exeToTest -Destination $smokeExe
     # Exercise all pages without inheriting the user's hidden tabs, paths or credentials.
     $smokeSettings = '{"visible_tabs":["cli","plus","portable","package"]}'

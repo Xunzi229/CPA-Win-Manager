@@ -1,4 +1,4 @@
-# CPA Mac 管理器
+# OpenShelf for macOS
 
 macOS 上管理 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 和 [CPA-Manager-Plus](https://github.com/seakee/CPA-Manager-Plus)，也可以安装带 GitHub Release 的免安装软件和 dmg/pkg。
 
@@ -62,8 +62,8 @@ chmod +x build.sh
 ```
 
 打包完成后，产物位于 `mac/tauri/src-tauri/target/release/bundle/`：
-- `dmg/CPA Mac Manager.dmg`：开箱即用的安装盘映像。
-- `macos/CPA Mac Manager.app`：原生独立应用程序。
+- `dmg/OpenShelf_*.dmg`：开箱即用的安装盘映像。
+- `macos/OpenShelf.app`：原生独立应用程序。
 
 ### 2. 运行测试
 ```bash
@@ -82,9 +82,9 @@ TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked --manifest-path m
 ## 使用与权限说明
 
 1. **双击启动**：
-   双击 `CPA Mac Manager.app` 即可直接打开管理界面。
+   双击 `OpenShelf.app` 即可直接打开管理界面。
 2. **解除 Gatekeeper 隔离（若 macOS 拦截未签名应用）**：
    若首次打开提示“无法验证开发者”或“已损坏”，在终端中执行解除隔离命令：
    ```bash
-   sudo xattr -rd com.apple.quarantine "/Applications/CPA Mac Manager.app"
+   sudo xattr -rd com.apple.quarantine "/Applications/OpenShelf.app"
    ```

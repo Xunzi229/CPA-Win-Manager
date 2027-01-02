@@ -609,7 +609,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
 
   test(`${relative}: 发布页链接指向管理器仓库而非被管理的服务`, () => {
     const html = fs.readFileSync(path.join(directory, "index.html"), "utf8");
-    assert.match(html, /id="manager-releases-link" href="https:\/\/github.com\/Xunzi229\/CPA-Win-Manager\/releases"/);
+    assert.match(html, /id="manager-releases-link" href="https:\/\/github.com\/Xunzi229\/OpenShelf\/releases"/);
   });
 
   test(`${relative}: 复制失败不再伪报成功`, async () => {
@@ -1227,7 +1227,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
 
   test(`${relative}: 发现新版本时启用前往下载更新按钮并调用原生 open_path 打开下载地址`, async () => {
     const app = await loadFrontend(directory, true, {invoke: command => {
-      if (command === "check_manager_update") return {has_update: true, current: "1.5.14", latest: "1.5.15", url: "https://github.com/Xunzi229/CPA-Win-Manager/releases/tag/v1.5.15"};
+      if (command === "check_manager_update") return {has_update: true, current: "1.5.14", latest: "1.5.15", url: "https://github.com/Xunzi229/OpenShelf/releases/tag/v1.5.15"};
     }});
     const checkBtn = app.nodes["check-manager-update"];
     const upBtn = app.nodes["upgrade-manager-btn"];
@@ -1235,7 +1235,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
     assert.equal(upBtn.disabled, false);
     assert.match(app.nodes["manager-update-msg"].innerHTML, /发现新版 v1\.5\.15/);
     await upBtn.onclick();
-    const openCall = app.calls.find(call => call.command === "open_path" && call.args?.path === "https://github.com/Xunzi229/CPA-Win-Manager/releases/tag/v1.5.15");
+    const openCall = app.calls.find(call => call.command === "open_path" && call.args?.path === "https://github.com/Xunzi229/OpenShelf/releases/tag/v1.5.15");
     assert.ok(openCall, "点击前往下载更新应通过原生 open_path 打开下载链接");
   });
 
@@ -1243,7 +1243,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
     const app = await loadFrontend(directory, true);
     let prevented = false;
     const fakeLink = {
-      getAttribute: name => name === "href" ? "https://github.com/Xunzi229/CPA-Win-Manager/releases" : null
+      getAttribute: name => name === "href" ? "https://github.com/Xunzi229/OpenShelf/releases" : null
     };
     await app.body.listeners.click({
       target: {
@@ -1252,7 +1252,7 @@ for (const relative of ["cpa_mac/ui/web"]) {
       preventDefault: () => { prevented = true; }
     });
     assert.equal(prevented, true, "外部链接应阻止默认网页跳转");
-    const openCall = app.calls.find(call => call.command === "open_path" && call.args?.path === "https://github.com/Xunzi229/CPA-Win-Manager/releases");
+    const openCall = app.calls.find(call => call.command === "open_path" && call.args?.path === "https://github.com/Xunzi229/OpenShelf/releases");
     assert.ok(openCall, "外部链接应通过原生 open_path 打开");
   });
 

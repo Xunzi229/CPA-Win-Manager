@@ -18,8 +18,8 @@ from cpa_mac.core.github_mirror import NetworkRoute
 from cpa_mac.core.lock import file_lock
 from cpa_mac.core.tasks import begin_commit, checkpoint
 
-REPOSITORY = "Xunzi229/CPA-Win-Manager"
-BUNDLE = "CPA Mac Manager.app"
+REPOSITORY = "Xunzi229/OpenShelf"
+BUNDLE = "OpenShelf.app"
 IDENTIFIER = "com.routerforme.cpamacmanager"
 
 
@@ -27,7 +27,7 @@ def select_package(release, arch):
     arch = "x86_64" if arch == "amd64" else arch
     if arch not in ("arm64", "x86_64"):
         raise ValueError("不支持的管理器架构。")
-    name = f"CPA-Mac-Manager-{release['tag']}-darwin-{arch}.zip"
+    name = f"OpenShelf-{release['tag']}-darwin-{arch}.zip"
     matches = [item for item in release.get("assets", []) if item.get("name") == name]
     if len(matches) != 1:
         raise ValueError("发布页缺少当前架构的唯一 ZIP 安装包，请手动更新。")

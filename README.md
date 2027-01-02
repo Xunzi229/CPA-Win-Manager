@@ -1,6 +1,6 @@
-# CPA 统一管理器
+# OpenShelf
 
-Windows 软件安装与更新工具。内置管理 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 和 [CPA-Manager-Plus](https://github.com/seakee/CPA-Manager-Plus)，也可以添加其他带 GitHub Release 的公开软件。
+开源软件管理器，用于在 Windows 上安装和更新软件。内置管理 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 和 [CPA-Manager-Plus](https://github.com/seakee/CPA-Manager-Plus)，也可以添加其他带 GitHub Release 的公开软件。
 
 macOS 版见 [`mac/`](mac/README.md)。
 
@@ -18,9 +18,11 @@ macOS 版见 [`mac/`](mac/README.md)。
 
 ## 使用方法
 
-1. 从 [Releases](https://github.com/Xunzi229/CPA-Win-Manager/releases/latest) 下载与 Windows 架构对应的压缩包，需要 .NET Framework 4.8。
-2. 解压并运行 `CPA-Unified-Manager.exe`。
+1. 从 [Releases](https://github.com/Xunzi229/OpenShelf/releases/latest) 下载与 Windows 架构对应的压缩包，需要 .NET Framework 4.8。
+2. 解压并运行 `OpenShelf.exe`。
 3. 从“软件库”添加软件，或填写 GitHub 仓库地址，然后检查版本并安装。
+
+本软件原名 CPA 统一管理器。v1.5.25 及以后的旧版可直接在设置中更新，更新后程序文件名不变；更早的版本需手动升级，将 `OpenShelf.exe` 放到旧程序所在目录即可沿用原有设置。
 
 首次打开只显示“免安装软件”和“安装向导软件”，CLIProxyAPI 和 CPA-Manager-Plus 可在“设置 → 功能页面”中启用。
 
@@ -93,11 +95,11 @@ macOS 版见 [`mac/`](mac/README.md)。
 使用 C#（.NET Framework 4.8 + WPF），无第三方依赖，无需安装 Visual Studio 或 .NET SDK。
 
 ```powershell
-# 编译，生成根目录的 CPA-Unified-Manager.exe
+# 编译，生成根目录的 OpenShelf.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 # 运行测试
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-项目结构见 [`docs/architecture.md`](docs/architecture.md)，开发与发布规则见 [`AGENTS.md`](AGENTS.md)。
+项目结构见 [`docs/architecture.md`](docs/architecture.md)

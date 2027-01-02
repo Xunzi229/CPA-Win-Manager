@@ -36,7 +36,7 @@ jobs:
       - name: Regression and smoke checks
         shell: pwsh
         run: |
-          $env:CPA_TEST_FROZEN_EXE = (Resolve-Path .build\ci\CPA-Unified-Manager.exe).Path
+          $env:CPA_TEST_FROZEN_EXE = (Resolve-Path .build\ci\OpenShelf.exe).Path
           .\test.ps1
 
   mac:

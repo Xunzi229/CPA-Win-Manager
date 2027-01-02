@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# CPA Mac Manager - 一键构建与打包脚本
+# OpenShelf - 一键构建与打包脚本
 # 支持目标：
 #   ./build_mac.sh        -> 构建真正原生 macOS .app 应用程序包并生成 .dmg 镜像 (默认)
 #   ./build_mac.sh app    -> 仅构建原生 .app 应用程序包
@@ -18,7 +18,7 @@ ARCH="$(uname -m)"
 cd "$SCRIPT_DIR"
 
 echo "=========================================================="
-echo "  CPA Mac 管理器 - 原生应用构建脚本"
+echo "  OpenShelf - 原生应用构建脚本"
 echo "  架构: $ARCH | 模式: $TARGET"
 echo "=========================================================="
 
@@ -72,18 +72,18 @@ build_native_tauri() {
     chmod +x "$SCRIPT_DIR/tauri/build.sh"
     "$SCRIPT_DIR/tauri/build.sh"
 
-    local TAURI_APP="$SCRIPT_DIR/tauri/src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
+    local TAURI_APP="$SCRIPT_DIR/tauri/src-tauri/target/release/bundle/macos/OpenShelf.app"
     local TAURI_DMG
     TAURI_DMG="$(ls -1 "$SCRIPT_DIR"/tauri/src-tauri/target/release/bundle/dmg/*.dmg 2>/dev/null | head -n 1 || true)"
 
     if [[ -d "$TAURI_APP" ]]; then
-        rm -rf "$DIST_DIR/CPA Mac Manager.app"
+        rm -rf "$DIST_DIR/OpenShelf.app"
         cp -Rf "$TAURI_APP" "$DIST_DIR/"
-        echo "✅ 原生应用程序生成成功: $DIST_DIR/CPA Mac Manager.app"
+        echo "✅ 原生应用程序生成成功: $DIST_DIR/OpenShelf.app"
     fi
 
     if [[ -n "$TAURI_DMG" && -f "$TAURI_DMG" ]]; then
-        local STANDARD_DMG="$DIST_DIR/CPA-Mac-Manager-${TAG}-darwin-${ARCH}.dmg"
+        local STANDARD_DMG="$DIST_DIR/OpenShelf-${TAG}-darwin-${ARCH}.dmg"
         cp -f "$TAURI_DMG" "$STANDARD_DMG"
         echo "✅ 原生 DMG 安装镜像生成成功: $STANDARD_DMG"
     fi
@@ -102,10 +102,10 @@ esac
 echo "=========================================================="
 echo "🎉 原生构建完成！"
 echo "产物目录: $DIST_DIR"
-if [[ -d "$DIST_DIR/CPA Mac Manager.app" ]]; then
-    echo " • 原生桌面应用程序: $DIST_DIR/CPA Mac Manager.app"
+if [[ -d "$DIST_DIR/OpenShelf.app" ]]; then
+    echo " • 原生桌面应用程序: $DIST_DIR/OpenShelf.app"
     echo "   双击即以独立原生窗口运行（绝不打开外部浏览器）。"
-    bash "$SCRIPT_DIR/install_local_app.sh" "$DIST_DIR/CPA Mac Manager.app"
+    bash "$SCRIPT_DIR/install_local_app.sh" "$DIST_DIR/OpenShelf.app"
 fi
 if ls "$DIST_DIR"/*.dmg >/dev/null 2>&1; then
     echo " • 原生 DMG 磁盘镜像: $(ls -1 "$DIST_DIR"/*.dmg | head -n 1)"
@@ -114,5 +114,5 @@ fi
 echo ""
 echo "💡 提示: 如果在 macOS 上打开时提示“已损坏”或“无法验证开发者”，"
 echo "   可打开终端执行以下命令解除系统的 Gatekeeper 隔离限制:"
-echo "   sudo xattr -rd com.apple.quarantine \"/Applications/CPA Mac Manager.app\""
+echo "   sudo xattr -rd com.apple.quarantine \"/Applications/OpenShelf.app\""
 echo "=========================================================="

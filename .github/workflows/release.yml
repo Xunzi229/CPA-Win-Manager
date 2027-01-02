@@ -86,11 +86,11 @@ jobs:
       - name: Test and verify executable
         shell: pwsh
         run: |
-          $env:CPA_TEST_FROZEN_EXE = (Resolve-Path CPA-Unified-Manager.exe).Path
+          $env:CPA_TEST_FROZEN_EXE = (Resolve-Path OpenShelf.exe).Path
           .\test.ps1
           $expectedVersion = ($env:RELEASE_TAG).TrimStart('v')
           $smokeFile = Join-Path $env:RUNNER_TEMP 'manager-smoke.json'
-          $proc = Start-Process -FilePath (Resolve-Path CPA-Unified-Manager.exe).Path -ArgumentList @('--smoke-report', $smokeFile) -Wait -PassThru
+          $proc = Start-Process -FilePath (Resolve-Path OpenShelf.exe).Path -ArgumentList @('--smoke-report', $smokeFile) -Wait -PassThru
           if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
           $result = Get-Content -LiteralPath $smokeFile -Raw -Encoding UTF8 | ConvertFrom-Json
           if (-not $result.frozen -or $result.manager_version -ne $expectedVersion) {
@@ -100,12 +100,17 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:GITHUB_REF_NAME }
-          $archive = "CPA-Unified-Manager-$tag-windows-$env:PACKAGE_ARCH.zip"
-          Compress-Archive -Path CPA-Unified-Manager.exe, README.md -DestinationPath $archive -CompressionLevel Optimal
+          # Versions up to v1.5.26 only accept an update under the previous package and executable names.
+          Copy-Item OpenShelf.exe CPA-Unified-Manager.exe
+          foreach ($name in 'OpenShelf', 'CPA-Unified-Manager') {
+            Compress-Archive -Path "$name.exe", README.md -DestinationPath "$name-$tag-windows-$env:PACKAGE_ARCH.zip" -CompressionLevel Optimal
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
-          path: CPA-Unified-Manager-*.zip
+          path: |
+            OpenShelf-*.zip
+            CPA-Unified-Manager-*.zip
           if-no-files-found: error
 
   build-macos:
@@ -150,7 +155,8 @@ jobs:
         with:
           name: macos-${{ matrix.arch }}
           path: |
-            mac/dist/CPA-Mac-Manager-${{ env.RELEASE_TAG }}-darwin-${{ matrix.arch }}.dmg
+            mac/dist/OpenShelf-${{ env.RELEASE_TAG }}-darwin-${{ matrix.arch }}.dmg
+            mac/dist/OpenShelf-${{ env.RELEASE_TAG }}-darwin-${{ matrix.arch }}.zip
             mac/dist/CPA-Mac-Manager-${{ env.RELEASE_TAG }}-darwin-${{ matrix.arch }}.zip
           if-no-files-found: error
 
@@ -172,12 +178,15 @@ jobs:
         run: |
           set -euo pipefail
           ls -la dist/
-          test -s "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-amd64.zip"
-          test -s "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-arm64.zip"
-          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.dmg"
-          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-arm64.zip"
-          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.dmg"
-          test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-x86_64.zip"
+          for arch in amd64 arm64; do
+            test -s "dist/OpenShelf-${RELEASE_TAG}-windows-${arch}.zip"
+            test -s "dist/CPA-Unified-Manager-${RELEASE_TAG}-windows-${arch}.zip"
+          done
+          for arch in arm64 x86_64; do
+            test -s "dist/OpenShelf-${RELEASE_TAG}-darwin-${arch}.dmg"
+            test -s "dist/OpenShelf-${RELEASE_TAG}-darwin-${arch}.zip"
+            test -s "dist/CPA-Mac-Manager-${RELEASE_TAG}-darwin-${arch}.zip"
+          done
           (cd dist && sha256sum ./*.zip ./*.dmg > SHA256SUMS.txt)
       - name: Publish release
         shell: bash
@@ -188,5 +197,5 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/*.zip dist/*.dmg dist/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" dist/*.zip dist/*.dmg dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --generate-notes --latest
+            gh release create "$RELEASE_TAG" dist/*.zip dist/*.dmg dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "OpenShelf $RELEASE_TAG" --generate-notes --latest
           fi

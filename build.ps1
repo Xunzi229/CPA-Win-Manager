@@ -148,8 +148,8 @@ $asmInfoContent = @"
 using System.Reflection;
 using System.Runtime.Versioning;
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
-[assembly: AssemblyTitle("CPA Unified Manager")]
-[assembly: AssemblyProduct("CPA Unified Manager")]
+[assembly: AssemblyTitle("OpenShelf")]
+[assembly: AssemblyProduct("OpenShelf")]
 [assembly: AssemblyVersion("$numericVersion.0")]
 [assembly: AssemblyFileVersion("$numericVersion.0")]
 [assembly: AssemblyInformationalVersion("$version")]
@@ -173,8 +173,8 @@ $references = @(
     (Join-Path $wpfDir 'PresentationFramework.dll')
 )
 
-$targetExe = Join-Path $distRoot 'CPA-Unified-Manager.exe'
-$tempOut = Join-Path $buildRoot 'CPA-Unified-Manager.tmp.exe'
+$targetExe = Join-Path $distRoot 'OpenShelf.exe'
+$tempOut = Join-Path $buildRoot 'OpenShelf.tmp.exe'
 $cscArgs = @(
     '/nologo',
     '/utf8output',

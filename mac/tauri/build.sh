@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# CPA Mac Manager - Tauri 原生版一键打包脚本
+# OpenShelf - Tauri 原生版一键打包脚本
 # 支持在 macOS 环境下直接运行：
 #   ./build.sh          -> 安装依赖并构建原生 macOS .app 与 .dmg
 # ==============================================================================
@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 echo "=========================================================="
-echo "  CPA Mac 管理器 (Tauri 原生桌面版) - 打包构建脚本"
+echo "  OpenShelf (Tauri 原生桌面版) - 打包构建脚本"
 echo "  架构: $(uname -m) | 平台: $(uname -s)"
 echo "=========================================================="
 
@@ -90,8 +90,8 @@ if [[ -d "src-tauri/target/release/bundle/dmg" ]]; then
     echo " • DMG 磁盘安装镜像: $(ls -1 src-tauri/target/release/bundle/dmg/*.dmg 2>/dev/null | head -n 1)"
 fi
 if [[ -d "src-tauri/target/release/bundle/macos" ]]; then
-    echo " • macOS 原生应用程序: src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
+    echo " • macOS 原生应用程序: src-tauri/target/release/bundle/macos/OpenShelf.app"
     if [[ "${SKIP_LOCAL_INSTALL:-0}" != "1" ]]; then
-        bash "$SCRIPT_DIR/../install_local_app.sh" "$SCRIPT_DIR/src-tauri/target/release/bundle/macos/CPA Mac Manager.app"
+        bash "$SCRIPT_DIR/../install_local_app.sh" "$SCRIPT_DIR/src-tauri/target/release/bundle/macos/OpenShelf.app"
     fi
 fi

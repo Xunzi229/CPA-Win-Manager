@@ -1,1 +1,1 @@
-"""CPA Mac Manager."""
+"""OpenShelf."""
